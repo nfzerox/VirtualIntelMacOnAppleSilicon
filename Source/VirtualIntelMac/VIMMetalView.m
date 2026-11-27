@@ -110,6 +110,8 @@
 @property NSPoint guestCursorHotspotPoints;
 @property NSImageView *relativeCursorView;
 @property NSPoint relativeCursorPoint;
+@property BOOL touchReturnPending;
+@property CGPoint touchReturnPoint;
 - (void)routeCapturedKey:(NSEvent *)event;
 - (BOOL)releaseKeysTapped:(NSEvent *)event;
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
@@ -899,6 +901,16 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self emit:events];
     [self releaseTrackpadTouches];
 }
+// Touchscreen input arrives as synthesized mouse events away from the hardware
+// cursor, which never moves. On lift macOS posts a move back to that cursor.
+static BOOL VIMSynthesizedPointer(NSEvent *event) {
+    CGEventRef cg=event.CGEvent;
+    return cg&&CGEventGetIntegerValueField(cg,kCGEventSourceStateID)!=kCGEventSourceStateHIDSystemState;
+}
+static CGPoint VIMHardwareCursor(void) {
+    CGEventRef now=CGEventCreate(NULL);CGPoint p=now?CGEventGetLocation(now):CGPointZero;
+    if(now)CFRelease(now);return p;
+}
 - (NSArray *)pointerPositionEventsForEvent:(NSEvent *)event allowInactive:(BOOL)allowInactive {
     if((!allowInactive&&!self.window.isKeyWindow)||event.window!=self.window||self.relativeMouseMode)return nil;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];CGRect frame=self.presentationLayer.frame;
@@ -918,6 +930,11 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
              @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}];
 }
 - (void)mouseMoved:(NSEvent *)event {
+    if(self.touchReturnPending) {
+        CGPoint q=CGEventGetLocation(event.CGEvent),r=self.touchReturnPoint;
+        if(event.type==NSEventTypeMouseMoved&&VIMSynthesizedPointer(event)&&hypot(q.x-r.x,q.y-r.y)<1)return;
+        self.touchReturnPending=NO;
+    }
     if(self.relativeMouseMode) {
         if(!self.window.isKeyWindow)return;
         // deltaX/deltaY are already the host's raw per-event motion, exactly
@@ -948,6 +965,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(pos)[batch addObjectsFromArray:pos];
     [batch addObject:@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}];
     [self emit:batch];
+    if(!down&&VIMSynthesizedPointer(event)) {
+        CGPoint q=CGEventGetLocation(event.CGEvent),cursor=VIMHardwareCursor();
+        if(hypot(q.x-cursor.x,q.y-cursor.y)>=1){self.touchReturnPending=YES;self.touchReturnPoint=cursor;}
+    }
 }
 - (void)mouseDown:(NSEvent *)e { [self button:@"left" event:e down:YES]; }
 - (void)mouseUp:(NSEvent *)e { [self button:@"left" event:e down:NO]; }
