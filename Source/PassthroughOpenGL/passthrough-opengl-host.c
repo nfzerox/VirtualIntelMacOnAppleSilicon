@@ -2052,9 +2052,12 @@ static int DGRendererMemory(struct DGHostContext *context,struct DGReply *reply)
         if(!error) error=CGLDescribeRenderer(info,i,kCGLRPTextureMemoryMegabytes,&texture);
         matched=!error;break;
     }
+    if(matched && video>=0 && texture>=0 && getenv("VIM_OPENGL_RENDERER_MEMORY_BYTES")) {
+        CGLDestroyRendererInfo(info);
+        reply->result=VIMRendererMemoryBytes(video)|((uint64_t)VIMRendererMemoryBytes(texture)<<32);return 0;
+    }
     if(info) CGLDestroyRendererInfo(info);
     if(!matched || video<0 || texture<0) { reply->error=GL_INVALID_OPERATION;return 0; }
-    if(getenv("VIM_OPENGL_RENDERER_MEMORY_BYTES")){video=(GLint)VIMRendererMemoryBytes(video);texture=(GLint)VIMRendererMemoryBytes(texture);}
     reply->result=(uint32_t)video|((uint64_t)(uint32_t)texture<<32);return 0;
 }
 /* Persistent interpreter state is independent of transport and native thread.
