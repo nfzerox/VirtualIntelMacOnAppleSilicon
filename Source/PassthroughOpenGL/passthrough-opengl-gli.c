@@ -373,6 +373,9 @@ GLI_EXPORT CGLError gliQueryRendererInfo(struct GLIRenderer **out,unsigned mask)
 #else
     r->data[17]=(uint32_t)properties.video_mb;r->data[19]=(uint32_t)properties.texture_mb;
 #endif
+#if VIM_GLI_DISPATCH_COUNT == 757 && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ != 1040
+    r->data[11]=(uint32_t)properties.video_mb;r->data[12]=(uint32_t)properties.texture_mb;
+#endif
     if(software){
         struct GLIRenderer *sw=hardware?calloc(1,sizeof(*sw)):r;if(!sw){free(r);return kCGLBadAlloc;}
         *sw=*r;sw->data[0]=VIM_SOFTWARE_RENDERER_ID;sw->data[1]=__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__==1040?0x65d:0x000626dd;
