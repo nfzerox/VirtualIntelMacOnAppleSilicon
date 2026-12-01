@@ -99,20 +99,39 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 - (void)save:(id)sender {if(!self.save||self.save(self.window))[self.window.sheetParent endSheet:self.window];}
 @end
 
+@interface VIMAutosenseOnboardingClip : NSView
+@property(readonly) AVPlayer *player;
+@end
+@implementation VIMAutosenseOnboardingClip
+- (instancetype)initWithFrame:(NSRect)frame {
+    if((self=[super initWithFrame:frame])) {
+        NSURL *url=[NSBundle.mainBundle URLForResource:@"AutosenseOnboarding" withExtension:@"m4v"];
+        _player=url?[AVPlayer playerWithURL:url]:nil;
+        _player.actionAtItemEnd=AVPlayerActionAtItemEndPause;
+        _player.preventsDisplaySleepDuringVideoPlayback=NO;
+        self.wantsLayer=YES;
+    }return self;
+}
+- (CALayer *)makeBackingLayer {
+    AVPlayerLayer *layer=[AVPlayerLayer playerLayerWithPlayer:self.player];
+    layer.videoGravity=AVLayerVideoGravityResizeAspectFill;layer.masksToBounds=YES;
+    layer.backgroundColor=NSColor.blackColor.CGColor;
+    return layer;
+}
+@end
+
 @interface VIMAutosenseOnboardingSheet : NSWindowController
+@property VIMAutosenseOnboardingClip *clip;
 @end
 @implementation VIMAutosenseOnboardingSheet
 - (instancetype)init {
-    const CGFloat width=440;
-    NSImage *banner=[NSImage imageNamed:@"AutosenseOnboarding"];
-    CGFloat bannerHeight=banner.size.width>0?(width*(banner.size.height/banner.size.width)):275;
+    const CGFloat width=440,bannerHeight=248;
     NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,bannerHeight+200) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     if((self=[super initWithWindow:window])) {
         window.title=@"";window.titleVisibility=NSWindowTitleHidden;window.releasedWhenClosed=NO;
-        NSImageView *image=[NSImageView imageViewWithImage:banner];
-        image.imageScaling=NSImageScaleAxesIndependently;image.imageAlignment=NSImageAlignCenter;
-        [image.widthAnchor constraintEqualToConstant:width].active=YES;
-        [image.heightAnchor constraintEqualToConstant:bannerHeight].active=YES;
+        self.clip=[VIMAutosenseOnboardingClip new];
+        [self.clip.widthAnchor constraintEqualToConstant:width].active=YES;
+        [self.clip.heightAnchor constraintEqualToConstant:bannerHeight].active=YES;
         NSTextField *title=[NSTextField labelWithString:VIMLocalized(@"settings.autosense", @"Autosense")];
         title.font=[NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];title.alignment=NSTextAlignmentCenter;
         title.textColor=NSColor.labelColor;
@@ -126,7 +145,7 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
         NSStackView *content=[NSStackView stackViewWithViews:@[copy,continueButton]];
         content.orientation=NSUserInterfaceLayoutOrientationVertical;content.alignment=NSLayoutAttributeCenterX;content.spacing=20;
         content.edgeInsets=NSEdgeInsetsMake(20,24,24,24);
-        NSStackView *root=[NSStackView stackViewWithViews:@[image,content]];
+        NSStackView *root=[NSStackView stackViewWithViews:@[self.clip,content]];
         root.orientation=NSUserInterfaceLayoutOrientationVertical;root.alignment=NSLayoutAttributeLeading;root.spacing=0;
         window.contentView=root;
         [window setContentSize:NSMakeSize(width,bannerHeight+content.fittingSize.height)];
@@ -1366,6 +1385,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"VIMAutosenseOnboardingSeen"];
         if(completion)completion();
     }];
+    [sheet.clip.player play];
 }
 + (void)showForMachine:(VIMMachine *)machine section:(NSString *)section category:(NSString *)category window:(NSWindow *)window {
     if([category isEqual:@"Sharing"])category=@"File Sharing";

@@ -21067,6 +21067,24 @@
         }
       }
     },
+    "appdelegate.reset-onboarding-values" : {
+      "comment" : "AppDelegate.m: Reset Onboarding Values",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset Onboarding Values"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置新手引导状态"
+          }
+        }
+      }
+    },
     "appdelegate.developers" : {
       "extractionState" : "manual",
       "localizations" : {

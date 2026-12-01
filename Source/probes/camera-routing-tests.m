@@ -320,6 +320,8 @@ static void CheckRouting(void) {
         Fail("Disconnected does not decide whether the camera is attached");
     if (VIMCameraDeviceAdvertised(@{}))
         Fail("a new virtual Mac was not Disconnected by default");
+    if (![VIMCameraMode(@{@"CameraDevice": @"default"}) isEqual:@"off"])
+        Fail("a newly enabled camera did not default to No Picture");
     if (VIMCameraRoutingEnabled(@{@"CameraDevice": @"disabled"}) ||
         VIMCameraRoutingEnabled(@{@"CameraMode": @"testpattern"}) ||
         VIMCameraFunctions(@{@"CameraMode": @"testpattern"}).count)
