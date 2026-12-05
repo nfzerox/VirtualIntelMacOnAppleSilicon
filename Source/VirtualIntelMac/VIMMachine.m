@@ -353,6 +353,56 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     (void)machine.diskCapacityBytes; // Warm on the library's background scan.
     return machine;
 }
+static BOOL InstallerIsMissing(NSURL *URL) {
+    struct stat media;
+    return URL&&lstat(URL.fileSystemRepresentation,&media)&&errno==ENOENT;
+}
+- (NSURL *)sharedInstallerURL {
+    NSString *installer=self.configuration[@"InstallerMedia"];
+    if(!installer.length||![self.configuration[@"InstallerMediaShared"] boolValue])return nil;
+    NSURL *original=[NSURL fileURLWithPath:installer];
+    if(!InstallerIsMissing(original))return original;
+    NSURL *mediaDirectory=original.URLByDeletingLastPathComponent;
+    NSURL *attempt=mediaDirectory.URLByDeletingLastPathComponent;
+    NSURL *machines=self.URL.URLByDeletingLastPathComponent;
+    if(![machines.lastPathComponent isEqual:@"Machines"]||
+       ![attempt.URLByDeletingLastPathComponent.lastPathComponent isEqual:@"Installers"]||
+       ![mediaDirectory.lastPathComponent isEqual:@"Media"]||![[NSUUID alloc] initWithUUIDString:attempt.lastPathComponent]||
+       ![@[@"Installer.iso",@"Installer.img"] containsObject:original.lastPathComponent])return original;
+
+    NSDictionary *owner=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"Installation/Ownership.plist"]];
+    NSURL *root=[VIMLibraryLocation installersURLForMachines:machines];
+    NSURL *candidate=[root URLByAppendingPathComponent:[NSString pathWithComponents:@[attempt.lastPathComponent,@"Media",original.lastPathComponent]]];
+    struct stat media;
+    if([owner[@"MachineIdentifier"] isEqual:self.configuration[@"Identifier"]]&&[owner[@"Media"] isEqual:installer]&&
+       [candidate.path isEqual:candidate.URLByResolvingSymlinksInPath.path]&&
+       !lstat(candidate.fileSystemRepresentation,&media)&&S_ISREG(media.st_mode)&&
+       [owner[@"Size"] isKindOfClass:NSNumber.class]&&media.st_size==[owner[@"Size"] longLongValue])return candidate;
+    return original;
+}
+- (BOOL)missingSharedInstaller {
+    return InstallerIsMissing(self.sharedInstallerURL);
+}
+- (BOOL)detachMissingSharedInstaller:(NSError **)error {
+    NSURL *lock=[self.URL URLByAppendingPathComponent:@"State/Session.lock"];
+    int fd=open(lock.fileSystemRepresentation,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+    struct stat info;
+    if(fd<0||fstat(fd,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||flock(fd,LOCK_EX|LOCK_NB)) {
+        if(fd>=0)close(fd);
+        return Fail(error,VIMLocalized(@"vimmachine.stop-before-detaching-installer", @"Shut down this Mac before detaching its installer."));
+    }
+    int edit=ConfigurationLock(self.URL,error);if(edit<0){close(fd);return NO;}
+    @try {
+        VIMMachine *fresh=[VIMMachine loadURL:self.URL error:error];if(!fresh)return NO;
+        if(![fresh.configuration[@"Identifier"] isEqual:self.configuration[@"Identifier"]]||
+           ![fresh.configuration[@"InstallerMedia"] isEqual:self.configuration[@"InstallerMedia"]]||!fresh.missingSharedInstaller)
+            return Fail(error,VIMLocalized(@"vimmachine.installer-reference-changed", @"The installer is available or its reference changed. Refresh the library and try again."));
+        NSMutableDictionary *config=[fresh.configuration mutableCopy];
+        [config removeObjectsForKeys:@[@"InstallerMedia",@"InstallerMediaKind",@"InstallerMediaShared"]];
+        if(!Save(config,[self.URL URLByAppendingPathComponent:@"Machine.plist"],error))return NO;
+        _configuration=[config copy];return YES;
+    } @finally {close(edit);close(fd);}
+}
 - (BOOL)requiresStandardVGAForUpdate {
     // The native 10.13 update BaseSystem has none of the installed system's
     // OpenGL support. Its updater progresses on standard VGA, but stalled on

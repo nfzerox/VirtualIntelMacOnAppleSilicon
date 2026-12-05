@@ -625,7 +625,25 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 - (void)startMachine:(id)sender {
     if(!self.selected)return;NSError *error=nil;
     if([self.selected isKindOfClass:VIMUnavailableMac.class]){[self locateUnavailable:(VIMUnavailableMac *)self.selected];return;}
-    if(![VIMSession openMachine:self.selected error:&error])VIMPresentError(error,self.view.window);[self.table reloadData];
+    VIMMachine *machine=self.selected;
+    if(![VIMSession isRunningMachine:machine]&&machine.missingSharedInstaller) {
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=VIMLocalized(@"library.detach-missing-installer", @"Detach missing installer?");
+        alert.informativeText=[NSString stringWithFormat:@"%@\n\n%@",
+            VIMLocalized(@"library.detach-missing-installer-warning", @"If macOS is already on the virtual disk, you can try starting this Mac without the installer. If it still needs the installer, cancel and restore the file."),
+            machine.configuration[@"InstallerMedia"]];
+        [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
+        [alert addButtonWithTitle:VIMLocalized(@"library.detach-installer", @"Detach Installer")].keyEquivalent=@"";
+        VIMSetAppAlertIcon(alert);
+        [alert beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse response){
+            if(response!=NSAlertSecondButtonReturn)return;
+            NSError *failure=nil;
+            if(![machine detachMissingSharedInstaller:&failure])VIMPresentError(failure,self.view.window);
+            [self reloadLibrary];
+        }];
+        return;
+    }
+    if(![VIMSession openMachine:machine error:&error])VIMPresentError(error,self.view.window);[self.table reloadData];
 }
 - (void)machineSettings:(id)sender {
     if(self.selected&&![self.selected isKindOfClass:VIMUnavailableMac.class])[VIMMachineSettings showForMachine:self.selected window:self.view.window completion:^{[self reloadLibrary];}];

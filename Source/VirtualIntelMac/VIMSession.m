@@ -774,32 +774,13 @@ static void VIMPlayAutosenseChime(BOOL start) {
     NSString *installer=self.machine.configuration[@"InstallerMedia"];
     NSURL *installerURL=nil;
     if(installer.length) {
-        BOOL shared=[self.machine.configuration[@"InstallerMediaShared"] boolValue];
-        installerURL=shared?[NSURL fileURLWithPath:installer]:[self.machine.URL URLByAppendingPathComponent:installer];
+        NSURL *sharedInstaller=self.machine.sharedInstallerURL;
+        installerURL=sharedInstaller?:[self.machine.URL URLByAppendingPathComponent:installer];
         struct stat media;
-        if(shared&&lstat(installerURL.fileSystemRepresentation,&media)&&errno==ENOENT) {
-            NSURL *original=installerURL;
-            NSURL *mediaDirectory=original.URLByDeletingLastPathComponent;
-            NSURL *attempt=mediaDirectory.URLByDeletingLastPathComponent;
-            NSURL *machines=self.machine.URL.URLByDeletingLastPathComponent;
-            if([machines.lastPathComponent isEqual:@"Machines"]&&
-               [attempt.URLByDeletingLastPathComponent.lastPathComponent isEqual:@"Installers"]&&
-               [mediaDirectory.lastPathComponent isEqual:@"Media"]&&[[NSUUID alloc] initWithUUIDString:attempt.lastPathComponent]&&
-               [@[@"Installer.iso",@"Installer.img"] containsObject:installerURL.lastPathComponent]) {
-                NSDictionary *owner=[NSDictionary dictionaryWithContentsOfURL:[self.machine.URL URLByAppendingPathComponent:@"Installation/Ownership.plist"]];
-                NSURL *root=[VIMLibraryLocation installersURLForMachines:machines];
-                NSURL *candidate=[root URLByAppendingPathComponent:[NSString pathWithComponents:@[attempt.lastPathComponent,@"Media",installerURL.lastPathComponent]]];
-                if([owner[@"MachineIdentifier"] isEqual:self.machine.configuration[@"Identifier"]]&&[owner[@"Media"] isEqual:installer]&&
-                   [candidate.path isEqual:candidate.URLByResolvingSymlinksInPath.path]&&
-                   !lstat(candidate.fileSystemRepresentation,&media)&&S_ISREG(media.st_mode)&&
-                   [owner[@"Size"] isKindOfClass:NSNumber.class]&&media.st_size==[owner[@"Size"] longLongValue])
-                    installerURL=candidate;
-            }
-            if(installerURL==original) {
-                if(error)*error=VIMSessionError([NSString stringWithFormat:
-                    VIMLocalized(@"session.shared-installer-not-found-at-path", @"The installer for this Mac couldn’t be found at:\n\n%@"),installer]);
-                return NO;
-            }
+        if(sharedInstaller&&lstat(installerURL.fileSystemRepresentation,&media)&&errno==ENOENT) {
+            if(error)*error=VIMSessionError([NSString stringWithFormat:
+                VIMLocalized(@"session.shared-installer-not-found-at-path", @"The installer for this Mac couldn’t be found at:\n\n%@"),installer]);
+            return NO;
         }
         if(![VIMInstallerAssembly validatePreparedMedia:installerURL guest:self.machine.guest error:error])return NO;
     }
