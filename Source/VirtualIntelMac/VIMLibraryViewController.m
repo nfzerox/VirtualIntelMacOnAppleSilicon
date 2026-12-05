@@ -636,7 +636,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     [alert addButtonWithTitle:VIMLocalized(@"library.locate", @"Locate…")];[alert addButtonWithTitle:VIMLocalized(@"library.try-again", @"Try Again")];[alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];
     [alert beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse response){
         if(response==NSAlertSecondButtonReturn){[self reloadLibrary];return;}if(response!=NSAlertFirstButtonReturn)return;
-        NSOpenPanel *panel=[NSOpenPanel openPanel];panel.canChooseDirectories=YES;panel.allowedContentTypes=@[[UTType typeWithFilenameExtension:@"vintelmac"]];
+        NSOpenPanel *panel=[NSOpenPanel openPanel];panel.canChooseDirectories=YES;panel.canChooseFiles=YES;panel.allowedContentTypes=@[[UTType typeWithFilenameExtension:@"vintelmac"]];
         [panel beginSheetModalForWindow:self.view.window completionHandler:^(NSModalResponse choice){
             if(choice!=NSModalResponseOK)return;NSError *failure=nil;
             if(![VIMMachine loadURL:panel.URL error:&failure]){VIMPresentError(failure,self.view.window);return;}
