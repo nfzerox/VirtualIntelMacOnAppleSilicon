@@ -18,6 +18,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Applies queued changes / migrates legacy package names only while stopped.
 /// A running VM is a successful deferred operation, never moved in use.
 - (BOOL)applyPendingChanges:(NSError **)error;
+@property(nonatomic, readonly, nullable) NSURL *sharedInstallerURL;
+@property(nonatomic, readonly) BOOL missingSharedInstaller;
+- (BOOL)detachMissingSharedInstaller:(NSError **)error;
 /// Media ownership and display selection are independent: a completed native
 /// installation boots PVG for verification while its ISO is still retained.
 @property(nonatomic, readonly) BOOL requiresInstallerDisplay;
