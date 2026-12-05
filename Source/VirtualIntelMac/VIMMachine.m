@@ -333,10 +333,7 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
             if(![path isKindOfClass:NSString.class]||![path isAbsolutePath]) {
                 Fail(error,VIMLocalized(@"ui.shared-installer-path-must-be-absolute", @"Shared installer path must be absolute."));return nil;
             }
-            NSNumber *regular=nil;
-            if(![[NSURL fileURLWithPath:path] getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
-                Fail(error,VIMLocalized(@"ui.the-shared-installer-is-missing-restore-it-to-its-original-location", @"The shared installer is missing. Restore it to its original location."));return nil;
-            }
+            // Shared media is checked when starting the VM, not when listing it.
             continue;
         }
         if (![path isKindOfClass:NSString.class] || ![path length] || [path isAbsolutePath]) {
