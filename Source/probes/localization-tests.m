@@ -62,10 +62,11 @@ int main(int argc, const char *argv[]) {
         NSString *credits=[NSString stringWithFormat:VIMLocalized(@"appdelegate.gpu-acceleration-and-app-ui-by-nfzerox-hybrid-hypervisor", @"GPU Acceleration and App UI by nfzerox\nHybrid Hypervisor by samhenrigold\n%@"),VIMLocalized(@"app.project-on-github", @"Project on GitHub")];
         Check([credits rangeOfString:VIMLocalized(@"app.project-on-github", @"Project on GitHub")].location!=NSNotFound,
             @"The current About text lost its localized project link");
-        NSString *developers=[NSString stringWithFormat:VIMLocalized(@"appdelegate.developers", @"Developers: %@, %@, %@, %@, %@, and %@"),
-            @"Damon Lu",@"Ely Wright",@"Nihaal Sharma",@"UrkiMimi",@"Zach Bennoui",@"いえなが"];
-        Check([developers isEqual:chinese?@"开发者：Damon Lu、Ely Wright、Nihaal Sharma、UrkiMimi、Zach Bennoui和いえなが":
-            @"Developers: Damon Lu, Ely Wright, Nihaal Sharma, UrkiMimi, Zach Bennoui, and いえなが"],@"Developer names/order or localized punctuation changed");
+        NSArray *names=@[@"Damon Lu",@"Dan Chapman",@"Ely Wright",@"Nihaal Sharma",@"nyg",@"Ryan Rule-Hoffman",@"Théo Marie De Roy",@"UrkiMimi",@"Zach Bennoui"];
+        NSString *developers=[NSString stringWithFormat:VIMLocalized(@"appdelegate.developers-list", @"Developers: %@, and %@"),
+            [names componentsJoinedByString:VIMLocalized(@"ui.list-separator", @", ")],@"いえなが"];
+        Check([developers isEqual:chinese?@"开发者：Damon Lu、Dan Chapman、Ely Wright、Nihaal Sharma、nyg、Ryan Rule-Hoffman、Théo Marie De Roy、UrkiMimi、Zach Bennoui和いえなが":
+            @"Developers: Damon Lu, Dan Chapman, Ely Wright, Nihaal Sharma, nyg, Ryan Rule-Hoffman, Théo Marie De Roy, UrkiMimi, Zach Bennoui, and いえなが"],@"Developer names/order or localized punctuation changed");
         NSString *automaticCopy=VIMLocalized(@"creation.your-virtual-mac-will-install-and-set-itself-up-automatically", @"Your virtual Mac will install and set itself up automatically.");
         for(NSNumber *download in @[@NO,@YES])for(NSNumber *host in @[@NO,@YES])for(NSNumber *automatic in @[@NO,@YES]) {
             NSString *copy=VIMCreationProgressIntroduction(download.boolValue,host.boolValue,automatic.boolValue,

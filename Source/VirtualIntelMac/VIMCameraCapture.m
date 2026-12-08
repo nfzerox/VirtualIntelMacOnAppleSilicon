@@ -15,15 +15,24 @@ static void VIMCameraYUY2Sample(uint8_t r,uint8_t g,uint8_t b,uint8_t *y,uint8_t
     *u=VIMCameraByte(((-38*r-74*g+112*b+128)/256)+128);
     *v=VIMCameraByte(((112*r-94*g-18*b+128)/256)+128);
 }
+// The guest picture is 4:3: VIM_CAMERA_HEIGHT rows, each shown twice. Scale
+// a centered 4:3 crop of the host image, so 16:9 cameras keep their shape.
 NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger height,NSInteger bytesPerRow) {
     if(!pixels||width<1||height<1||bytesPerRow<width*4)return nil;
+    const NSInteger pictureWidth=VIM_CAMERA_WIDTH,pictureHeight=2*VIM_CAMERA_HEIGHT;
+    NSInteger cropWidth=width,cropHeight=height;
+    if(width*pictureHeight>height*pictureWidth)cropWidth=height*pictureWidth/pictureHeight;
+    else cropHeight=width*pictureHeight/pictureWidth;
+    if(cropWidth<1)cropWidth=1;
+    if(cropHeight<1)cropHeight=1;
+    const NSInteger left=(width-cropWidth)/2,top=(height-cropHeight)/2;
     NSMutableData *frame=[NSMutableData dataWithLength:VIM_CAMERA_FRAME_BYTES];
     uint8_t *out=frame.mutableBytes;
     for(NSInteger y=0;y<VIM_CAMERA_HEIGHT;y++) {
-        NSInteger sourceY=y*height/VIM_CAMERA_HEIGHT;
+        NSInteger sourceY=top+(2*y+1)*cropHeight/pictureHeight;
         const uint8_t *row=pixels+sourceY*bytesPerRow;
         for(NSInteger x=0;x<VIM_CAMERA_WIDTH;x+=2) {
-            NSInteger sourceX0=x*width/VIM_CAMERA_WIDTH,sourceX1=(x+1)*width/VIM_CAMERA_WIDTH;
+            NSInteger sourceX0=left+x*cropWidth/VIM_CAMERA_WIDTH,sourceX1=left+(x+1)*cropWidth/VIM_CAMERA_WIDTH;
             const uint8_t *p0=row+sourceX0*4,*p1=row+sourceX1*4;
             uint8_t y0,y1,u,v;
             VIMCameraYUY2Sample(p0[2],p0[1],p0[0],&y0,&u,&v);
@@ -63,12 +72,14 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
 @property(copy) void (^log)(NSString *message);
 @property(copy) void (^guestOpened)(NSString *uid);
 - (void)deliverFrame:(NSData *)frame slot:(unsigned)slot;
+- (void)note:(NSString *)message;
 @end
 
 @interface VIMCameraSampleSink : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(weak) VIMCameraCapture *owner;
 @property unsigned slot;
 @property CFAbsoluteTime previous;
+@property size_t reportedWidth,reportedHeight;
 @end
 @implementation VIMCameraSampleSink
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sample fromConnection:(AVCaptureConnection *)connection {
@@ -83,6 +94,11 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
         (NSInteger)CVPixelBufferGetHeight(image),(NSInteger)CVPixelBufferGetBytesPerRow(image));
     CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
     if(frame.length!=VIM_CAMERA_FRAME_BYTES)return;
+    if(CVPixelBufferGetWidth(image)!=self.reportedWidth||CVPixelBufferGetHeight(image)!=self.reportedHeight){
+        self.reportedWidth=CVPixelBufferGetWidth(image);self.reportedHeight=CVPixelBufferGetHeight(image);
+        [self.owner note:[NSString stringWithFormat:@"Camera routing: host frames are %zux%zu, shown to the guest as a centered 4:3 picture.",
+            CVPixelBufferGetWidth(image),CVPixelBufferGetHeight(image)]];
+    }
     self.previous=now;
     [self.owner deliverFrame:frame slot:self.slot];
 }
@@ -226,10 +242,17 @@ static NSData *VIMCameraBlackFrame(void) {
     NSMutableData *frame=[NSMutableData dataWithLength:VIM_CAMERA_FRAME_BYTES];
     uint8_t *out=frame.mutableBytes;
     unsigned phase=patternPhase++;
+    // Geometry on the 4:3 picture the guest shows (each stored row twice): a
+    // black grid of 80-pixel squares and a centered circle reveal any stretch.
+    const NSInteger pictureHeight=2*VIM_CAMERA_HEIGHT,cx=VIM_CAMERA_WIDTH/2,cy=pictureHeight/2,radius=pictureHeight*3/8;
     for(NSInteger y=0;y<VIM_CAMERA_HEIGHT;y++) {
+        const NSInteger py=2*y+1;
         for(NSInteger x=0;x<VIM_CAMERA_WIDTH;x+=2) {
             NSInteger bar=((x+(NSInteger)(phase*8))%VIM_CAMERA_WIDTH)/(VIM_CAMERA_WIDTH/8);
             const uint8_t *color=bars[bar];
+            NSInteger dx=x+1-cx,dy=py-cy,d2=dx*dx+dy*dy;
+            if(d2<=radius*radius)color=d2>=(radius-6)*(radius-6)?bars[7]:bars[0];
+            if((x+1)%80<2||py%80<2)color=bars[7];
             uint8_t y0,u,v;
             VIMCameraYUY2Sample(color[0],color[1],color[2],&y0,&u,&v);
             out[0]=y0;out[1]=u;out[2]=y0;out[3]=v;out+=4;

@@ -900,19 +900,19 @@
         }
       }
     },
-    "appdelegate.developers": {
+    "appdelegate.developers-list": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Developers: %@, %@, %@, %@, %@, and %@"
+            "value": "Developers: %@, and %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "开发者：%@、%@、%@、%@、%@和%@"
+            "value": "开发者：%@和%@"
           }
         }
       }

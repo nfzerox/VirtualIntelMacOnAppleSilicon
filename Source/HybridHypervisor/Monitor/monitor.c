@@ -330,6 +330,10 @@ typedef struct {
 } View;
 static View views[MAX_VIEWS];
 static u32 view_count;
+// Views in use at once. Each view's ASID is view_asid(idx) in TTBR0[63:48]; a host whose
+// ID_AA64MMFR0_EL1.ASIDBits is 0 (M1..M3) keeps only ASID[7:0], so views 255 apart would share TLB
+// entries across x86 address spaces. Such hosts hold at most 255 views (ASIDs 1..255); mon_init sets this.
+static u32 view_limit = MAX_VIEWS;
 static u32 shadow_evict_seq;
 static u32 shared_pt_epoch_seq;
 // Each view has a return stack per vCPU: two vCPUs can run one address space at once.
@@ -1043,6 +1047,8 @@ static inline bool view_pinned(u32 idx) {
 
 static void view_drop(u32 best);
 
+static bool keepers_release_stale(void);
+
 static u32 view_evict(void) {
     u32 best = MAX_VIEWS;
     for (u32 i = 0; i < view_count; i++) {
@@ -1143,10 +1149,12 @@ static View *view_find_locked(u64 cr3_key, u32 cpl) {
                 break;
             }
         if (idx == MAX_VIEWS) {
-            if (view_count < MAX_VIEWS) {
+            if (view_count < view_limit) {
                 idx = view_count++;
             } else {
                 idx = view_evict();
+                if (idx == MAX_VIEWS && keepers_release_stale())
+                    idx = view_evict();
                 if (idx == MAX_VIEWS) {
                     if (smp) {
                         bool any_dropping = false;
@@ -1267,20 +1275,20 @@ static View *view_find(u64 cr3_key, u32 cpl) {
 
 // The view that keeps code marks for a shared kernel domain: whichever view first translated from it. It is not evicted, so a write to a
 // kernel PTE always meets a mark, however many views have come and gone. Shortcut: a fixed table, more slots than kernels use.
+static struct {
+    u64 target;
+    u32 view;
+} domain_keepers[16];
+static u32 domain_keeper_count;
 static View *domain_keeper(u64 pml4e_target, View *requester) {
-    static struct {
-        u64 target;
-        u32 view;
-    } keepers[16];
-    static u32 count;
-    for (u32 i = 0; i < count; i++)
-        if (keepers[i].target == pml4e_target)
-            return &views[keepers[i].view];
-    if (count == 16)
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        if (domain_keepers[i].target == pml4e_target)
+            return &views[domain_keepers[i].view];
+    if (domain_keeper_count == 16)
         stop(STOP_UNSUPPORTED, 0, 16, pml4e_target, 0);
-    keepers[count].target = pml4e_target;
-    keepers[count].view = (u32)(requester - views);
-    count++;
+    domain_keepers[domain_keeper_count].target = pml4e_target;
+    domain_keepers[domain_keeper_count].view = (u32)(requester - views);
+    domain_keeper_count++;
     requester->keeper = 1;
     return requester;
 }
@@ -1649,12 +1657,13 @@ static void link_here(u64 site, u32 kind, u64 arm) {
 // contents can change for every view at once, and only the keeper sees that: its shadow carries the code marks, and it stays while it maps the directory.
 static struct {
     u64 directory, first_cr3;
+    u64 va; // an address inside the domain, where keepers_release_stale walks a keeper's tables
     u32 first_view, keeper; // keeper is valid once shared
 } shared_seen[SHARED_USER_DIRS + 256];
 #define SHARED_SEEN (SHARED_USER_DIRS + 256)
 static u32 shared_seen_next, shared_seen_used;
 
-static int shared_row_lookup_or_add(u64 directory, const View *v) {
+static int shared_row_lookup_or_add(u64 directory, const View *v, u64 rip) {
     for (u32 i = 0; i < shared_seen_used; i++) {
         if (shared_seen[i].directory != directory)
             continue;
@@ -1681,6 +1690,7 @@ static int shared_row_lookup_or_add(u64 directory, const View *v) {
     shared_seen[shared_seen_next].directory = directory;
     shared_seen[shared_seen_next].first_cr3 = v->cr3;
     shared_seen[shared_seen_next].first_view = (u32)(v - views);
+    shared_seen[shared_seen_next].va = rip;
     if (shared_seen_next + 1 > shared_seen_used)
         shared_seen_used = shared_seen_next + 1;
     shared_seen_next = (shared_seen_next + 1) % SHARED_SEEN;
@@ -1698,13 +1708,13 @@ static int shared_row(const Walk *w, const View *v, u64 rip) {
         u64 directory = engine_shared_compat_domain(rip, *w->chain[1] & X_ADDR);
         if (c->cpl == 0)
             directory |= SHARED_COMPAT_KERNEL;
-        return shared_row_lookup_or_add(directory, v);
+        return shared_row_lookup_or_add(directory, v, rip);
     }
-    int row = shared_row_lookup_or_add(*w->chain[2] & X_ADDR, v);
+    int row = shared_row_lookup_or_add(*w->chain[2] & X_ADDR, v, rip);
     if (row >= 0)
         return row;
     if (w->leaf_level == 0 && engine_shared_user_pt_address(rip))
-        return shared_row_lookup_or_add(engine_shared_user_pt_domain(rip, *w->chain[1] & X_ADDR), v);
+        return shared_row_lookup_or_add(engine_shared_user_pt_domain(rip, *w->chain[1] & X_ADDR), v, rip);
     return -1;
 }
 
@@ -1745,8 +1755,82 @@ static void shared_mark(int row, u64 va, View *v) {
         if (shared_domain_of_walk(&own, va, directory) != directory)
             return; // the block's own page is gone from under it: its next use faults
     }
+    k->keeper = 1; // keepers_release_stale may have released it, and its slot may hold a new view since
     track_root(k, va, &own);
     mark_x_slot(shadow_slot(k, va, &own, 0, 0));
+}
+
+// Every view is a keeper or running: frees one for view_evict. A shared domain's keeper stays only while it maps the domain: once its tables
+// lead elsewhere, the zap that changed them killed what it had marked (shared_mark hands the role on lazily, at the domain's next mark).
+// Processes that came and went leave such keepers behind, one per domain, and on a host with 8-bit ASIDs (255 views) live and stale keepers
+// alike can fill every view. First releases each keeper that maps none of the active domains it keeps and is no kernel domain's keeper. If
+// none, the least recently used user-domain keeper loses its shadow as shadow_drop_all would take it, with zaps that kill what it marked,
+// and its role: shared_mark gives the role to the next view that marks there. True if a view may now go.
+static void keeper_drop_shadow(u32 k);
+static bool keepers_release_stale(void) {
+    static u8 needed[MAX_VIEWS];
+    for (u32 i = 0; i < view_count; i++)
+        needed[i] = 0;
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        needed[domain_keepers[i].view] = 1;
+    for (u32 r = 0; r < shared_seen_used; r++) {
+        u64 directory = shared_seen[r].directory;
+        u32 k = shared_seen[r].keeper;
+        if (k >= view_count || needed[k] || views[k].valid != 1 || !views[k].keeper)
+            continue;
+        bool active = false;
+        for (u32 d = 0; d < c0->shared_dir_count && !active; d++)
+            active = c0->shared_dirs[d] == directory;
+        if (!active)
+            continue;
+        u64 va = shared_seen[r].va;
+        walk_any_tables = true; // as in shared_mark: it may be a dead process's tables
+        Walk own = x86_walk(views[k].cr3, va, 0, false);
+        walk_any_tables = false;
+        if (shared_domain_of_walk(&own, va, directory) == directory)
+            needed[k] = 1;
+    }
+    bool any = false;
+    for (u32 i = 0; i < view_count; i++)
+        if (views[i].valid == 1 && views[i].keeper && !needed[i]) {
+            views[i].keeper = 0;
+            any = true;
+        }
+    if (any)
+        return true;
+    for (u32 i = 0; i < domain_keeper_count; i++)
+        needed[domain_keepers[i].view] = 2;
+    u32 best = MAX_VIEWS;
+    for (u32 i = 0; i < view_count; i++) {
+        if (views[i].valid != 1 || !views[i].keeper || needed[i] == 2 || views[i].pin_count || i == c->view)
+            continue;
+        if (best != MAX_VIEWS && views[i].last_used >= views[best].last_used)
+            continue;
+        best = i;
+    }
+    if (best == MAX_VIEWS)
+        return false;
+    keeper_drop_shadow(best);
+    views[best].keeper = 0;
+    return true;
+}
+
+// Zaps every entry of view k's shadow while it is still a keeper, so that each code mark it carries takes its translations with it.
+static void keeper_drop_shadow(u32 k) {
+    __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&shadow_evict_seq, 1, __ATOMIC_RELEASE);
+    zap_why = KILL_RECLAIM;
+    View *v = &views[k];
+    ShadowDesc *d0 = &desc[pool_index((void *)v->root0)], *d1 = &desc[pool_index((void *)v->root1)];
+    for (int n = 0; n < 256; n++) {
+        u64 *r0 = (u64 *)v->root0 + n, *r1 = (u64 *)v->root1 + 256 + n;
+        if (*r0)
+            zap_entry(r0, d0);
+        if (*r1)
+            zap_entry(r1, d1);
+    }
+    __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(k) << 48));
+    reset_all_return_stacks();
 }
 
 // The stack grows down from the top of this vCPU's slot toward its MonCpu, with nothing between. Going past would write over this vCPU's own state and show up as anything at all.
@@ -6095,6 +6179,8 @@ void mon_init(void) {
     hole_entry_ram = desc_hole[1];
     if (desc_hole[2])
         priv_ipa = desc_hole[2];
+    if (!((RSR(id_aa64mmfr0_el1) >> 4) & 0xf)) // ASIDBits 0: 8-bit ASIDs (M1..M3)
+        view_limit = MAX_VIEWS < 255 ? MAX_VIEWS : 255;
     View *v = view_find(cr3_key(c->cr3), view_mode());
     c->view = (u32)(v - views);
     if (!me->rs_saved[c->view]) // built by another vCPU

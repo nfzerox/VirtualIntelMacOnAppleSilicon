@@ -363,6 +363,22 @@ int main(void) {
         if (picture.length != VIM_CAMERA_FRAME_BYTES || pixels[0] != 82 || pixels[1] != 91 ||
             pixels[2] != 82 || pixels[3] != 240)
             Fail("a camera buffer was not scaled to 640x240 YUY2");
+        {
+            // A 16:9 host picture: red side bars outside its centered 4:3 area.
+            const NSInteger width = 160, height = 90, side = (width - height * 4 / 3) / 2;
+            NSMutableData *wide = [NSMutableData dataWithLength:(NSUInteger)(width * height * 4)];
+            uint8_t *bgra = wide.mutableBytes;
+            for (NSInteger i = 0; i < width * height; i++) {
+                NSInteger x = i % width;
+                BOOL outside = x < side || x >= width - side;
+                bgra[i * 4] = 0; bgra[i * 4 + 1] = outside ? 0 : 255;
+                bgra[i * 4 + 2] = outside ? 255 : 0; bgra[i * 4 + 3] = 255;
+            }
+            picture = VIMCameraYUY2FromBGRA(bgra, width, height, width * 4);
+            pixels = picture.bytes;
+            for (NSUInteger i = 0; picture && i < picture.length; i += 4)
+                if (pixels[i + 3] > 200) Fail("a 16:9 camera was squeezed instead of center-cropped to 4:3");
+        }
         for (NSDictionary *device in VIMHostCameraDevices()) {
             if (![device[@"Name"] isKindOfClass:NSString.class] || ![device[@"UID"] length])
                 Fail("camera enumeration did not keep a name and unique id");

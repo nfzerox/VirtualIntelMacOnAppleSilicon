@@ -595,13 +595,20 @@
 - (void)showAbout:(id)sender {
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.alignment=NSTextAlignmentCenter;paragraph.paragraphSpacing=5;
     NSArray *developers=@[@[@"Damon Lu",@"https://github.com/WhatDamon"],
+        @[@"Dan Chapman",@"https://github.com/dantchapman"],
         @[@"Ely Wright",@"https://github.com/KiwiOnGit"],
         @[@"Nihaal Sharma",@"https://github.com/neon443"],
+        @[@"nyg",@"https://github.com/nyg"],
+        @[@"Ryan Rule-Hoffman",@"https://github.com/Ry6000"],
+        @[@"Théo Marie De Roy",@"https://github.com/theoderoy"],
         @[@"UrkiMimi",@"https://github.com/UrkiMimi"],
         @[@"Zach Bennoui",@"https://github.com/ZachB100"],
         @[@"いえなが",@"https://github.com/ienaga045"]];
-    NSString *developerLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.developers", @"Developers: %@, %@, %@, %@, %@, and %@"),
-        developers[0][0],developers[1][0],developers[2][0],developers[3][0],developers[4][0],developers[5][0]];
+    NSMutableArray *names=[NSMutableArray array];
+    for(NSArray *developer in developers)[names addObject:developer[0]];
+    NSString *last=names.lastObject;[names removeLastObject];
+    NSString *developerLine=[NSString stringWithFormat:VIMLocalized(@"appdelegate.developers-list", @"Developers: %@, and %@"),
+        [names componentsJoinedByString:VIMLocalized(@"ui.list-separator", @", ")],last];
     NSString *project=[developerLine stringByAppendingFormat:@"\n%@",VIMLocalized(@"app.project-on-github", @"Project on GitHub")];
     NSMutableAttributedString *credits=[[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:VIMLocalized(@"appdelegate.gpu-acceleration-and-app-ui-by-nfzerox-hybrid-hypervisor", @"GPU Acceleration and App UI by nfzerox\nHybrid Hypervisor by Sam Henri Gold\n%@"),project]
         attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph,NSUnderlineStyleAttributeName:@0}];
