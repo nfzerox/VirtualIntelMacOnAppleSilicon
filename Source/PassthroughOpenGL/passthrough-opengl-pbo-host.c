@@ -141,7 +141,7 @@ static int DGHostPBOPixels(struct DGHostContext *c,struct DGMessage *m)
      * Conservative per-context tracking also covers different bind targets.
      * Cross-context app synchronization remains the application's contract. */
 #if defined(__aarch64__) || defined(__arm64__)
-    if(!reading && !invalid_input && c->pbo_writes_pending) { glFinish();c->pbo_writes_pending=0; }
+    if(!reading && !invalid_input) DGFinishPendingPBOWrites(c);
 #endif
     const void *offset=(const void *)(uintptr_t)m->args[11];
     if(reading && c->profile==kCGLOGLPVersion_Legacy && width && height &&

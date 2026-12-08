@@ -4,6 +4,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// One helper per connection. All public methods are main-thread only.
 @interface VIMDisplayConnection : NSObject
 @property(nonatomic, readonly) NSString *socketPath;
+/// When enabled, advertises an authenticated Mach IOSurface endpoint to the PVG helper after HELLO.
+@property(nonatomic) BOOL pvgSurfaceTransportEnabled;
 /// Optional host renderer capability endpoint; absent on the normal CPU path.
 - (nullable NSString *)enableSurfaceTransportForRendererPID:(pid_t)pid error:(NSError **)error;
 - (void)disableSurfaceTransport;

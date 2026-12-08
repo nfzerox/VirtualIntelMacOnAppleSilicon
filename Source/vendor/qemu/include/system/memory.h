@@ -1928,6 +1928,8 @@ void memory_region_reset_dirty(MemoryRegion *mr, hwaddr addr,
  * @size: the size, in bytes, of the range being flushed.
  */
 void memory_region_flush_rom_device(MemoryRegion *mr, hwaddr addr, hwaddr size);
+void memory_region_invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
+                                            hwaddr length);
 
 /**
  * memory_region_set_readonly: Turn a memory region read-only (or read-write)

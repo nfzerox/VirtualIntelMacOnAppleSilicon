@@ -133,40 +133,27 @@ int main(int argc, const char *argv[]) {
             NSButton *continueButton=ButtonForAction(creation.window.contentView,NSSelectorFromString(@"continueToConfiguration:"));
             Check([continueButton.title isEqual:chinese?@"继续":@"Continue"],
                 @"The actual version picker retained an English Continue button");
-            BOOL experimental=[defaults boolForKey:@"VIMEnableExperimentalModernGuests"];
             NSArray<NSButton *> *choices=[creation valueForKey:@"systemOptions"];
             NSPopUpButton *selection=[creation valueForKey:@"system"];
-            Check(choices.count==(experimental?18:14)&&selection.numberOfItems==(experimental?18:13),
-                @"The shipped/experimental picker does not match its actual selectable guest list");
+            Check(choices.count==18&&selection.numberOfItems==18,
+                @"The picker does not match its actual selectable guest list");
             BOOL introPlacement=NO;
             for(NSLayoutConstraint *constraint in creation.window.contentView.constraints) {
                 id item=constraint.firstItem;
                 if(constraint.firstAttribute==NSLayoutAttributeTop&&constraint.secondAttribute==NSLayoutAttributeBottom&&
                    [item isKindOfClass:NSTextField.class]&&[[(NSTextField *)item stringValue] isEqual:
                        VIMLocalized(@"creation.choose-a-version-to-run-the-intel-or-powerpc-apps", @"Choose a version to run the Intel or PowerPC apps you love and revisit classic Mac designs. Every version supports graphics acceleration.")]) {
-                    introPlacement=constraint.constant==(experimental?9:4);
+                    introPlacement=constraint.constant==9;
                 }
             }
             Check(introPlacement,@"The two-column introduction/grid did not move up5points independently of the heading");
             for(NSButton *choice in choices) {
-                Check([[choice valueForKey:@"columns"] unsignedIntegerValue]==(experimental?3:2),
+                Check([[choice valueForKey:@"columns"] unsignedIntegerValue]==3,
                     @"Keyboard navigation uses the wrong column count");
                 Check(choice.bounds.size.height==46||choice.fittingSize.height==46||
                     [choice.constraints filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSLayoutConstraint *constraint,NSDictionary *bindings){
                         return constraint.firstAttribute==NSLayoutAttributeHeight&&constraint.constant==46;
                     }]].count>0,@"Creation rows lost shipping2.1's46-point height");
-            }
-            if(!experimental) {
-                NSInteger selected=selection.indexOfSelectedItem;
-                NSButton *recommendation=choices.lastObject;
-                Check(recommendation.action==NSSelectorFromString(@"showNewerSystems:")&&
-                    [[recommendation valueForKey:@"recommendation"] boolValue],@"The fake Monterey row could start a creation");
-                [creation.window orderFront:nil];[recommendation performClick:nil];
-                NSPopover *popover=[creation valueForKey:@"otherSystemsPopover"];
-                NSTextView *body=(id)popover.contentViewController.view.subviews.firstObject;
-                Check([body.string containsString:@"Monterey"]&&selection.indexOfSelectedItem==selected,
-                    @"The Monterey recommendation changed the selected guest or lost its content");
-                popover.animates=NO;[popover close];
             }
             NSButton *otherSystems=ButtonForAction(creation.window.contentView,NSSelectorFromString(@"showOtherSystems:"));
             Check(otherSystems!=nil,@"The blue alternatives link is missing");
@@ -270,7 +257,7 @@ int main(int argc, const char *argv[]) {
             }
             NSWindowController *settings = [[NSClassFromString(@"VIMConfigurationWindow") alloc] initWithWindow:nil];
             [settings setValue:alpha forKey:@"machine"];
-            [settings setValue:@5 forKey:@"hardwareIndex"];
+            [settings setValue:@6 forKey:@"hardwareIndex"]; // Hard Disk, after Camera
             NSView *diskPane = [settings hardware];
             NSButton *reclaim = MaintenanceButton(diskPane, -1), *compress = MaintenanceButton(diskPane, 1);
             Check([reclaim.title isEqual:chinese ? @"释放空间…" : @"Reclaim Space…"], @"Disk space reclamation action was not localized");
@@ -288,7 +275,7 @@ int main(int argc, const char *argv[]) {
                 progress:^(NSString *phase, double fraction) {} completion:^(NSDictionary *result, NSError *error) {} error:&invalidRequest];
             Check(!started && [invalidRequest.localizedDescription isEqual:chinese ? @"此虚拟Intel Mac的磁盘维护请求无效。" : @"This Mac’s disk maintenance request is invalid."], @"Disk maintenance validation errors were not localized");
             (void)menus;
-            printf("Production picker (%s), menus and sorting localization passed: %s\n",experimental?"experimental":"shipping",argv[argc - 1]);
+            printf("Production picker, menus and sorting localization passed: %s\n",argv[argc - 1]);
         } @finally {
             [defaults removePersistentDomainForName:domain];
         }

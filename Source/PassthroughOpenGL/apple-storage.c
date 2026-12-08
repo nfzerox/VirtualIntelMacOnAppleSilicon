@@ -301,6 +301,33 @@ static void VIMAppleResponsible(GLIContext ctx,GLenum type,GLuint name,GLint pid
     if(o) o->responsible_pid=pid;else c->error=GL_OUT_OF_MEMORY;
     pthread_mutex_unlock(&c->group->lock);
 }
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 1040
+/* Tiger's WindowServer calls glTestObjectAPPLE(GL_TEXTURE) and
+ * glFinishObjectAPPLE(GL_TEXTURE) inside CGXGLWaitTexture / CGXGLTestTexture
+ * before reusing a layer texture's client memory (~45% of CGXUpdateDisplay).
+ * Every TexImage/TexSubImage upload here copies guest pixels synchronously
+ * before returning, so no texture ever reads guest client memory after return.
+ * Answer GL_TEXTURE queries locally for Tiger's WindowServer without a
+ * synchronous host round-trip; other object types and processes keep the host. */
+static int VIMLocalTextureTests(void)
+{
+    static int cached=-1;
+    if(cached<0){const char *name=getprogname();cached=name && !strcmp(name,"WindowServer");}
+    return cached;
+}
+static GLboolean VIMAppleTestObject(GLIContext ctx,GLenum object,GLuint name)
+{
+    if(object==GL_TEXTURE && name && !((struct VIMContext *)ctx)->inside_begin && VIMLocalTextureTests())
+        return GL_TRUE;
+    return VIMDispatch_test_object_APPLE(ctx,object,name);
+}
+static void VIMAppleFinishObject(GLIContext ctx,GLenum object,GLuint name)
+{
+    if(object==GL_TEXTURE && name && !((struct VIMContext *)ctx)->inside_begin && VIMLocalTextureTests())
+        return;
+    VIMDispatch_finish_object_APPLE(ctx,object,name);
+}
+#endif
 static void VIMInstallAppleTextureParameters(GLIFunctionDispatch *d)
 {
     /* The private 10.9 automatic-mipmap bit is not a portable host-driver
@@ -308,6 +335,10 @@ static void VIMInstallAppleTextureParameters(GLIFunctionDispatch *d)
     d->tex_parameteri=VIMAppleTexParameteri;d->tex_parameterf=VIMAppleTexParameterf;
     d->tex_parameteriv=VIMAppleTexParameteriv;d->tex_parameterfv=VIMAppleTexParameterfv;
     d->get_tex_parameteriv=VIMAppleGetTexParameteriv;d->get_tex_parameterfv=VIMAppleGetTexParameterfv;
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 1040
+    d->test_object_APPLE=VIMAppleTestObject;
+    d->finish_object_APPLE=VIMAppleFinishObject;
+#endif
 }
 static void VIMInstallAppleStorage(GLIFunctionDispatch *d)
 {

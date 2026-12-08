@@ -899,6 +899,8 @@ void ehci_reset(void *opaque)
     USBDevice *devs[EHCI_PORTS];
 
     trace_usb_ehci_reset();
+    s->flr_hold = false;
+    s->flr_expired = false;
 
     /*
      * Do the detach before touching portsc, so that it correctly gets send to
@@ -952,6 +954,95 @@ static void ehci_caps_write(void *ptr, hwaddr addr,
 {
 }
 
+static void ehci_work_bh(void *opaque);
+static void ehci_update_frindex(EHCIState *ehci, int uframes);
+static void ehci_advance_periodic_state(EHCIState *ehci);
+
+/*
+ * Frame list rollover hand-off.
+ *
+ * macOS (IOUSBHostFamily) numbers frames as rollovers * 8192 + FRINDEX,
+ * counting a rollover when its FLR handler runs, and adds one more rollover
+ * itself only while FRINDEX is below 16 and its last rollover is over 0.5 s
+ * old. On hardware the handler runs within microseconds of the wrap. A
+ * guest vCPU can take milliseconds, and a completion scan on another vCPU
+ * that reads FRINDEX past 15 before the rollover is counted gets a frame
+ * number 1024 frames low; the scan then skips every interrupt endpoint and
+ * that completion is never reaped (Tahoe: the pointer freezes until a key
+ * press makes the keyboard interrupt).
+ *
+ * So while the FLR interrupt is enabled, the schedule pauses just after
+ * each wrap until the guest has handled FLR: up to EHCI_FLR_HOLD_UFRAMES
+ * past it; once the guest has read FLR in USBSTS, one microframe per FRINDEX
+ * read up to EHCI_FLR_HOLD_SEEN_UFRAMES (its handler times the wrap by
+ * waiting up to 1 ms for FRINDEX to change); and freely once it acknowledges
+ * FLR. Every read in the window is below 16, so
+ * the guest's own correction yields the right frame whether or not it has
+ * counted the rollover yet. A guest that never acknowledges is released
+ * after EHCI_FLR_HOLD_MAX_NS.
+ */
+#define EHCI_FLR_HOLD_UFRAMES       8
+#define EHCI_FLR_HOLD_SEEN_UFRAMES  15
+#define EHCI_FLR_HOLD_MAX_NS        (50 * SCALE_MS)
+
+static void ehci_flr_release(EHCIState *s)
+{
+    if (s->flr_hold) {
+        s->flr_hold = false;
+        if (ehci_enabled(s)) {
+            qemu_bh_schedule(s->async_bh);
+        }
+    }
+}
+
+/* How many of @uframes may run now, given the rollover hand-off. */
+static uint64_t ehci_flr_allowance(EHCIState *s, uint64_t uframes)
+{
+    uint32_t pos = s->frindex % 0x2000;
+
+    if (!(s->usbintr & USBSTS_FLR)) {
+        s->flr_hold = false;
+        return uframes;
+    }
+    if (s->flr_hold &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->flr_hold_until_ns) {
+        /*
+         * The guest has not handled FLR in time (a descheduled vCPU, or its
+         * memory being paged back in). FRINDEX now runs past 15 before the
+         * rollover is counted, so a completion scan in this window can skip
+         * the periodic schedule. Remember it: once the guest acknowledges
+         * FLR, prompt one more scan (see the USBSTS write).
+         */
+        uint32_t n = ++s->flr_expired_count;
+
+        s->flr_hold = false;
+        s->flr_expired = true;
+        if ((n & (n - 1)) == 0) {
+            fprintf(stderr, "PVG USB: guest handled no frame list rollover "
+                    "within %d ms (%u times)\n",
+                    (int)(EHCI_FLR_HOLD_MAX_NS / SCALE_MS), n);
+        }
+    }
+    if (s->flr_hold) {
+        return pos >= EHCI_FLR_HOLD_UFRAMES ? 0 :
+               MIN(uframes, EHCI_FLR_HOLD_UFRAMES - pos);
+    }
+    /* Stop at the wrap, so the hold starts there. */
+    return MIN(uframes, 0x2000 - pos);
+}
+
+/*
+ * Time spent stopped at a wrap is not owed afterwards: the controller simply
+ * paused. Catching it up would jump FRINDEX ahead in one step, and the
+ * guest's rollover timing needs to see it move one microframe at a time.
+ */
+static void ehci_flr_drop_time(EHCIState *s, int64_t now)
+{
+    if (now - s->last_run_ns >= UFRAME_TIMER_NS) {
+        s->last_run_ns = now - (now - s->last_run_ns) % UFRAME_TIMER_NS;
+    }
+}
+
 static uint64_t ehci_opreg_read(void *ptr, hwaddr addr,
                                 unsigned size)
 {
@@ -960,8 +1051,55 @@ static uint64_t ehci_opreg_read(void *ptr, hwaddr addr,
 
     switch (addr) {
     case FRINDEX:
-        /* Round down to mult of 8, else it can go backwards on migration */
-        val = s->frindex & ~7;
+        /*
+         * On hardware FRINDEX counts every 125 us. Here it only moves when
+         * the frame timer runs, which is 1 ms or (idle) much longer apart,
+         * so bring the schedule up to now before reporting it. Drivers time
+         * against it: macOS 26's EHCI driver waits at most 1 ms for FRINDEX
+         * to change when it handles a frame list rollover; if it never sees
+         * a change it records no rollover time, and its frame counter then
+         * runs 1024 frames ahead right after each wrap. Its completion scan
+         * skips the periodic schedule until the counter catches up, so a
+         * finished tablet transfer is left unreaped and the pointer stops
+         * until another device (a key press) interrupts. Processing the
+         * frames here also keeps every frame before the value read already
+         * executed, as the driver's completion scan assumes. Around each
+         * wrap, ehci_flr_allowance keeps the value consistent with the
+         * guest's rollover count.
+         */
+        if (s->flr_hold) {
+            if (s->flr_hold_limit == EHCI_FLR_HOLD_SEEN_UFRAMES &&
+                s->frindex % 0x2000 < EHCI_FLR_HOLD_SEEN_UFRAMES &&
+                !s->working) {
+                /*
+                 * The guest's rollover handler is waiting for FRINDEX to
+                 * change: step one microframe per read. Catching up all
+                 * elapsed time here would jump straight to the limit and
+                 * then never change, and macOS gives up after 1 ms and
+                 * mis-numbers frames after the next wrap.
+                 */
+                ehci_update_frindex(s, 1);
+                if ((s->frindex & 7) == 0) {
+                    ehci_advance_periodic_state(s);
+                }
+            }
+        } else if (ehci_enabled(s) && !s->working &&
+                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->last_run_ns >=
+                   UFRAME_TIMER_NS) {
+            ehci_work_bh(s);
+        }
+        val = s->frindex;
+        break;
+    case USBSTS:
+        val = s->usbsts;
+        if (s->flr_hold && (val & USBSTS_FLR)) {
+            /*
+             * The guest's rollover handler has seen FLR and counts the
+             * rollover next; let FRINDEX move on (still below 16) so its
+             * timing of the wrap sees it change.
+             */
+            s->flr_hold_limit = EHCI_FLR_HOLD_SEEN_UFRAMES;
+        }
         break;
     default:
         val = s->opreg[addr >> 2];
@@ -1117,12 +1255,29 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
         val &= USBSTS_RO_MASK;
         /* bits 0 through 5 are R/WC */
         ehci_clear_usbsts(s, val);
+        if (val & USBSTS_FLR) {
+            ehci_flr_release(s);
+            if (s->flr_expired) {
+                /*
+                 * The rollover is counted now. A scan that ran while it was
+                 * not may have skipped a finished interrupt transfer (the
+                 * tablet's), and nothing else would rescan until another
+                 * device interrupts, e.g. a key press. Ask for that scan.
+                 */
+                s->flr_expired = false;
+                ehci_raise_irq(s, USBSTS_INT);
+                qemu_bh_schedule(s->async_bh);
+            }
+        }
         val = s->usbsts;
         ehci_update_irq(s);
         break;
 
     case USBINTR:
         val &= USBINTR_MASK;
+        if (!(val & USBSTS_FLR)) {
+            ehci_flr_release(s);
+        }
         if (ehci_enabled(s) && (USBSTS_FLR & val)) {
             qemu_bh_schedule(s->async_bh);
         }
@@ -2319,6 +2474,12 @@ static void ehci_update_frindex(EHCIState *ehci, int uframes)
     /* Generate FLR interrupt if frame index rolls over 0x2000 */
     if ((ehci->frindex % 0x2000) + uframes >= 0x2000) {
         ehci_raise_irq(ehci, USBSTS_FLR);
+        if (ehci->usbintr & USBSTS_FLR) {
+            ehci->flr_hold = true;
+            ehci->flr_hold_limit = EHCI_FLR_HOLD_UFRAMES;
+            ehci->flr_hold_until_ns =
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + EHCI_FLR_HOLD_MAX_NS;
+        }
     }
 
     /*
@@ -2359,10 +2520,16 @@ static void ehci_work_bh(void *opaque)
         need_timer++;
 
         if (uframes > (ehci->maxframes * 8)) {
-            skipped_uframes = uframes - (ehci->maxframes * 8);
+            uint64_t behind = uframes - (ehci->maxframes * 8);
+
+            skipped_uframes = ehci_flr_allowance(ehci, behind);
             ehci_update_frindex(ehci, skipped_uframes);
             ehci->last_run_ns += UFRAME_TIMER_NS * skipped_uframes;
             uframes -= skipped_uframes;
+            if (skipped_uframes < behind) {
+                ehci_flr_drop_time(ehci, t_now);
+                uframes = 0;
+            }
             trace_usb_ehci_skipped_uframes(skipped_uframes);
         }
 
@@ -2380,6 +2547,10 @@ static void ehci_work_bh(void *opaque)
                     break;
                 }
             }
+            if (!ehci_flr_allowance(ehci, 1)) {
+                ehci_flr_drop_time(ehci, t_now);
+                break;
+            }
             if (ehci->periodic_sched_active) {
                 ehci->periodic_sched_active--;
             }
@@ -2391,8 +2562,13 @@ static void ehci_work_bh(void *opaque)
         }
     } else {
         ehci->periodic_sched_active = 0;
-        ehci_update_frindex(ehci, uframes);
-        ehci->last_run_ns += UFRAME_TIMER_NS * uframes;
+        uint64_t allowed = ehci_flr_allowance(ehci, uframes);
+
+        ehci_update_frindex(ehci, allowed);
+        ehci->last_run_ns += UFRAME_TIMER_NS * allowed;
+        if (allowed < uframes) {
+            ehci_flr_drop_time(ehci, t_now);
+        }
     }
 
     if (ehci->periodic_sched_active) {
@@ -2425,7 +2601,10 @@ static void ehci_work_bh(void *opaque)
          * If we've raised int, we speed up the timer, so that we quickly
          * notice any new packets queued up in response
          */
-        if (ehci->int_req_by_async && (ehci->usbsts & USBSTS_INT)) {
+        if (ehci->flr_hold) {
+            /* Recheck the hand-off within a frame. */
+            expire_time = t_now + FRAME_TIMER_NS;
+        } else if (ehci->int_req_by_async && (ehci->usbsts & USBSTS_INT)) {
             expire_time = t_now +
                 NANOSECONDS_PER_SECOND / (FRAME_TIMER_FREQ * 4);
             ehci->int_req_by_async = false;

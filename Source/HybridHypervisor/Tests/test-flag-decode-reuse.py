@@ -50,7 +50,7 @@ PREFIX = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "tr_internal.h"
-bool tr_compat, tr_precise_flags, tr_has_tzcnt, tr_hybrid;
+bool tr_compat, tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid;
 int tr_cpl;
 static u8 text[4096];
 static const u64 page = 0x100000;

@@ -129,7 +129,8 @@ static NSError *VIMDisplayError(NSString *message) {
     NSAssert(NSThread.isMainThread, @"Main-thread lifecycle");
     if (!(self = [super init])) return nil;
     _peer = -1; _lock = [NSLock new]; _view = view; _failure = [failure copy];
-    _writer = dispatch_queue_create("com.mac.virtualintelmac.display.requests", DISPATCH_QUEUE_SERIAL);
+    _writer = dispatch_queue_create("com.mac.virtualintelmac.display.requests",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     // Short path avoids sockaddr_un's 104-byte limit even with long home paths.
     char directory[] = "/tmp/vim-display.XXXXXX";
     if (!mkdtemp(directory)) {
@@ -222,6 +223,28 @@ static NSError *VIMDisplayError(NSString *message) {
         else close(frameFD);
     });
     if (!installed) return installationError ?: VIMDisplayError(VIMLocalized(@"displayconnection.the-guest-display-was-closed", @"The guest display was closed."));
+    if (self.pvgSurfaceTransportEnabled) {
+        pid_t peerPID = 0; socklen_t pidLen = sizeof(peerPID);
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidLen) == 0 && peerPID > 0) {
+            __block NSString *surfaceService = nil;
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                if (!self.stopped && self.pvgSurfaceTransportEnabled && !self.surfaceListener)
+                    surfaceService = [self enableSurfaceTransportForRendererPID:peerPID error:NULL];
+            });
+            NSData *nameData = [surfaceService dataUsingEncoding:NSUTF8StringEncoding];
+            if (nameData.length > 0 && nameData.length <= 255) {
+                dispatch_async(self.writer, ^{
+                    VIMDisplayMessage msg = {.magic=VIMDisplayMagic, .operation=10, .width=(uint32_t)nameData.length};
+                    [self.lock lock];
+                    BOOL ok = !self.stopped && self.peer >= 0 &&
+                        VIMTransfer(self.peer, &msg, sizeof(msg), YES) &&
+                        VIMTransfer(self.peer, (void *)nameData.bytes, nameData.length, YES);
+                    if (!ok && self.peer >= 0) shutdown(self.peer, SHUT_RDWR);
+                    [self.lock unlock];
+                });
+            }
+        }
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
     });

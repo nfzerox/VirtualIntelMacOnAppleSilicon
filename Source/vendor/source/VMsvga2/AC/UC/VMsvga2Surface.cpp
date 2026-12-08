@@ -271,6 +271,7 @@ IOReturn CLASS::clientClose()
 		IOLockLock(m_content_lock);m_content_closing=true;
 		endpoint=m_backing_loan_endpoint;if(endpoint)endpoint->retain();
 		if(m_context_waiters)IOLockWakeup(m_content_lock,const_cast<uint8_t*>(&bIsLocked),false);
+		IOLockWakeup(m_content_lock,&m_active_backing_loan,false);
 		IOLockUnlock(m_content_lock);
 	}
 	if(endpoint){
@@ -493,11 +494,36 @@ void CLASS::noteBackingChange()
 	m_shared_ram_pages=0;m_shared_ram_page_count=0;IOLockUnlock(m_content_lock);
 }
 HIDDEN
+IOReturn CLASS::waitForBackingLoan()
+{
+	while(!m_content_closing){
+		if(m_active_backing_loan){
+			// Never self-deadlock if this thread still owns the context lock.
+			// Submitted async deferred/writer loans clear m_context_owner to 0.
+			if(m_context_owner==current_thread())return kIOReturnCannotLock;
+			int awakened=IOLockSleep(m_content_lock,&m_active_backing_loan,THREAD_ABORTSAFE);
+			if(awakened==THREAD_INTERRUPTED)return kIOReturnAborted;
+			continue;
+		}
+		if(m_gpu_presentation && (bIsLocked&(128U>>vmSurfaceLockContext))){
+			if(m_context_owner==current_thread())break;
+			++m_context_waiters;
+			int awakened=IOLockSleep(m_content_lock,const_cast<uint8_t*>(&bIsLocked),THREAD_ABORTSAFE);
+			--m_context_waiters;
+			if(awakened==THREAD_INTERRUPTED)return kIOReturnAborted;
+			continue;
+		}
+		break;
+	}
+	return m_content_closing?kIOReturnOffline:kIOReturnSuccess;
+}
+HIDDEN
 IOReturn CLASS::beginContentWrite()
 {
 	if(m_gpu_primary)return m_gpu_primary->beginContentWrite();
 	IOLockLock(m_content_lock);
-	IOReturn error=m_content_closing?kIOReturnOffline:m_active_backing_loan?kIOReturnCannotLock:materializeGPU();
+	IOReturn error=waitForBackingLoan();
+	if(!error)error=materializeGPU();
 	if(!error) { ++m_content_writers;++m_content_epoch; }
 	IOLockUnlock(m_content_lock);return error;
 }
@@ -505,7 +531,9 @@ HIDDEN
 IOReturn CLASS::beginContentRead()
 {
 	if(m_gpu_primary)return m_gpu_primary->beginContentRead();
-	IOLockLock(m_content_lock);IOReturn error=m_content_closing?kIOReturnOffline:m_active_backing_loan?kIOReturnCannotLock:materializeGPU();
+	IOLockLock(m_content_lock);
+	IOReturn error=waitForBackingLoan();
+	if(!error)error=materializeGPU();
 	if(!error)++m_content_readers;
 	IOLockUnlock(m_content_lock);return error;
 }
@@ -519,13 +547,19 @@ HIDDEN
 void CLASS::discardGPU()
 {
 	if(m_gpu_hold && m_provider)m_provider->releaseGPUSurface(m_gpu_hold);
-	m_gpu_hold=0;m_gpu_epoch=0;
+	m_gpu_hold=0;m_gpu_epoch=0;m_gpu_presented_epoch=0;
 }
 HIDDEN
 IOReturn CLASS::materializeGPU()
 {
 	if(!m_gpu_hold)return kIOReturnSuccess;
 	if(!m_provider)return kIOReturnOffline;
+	if(m_identity_width!=static_cast<uint32_t>(m_scale.source.w) ||
+	   m_identity_height!=static_cast<uint32_t>(m_scale.source.h) ||
+	   m_identity_pitch!=m_scale.reserved[1]) {
+		discardGPU();
+		return kIOReturnSuccess;
+	}
 	IOMemoryDescriptor* memory=m_backing.vtb.md;
 	bool temporary=false,prepared=false;IOReturn error=kIOReturnSuccess;
 	if(!memory && m_backing.self) {
@@ -823,6 +857,8 @@ bool CLASS::allocBacking()
 	m_backing.self = static_cast<uint8_t*>(m_provider->VRAMRealloc(m_backing.self, m_backing.size));
 	if (!m_backing.self)
 		return allocGMRBacking();
+	if (m_gpu_presentation)
+		bzero(m_backing.self, m_backing.size);
 	m_backing.offset = reinterpret_cast<vm_offset_t>(m_backing.self) - CLIENT_ADDR_TO_UINTPTR_T(m_screenInfo.client_addr);
 	SFLog(2, "%s[%#x]: m_backing.offset is %#lx\n", __FUNCTION__, m_wID, FMT_LU(m_backing.offset));
 	m_backing.vtb.gmr_id = GMR_VRAM();
@@ -1500,10 +1536,12 @@ IOReturn CLASS::surface_read_lock_options(eIOAccelSurfaceLockBits options, IOAcc
 		return kIOReturnNotReady;
 	bzero(info, *infoSize);
 	IOLockLock(m_content_lock);
-	if(m_active_backing_loan || m_content_closing){IOLockUnlock(m_content_lock);return kIOReturnCannotLock;}
-	bool already_read=OSTestAndSet(vmSurfaceLockRead, &bIsLocked);
-	IOReturn materialized=already_read?kIOReturnCannotLock:materializeGPU();
-	if(!already_read && materialized)OSTestAndClear(vmSurfaceLockRead,&bIsLocked);
+	IOReturn materialized=waitForBackingLoan();
+	if(!materialized){
+		bool already_read=OSTestAndSet(vmSurfaceLockRead, &bIsLocked);
+		materialized=already_read?kIOReturnCannotLock:materializeGPU();
+		if(!already_read && materialized)OSTestAndClear(vmSurfaceLockRead,&bIsLocked);
+	}
 	IOLockUnlock(m_content_lock);
 	if (materialized)return materialized;
 	if (isClientBackingValid())
@@ -1561,10 +1599,12 @@ IOReturn CLASS::surface_write_lock_options(eIOAccelSurfaceLockBits options, IOAc
 		goto skip;
 	}
 	IOLockLock(m_content_lock);
-	if(m_active_backing_loan || m_content_closing){IOLockUnlock(m_content_lock);return kIOReturnCannotLock;}
-	already_write=OSTestAndSet(vmSurfaceLockWrite, &bIsLocked);
-	materialized=already_write?kIOReturnCannotLock:materializeGPU();
-	if(!already_write && materialized)OSTestAndClear(vmSurfaceLockWrite,&bIsLocked);
+	materialized=waitForBackingLoan();
+	if(!materialized){
+		already_write=OSTestAndSet(vmSurfaceLockWrite, &bIsLocked);
+		materialized=already_write?kIOReturnCannotLock:materializeGPU();
+		if(!already_write && materialized)OSTestAndClear(vmSurfaceLockWrite,&bIsLocked);
+	}
 	IOLockUnlock(m_content_lock);
 	if(materialized)return materialized;
 skip:
@@ -1670,19 +1710,42 @@ IOReturn CLASS::set_id_mode(uintptr_t wID, eIOAccelSurfaceModeBits modebits)
 		(modebits & kIOAccelSurfaceModeColorDepthBits)==kIOAccelSurfaceModeColorDepth8888);
 	if(m_pbuffer_only && (!cgl_pbuffer || wID<=2U))return kIOReturnNotPrivileged;
 	bool gpu_primary=false;
+	bool virtual_capture=false;
 	VMsvga2Surface* gpu_parent=0;
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+	/* Tiger's CoreGraphics predates the page-flip negotiation (AccelCaps
+	 * bit 2) that makes later WindowServers request primary mode 0x8400.
+	 * Its one plain windowed primary is still the same display device:
+	 * CGXGLAccel composites it with GL and CGXHWCopyRegion moves windows
+	 * through the GA blitter, both of which the paired GLI routes into the
+	 * GPU family. CPU access still materializes through ContentRead/Write.
+	 * Without this, every frame reads the host composite back into guest
+	 * VRAM, blits there on the CPU and re-uploads it (~30 fps on drags). */
+	if(!extra && wID==1U && m_provider->getProperty("VIMDirectGLGPUPresentation"))gpu_primary=true;
+#endif
 	if(extra && m_provider->getProperty("VIMDirectGLGPUPresentation")){
 		if(wID==1U && extra==0x8400U)gpu_primary=true;
 		else if(extra==0x800U && wID!=1U){
 			gpu_parent=m_provider->findSurfaceForID(1U);
 			if(gpu_parent)gpu_parent->retain();
-			if(gpu_parent && (gpu_parent->m_owning_task!=m_owning_task || !gpu_parent->m_gpu_presentation ||
-			   (gpu_parent->m_gpu_companion_id && gpu_parent->m_gpu_companion_id!=wID))){
+			if(gpu_parent && gpu_parent->m_owning_task==m_owning_task && gpu_parent->m_gpu_presentation){
+				if(gpu_parent->m_gpu_companion_id && gpu_parent->m_gpu_companion_id!=wID){
+					/* Yosemite-Sierra CGXConstructVirtualFramebufferFromDevice copies
+					 * the primary display's 0x800 mode bit onto client-backed capture
+					 * surfaces (screenshots). Primary already owns its companion, so
+					 * admit this independent 32-bit WindowServer surface without
+					 * aliasing the display family. */
+					gpu_parent->release();gpu_parent=0;
+					const uint32_t depth=modebits & kIOAccelSurfaceModeColorDepthBits;
+					if(depth==kIOAccelSurfaceModeColorDepth8888 || depth==kIOAccelSurfaceModeColorDepthBGRA32)
+						virtual_capture=true;
+				}
+			}else if(gpu_parent){
 				gpu_parent->release();gpu_parent=0;
 			}
 		}
 	}
-	if (extra && !gpu_primary && !gpu_parent && !cgl_pbuffer)
+	if (extra && !gpu_primary && !gpu_parent && !cgl_pbuffer && !virtual_capture)
 		return kIOReturnUnsupported;
 	if (!(modebits & kIOAccelSurfaceModeWindowedBit)){
 		if(gpu_parent)gpu_parent->release();
@@ -2089,7 +2152,11 @@ IOReturn CLASS::set_shape_backing_length_ext(eIOAccelSurfaceShapeBits options,
 			const int width=gpu_root->m_screenInfo.w,height=gpu_root->m_screenInfo.h;
 			if(rgn->bounds.x<0 || rgn->bounds.y<0 || rgn->bounds.w<=0 || rgn->bounds.h<=0 ||
 			   rgn->bounds.x+rgn->bounds.w>width || rgn->bounds.y+rgn->bounds.h>height)return kIOReturnBadArgument;
-			if(m_scale.source.w!=width || m_scale.source.h!=height)m_gpu_invalidated=true;
+			if(m_scale.source.w!=width || m_scale.source.h!=height){
+				m_gpu_invalidated=true;
+				gpu_root->discardGPU();
+				gpu_root->m_gpu_service_ready=false;
+			}
 			m_scale.source.w=width;m_scale.source.h=height;
 			memcpy(&m_scale.buffer,&rgn->bounds,sizeof rgn->bounds);bFromGFB=false;
 		}else if (m_wID != 1U ||
@@ -2681,11 +2748,28 @@ IOReturn CLASS::context_materialize_gpu(VIMSurfaceMaterialize const* request,VIM
     IOLockUnlock(m_content_lock);return error;
 }
 
-IOReturn CLASS::context_defer_gpu(VIMSurfaceMaterialize const* request,VIMSurfaceState* output)
+IOReturn CLASS::context_defer_gpu(VIMSurfaceMaterialize const* request,VIMSurfaceState* output,uint32_t flags)
 {
-    if(m_gpu_primary)return m_gpu_primary->context_defer_gpu(request,output);
+    if(m_gpu_primary)return m_gpu_primary->context_defer_gpu(request,output,flags);
     if(!m_provider || !m_content_lock)return kIOReturnOffline;
-    if(!request || !output || !request->gpu_epoch)return kIOReturnBadArgument;
+    if(!request || !output)return kIOReturnBadArgument;
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+    if(flags&VIM_SURFACE_DEFER_PRESENT_ONLY) {
+        /* The update ended without sealing a version of its own: present the
+         * one its framebuffer copy held back. Nothing is sealed or released. */
+        IOLockLock(m_content_lock);
+        IOReturn error=kIOReturnSuccess;
+        if(m_gpu_presentation && m_wID==1U && m_gpu_hold && m_gpu_epoch!=m_gpu_presented_epoch) {
+            uint64_t ticket=0;error=m_provider->presentGPUSurface(m_gpu_hold,m_gpu_epoch,&ticket,true);
+            if(!error)m_gpu_presented_epoch=m_gpu_epoch;
+        }
+        copyContentState(output);
+        IOLockUnlock(m_content_lock);return error;
+    }
+#else
+    if(flags)return kIOReturnUnsupported;
+#endif
+    if(!request->gpu_epoch)return kIOReturnBadArgument;
     IOLockLock(m_content_lock);
     VIMSurfaceState state;copyContentState(&state);
     IOReturn error=kIOReturnSuccess;
@@ -2708,6 +2792,24 @@ IOReturn CLASS::context_defer_gpu(VIMSurfaceMaterialize const* request,VIMSurfac
         releaseBackingMap(1U);if(m_gpu_presentation){releaseBackingMap(0U);m_gpu_service_ready=true;}
         discardGPU();m_gpu_hold=hold;
         m_gpu_epoch=m_content_epoch=request->gpu_epoch;copyContentState(output);
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+        /* Tiger's compositor never issues IOAccelFlushSurfaceOnFramebuffers
+         * for its primary: the physical driver draws straight into the front
+         * buffer (the CPU-shadow route publishes on unlock, below). The GLI
+         * seals this display-family version only at the GL flush or completed
+         * GA copy, so it is the front-buffer state. Present it here; a failed
+         * presentation leaves the held version for the next one. Tiger
+         * screencapture and CGDisplayBaseAddress clients read the aperture
+         * directly, outside any surface lock: the host also mirrors each
+         * displayed version into the scanout after submission.
+         * A window move seals twice: the framebuffer copy (HOLD), then the flush
+         * that paints what the move exposed. Presenting the copy alone showed a
+         * half-drawn frame and halved the distinct window positions. */
+        if(m_gpu_presentation && m_wID==1U && !(flags&VIM_SURFACE_DEFER_HOLD)){
+            uint64_t ticket=0;
+            if(!m_provider->presentGPUSurface(m_gpu_hold,m_gpu_epoch,&ticket,true))m_gpu_presented_epoch=m_gpu_epoch;
+        }
+#endif
     }
     IOLockUnlock(m_content_lock);return error;
 }

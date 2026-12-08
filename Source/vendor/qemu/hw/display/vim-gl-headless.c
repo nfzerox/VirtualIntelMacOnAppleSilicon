@@ -36,54 +36,125 @@ struct VIMGLHeadless {
 
 typedef struct VIMGLHeadlessRange {
     uint8_t *pointer;
+    uint64_t region_offset;
     uint32_t bytes, written;
+    bool fast_ram;
 } VIMGLHeadlessRange;
+
+typedef struct VIMGLHeadlessRAMCache {
+    MemoryRegion *mr;
+    uint64_t addr_start;
+    uint64_t addr_end;
+    uint64_t region_base_offset;
+    uint8_t *ram_base;
+} VIMGLHeadlessRAMCache;
 
 static uint32_t vim_gl_headless_ram_capabilities(VIMGLHeadless *s)
 {
     return s->api->readv && s->api->writev ? VIM_GL_HEADLESS_RAM_CAPABILITIES : 0;
 }
 
-static void *vim_gl_headless_map_ram(VIMGLHeadless *s, uint64_t address,
-                                    uint32_t bytes, bool write)
+static bool vim_gl_headless_map_range(VIMGLHeadless *s,
+                                      VIMGLHeadlessRAMCache *cache,
+                                      uint64_t address, uint32_t bytes,
+                                      bool write, VIMGLHeadlessRange *out)
 {
     if (!bql_locked() || address > UINT64_MAX - bytes) {
-        return NULL;
+        return false;
+    }
+    if (cache->mr && address >= cache->addr_start &&
+        address + bytes <= cache->addr_end) {
+        uint64_t delta = address - cache->addr_start;
+        out->pointer = cache->ram_base + delta;
+        out->region_offset = cache->region_base_offset + delta;
+        out->fast_ram = true;
+        return true;
     }
     MemoryRegionSection section = memory_region_find(get_system_memory(), address, bytes);
     if (!section.mr) {
-        return NULL;
+        return false;
     }
-    void *pointer = NULL;
     if (section.offset_within_address_space == address &&
         int128_eq(section.size, int128_make64(bytes)) && !section.readonly &&
         memory_region_is_ram(section.mr) && !memory_region_is_ram_device(section.mr) &&
         section.mr != &s->mailbox &&
         memory_access_is_direct(section.mr, write, MEMTXATTRS_UNSPECIFIED)) {
+        if (!cache->mr) {
+            /* Query the full containing RAM section once so all remaining
+             * segments in the same guest RAM region map in O(1) without
+             * per-page FlatView lookups or address_space_map/unmap. */
+            hwaddr mr_len = int128_get64(section.mr->size);
+            hwaddr region_start_gpa = address - section.offset_within_region;
+            MemoryRegionSection full = memory_region_find(get_system_memory(),
+                                                          region_start_gpa, mr_len);
+            if (full.mr == section.mr && !full.readonly &&
+                memory_region_is_ram(full.mr) && !memory_region_is_ram_device(full.mr) &&
+                memory_access_is_direct(full.mr, write, MEMTXATTRS_UNSPECIFIED)) {
+                uint64_t fstart = full.offset_within_address_space;
+                uint64_t fsize = int128_get64(full.size);
+                if (address >= fstart && bytes <= fsize && address - fstart <= fsize - bytes) {
+                    cache->mr = full.mr;
+                    cache->addr_start = fstart;
+                    cache->addr_end = fstart + fsize;
+                    cache->region_base_offset = full.offset_within_region;
+                    cache->ram_base = (uint8_t *)memory_region_get_ram_ptr(full.mr) + full.offset_within_region;
+                    memory_region_unref(section.mr);
+                    uint64_t delta = address - cache->addr_start;
+                    out->pointer = cache->ram_base + delta;
+                    out->region_offset = cache->region_base_offset + delta;
+                    out->fast_ram = true;
+                    return true;
+                }
+            }
+            if (full.mr) {
+                memory_region_unref(full.mr);
+            }
+        }
         hwaddr length = bytes, offset = 0;
-        pointer = address_space_map(&address_space_memory, address, &length,
-                                    write, MEMTXATTRS_UNSPECIFIED);
+        void *pointer = address_space_map(&address_space_memory, address, &length,
+                                          write, MEMTXATTRS_UNSPECIFIED);
         if (pointer && (length != bytes ||
             memory_region_from_host(pointer, &offset) != section.mr ||
             offset != section.offset_within_region)) {
             address_space_unmap(&address_space_memory, pointer, length, false, 0);
             pointer = NULL;
         }
+        memory_region_unref(section.mr);
+        if (pointer) {
+            out->pointer = pointer;
+            out->fast_ram = false;
+            return true;
+        }
+        return false;
     }
     memory_region_unref(section.mr);
-    return pointer;
+    return false;
 }
 
-static void vim_gl_headless_unmap(VIMGLHeadlessRange *ranges, uint32_t count)
+static void vim_gl_headless_unmap(VIMGLHeadlessRAMCache *cache,
+                                  VIMGLHeadlessRange *ranges, uint32_t count)
 {
     for (uint32_t i = 0; i < count; i++) {
-        if (ranges[i].pointer) {
+        if (!ranges[i].pointer) {
+            continue;
+        }
+        if (ranges[i].fast_ram) {
+            if (ranges[i].written && cache->mr) {
+                memory_region_invalidate_and_set_dirty(cache->mr,
+                                                       ranges[i].region_offset,
+                                                       ranges[i].written);
+            }
+        } else {
             /* Includes the actually written prefix on EOF/reset. The DMA API
              * dirties RAM and invalidates translated code, not just pixels. */
             address_space_unmap(&address_space_memory, ranges[i].pointer,
                                 ranges[i].bytes, ranges[i].written != 0,
                                 ranges[i].written);
         }
+    }
+    if (cache->mr) {
+        memory_region_unref(cache->mr);
+        cache->mr = NULL;
     }
     g_free(ranges);
 }
@@ -94,7 +165,7 @@ static int32_t vim_gl_headless_scatter(VIMGLHeadless *s, void *stream,
 {
     uint32_t first = 0, within = 0, done = 0;
     while (first < count) {
-        struct iovec vectors[64];
+        struct iovec vectors[512];
         unsigned nvec = MIN(count - first, ARRAY_SIZE(vectors));
         size_t offered = 0;
         for (unsigned i = 0; i < nvec; i++) {
@@ -138,6 +209,7 @@ static void vim_gl_headless_submit(VIMGLHeadless *s, uint32_t index)
     uint8_t *slot = mailbox + (size_t)index * VIM_GL_HEADLESS_SLOT_BYTES;
     struct VIMGLDevicePacket packet;
     VIMGLHeadlessRange *ranges = NULL;
+    VIMGLHeadlessRAMCache ram_cache = { 0 };
     uint32_t range_count = 0;
     memcpy(&packet, slot, sizeof(packet));
     packet.result = -1;
@@ -155,7 +227,7 @@ static void vim_gl_headless_submit(VIMGLHeadless *s, uint32_t index)
         (!opening && (!s->clients[index].stream ||
                       packet.token != s->clients[index].token)) ||
         (closing && (packet.bytes || packet.reserved)) ||
-        (exchange && (!packet.bytes || packet.bytes > VIM_GL_EXCHANGE_LIMIT ||
+        (exchange && (!packet.bytes || packet.bytes > VIM_GL_LARGE_EXCHANGE_LIMIT ||
                       !packet.reserved || packet.reserved > VIM_GL_EXCHANGE_LIMIT)) ||
         (scatter && (!packet.bytes || !packet.reserved ||
                      packet.reserved > VIM_GL_RAM_SCATTER_MAX_RANGES ||
@@ -188,8 +260,8 @@ static void vim_gl_headless_submit(VIMGLHeadless *s, uint32_t index)
                 goto reply;
             }
             ranges[i].bytes = bytes;
-            ranges[i].pointer = vim_gl_headless_map_ram(s, address, bytes, packet.action == 8);
-            if (!ranges[i].pointer) {
+            if (!vim_gl_headless_map_range(s, &ram_cache, address, bytes,
+                                           packet.action == 8, &ranges[i])) {
                 goto reply;
             }
             total += bytes;
@@ -258,7 +330,7 @@ static void vim_gl_headless_submit(VIMGLHeadless *s, uint32_t index)
         s->clients[index].stream = NULL;
         s->clients[index].token = 0;
         s->clients[index].busy = false;
-        vim_gl_headless_unmap(ranges, range_count);
+        vim_gl_headless_unmap(&ram_cache, ranges, range_count);
         return;
     }
     device->mem_reentrancy_guard.engaged_in_io = guarded;
@@ -268,7 +340,8 @@ static void vim_gl_headless_submit(VIMGLHeadless *s, uint32_t index)
         packet.token = s->clients[index].token = s->next_token++;
         s->clients[index].capabilities = packet.reserved & vim_gl_headless_ram_capabilities(s);
         packet.reserved = s->clients[index].capabilities |
-            VIM_GL_RESULT_CAP_EXCHANGE | VIM_GL_RESULT_CAP_DRAINED_CLOSE;
+            VIM_GL_RESULT_CAP_EXCHANGE | VIM_GL_RESULT_CAP_LARGE_EXCHANGE |
+            VIM_GL_RESULT_CAP_DRAINED_CLOSE;
     } else if (closing) {
         s->clients[index].token = 0;
         s->clients[index].capabilities = 0;
@@ -276,7 +349,7 @@ static void vim_gl_headless_submit(VIMGLHeadless *s, uint32_t index)
         memcpy(slot + sizeof(packet), scratch, packet.result);
     }
 reply:
-    vim_gl_headless_unmap(ranges, range_count);
+    vim_gl_headless_unmap(&ram_cache, ranges, range_count);
     memcpy(slot, &packet, sizeof(packet));
     memory_region_set_dirty(&s->mailbox,
         (size_t)index * VIM_GL_HEADLESS_SLOT_BYTES, sizeof(packet) +
@@ -348,9 +421,23 @@ static void vim_gl_headless_realize(PCIDevice *device, Error **errp)
         s->clients[i].scratch = g_malloc(VIM_GL_CHUNK);
     }
 }
+static int vim_gl_headless_post_load(void *opaque, int version_id)
+{
+    VIMGLHeadless *s = opaque;
+    s->epoch++;
+    return 0;
+}
 static const VMStateDescription vim_gl_headless_vmstate = {
     .name = TYPE_VIM_GL_HEADLESS,
-    .unmigratable = 1,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = vim_gl_headless_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, VIMGLHeadless),
+        VMSTATE_UINT64(epoch, VIMGLHeadless),
+        VMSTATE_UINT32(next_token, VIMGLHeadless),
+        VMSTATE_END_OF_LIST()
+    }
 };
 static void vim_gl_headless_class_init(ObjectClass *klass, const void *data)
 {

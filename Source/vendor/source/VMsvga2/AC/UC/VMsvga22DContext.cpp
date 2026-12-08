@@ -100,7 +100,7 @@ IOExternalMethod const iofbFuncsCache[kIOVM2DNumMethods] =
 {0, reinterpret_cast<IOMethod>(&CLASS::framebuffer_blit_control), kIOUCScalarIStructO, 1, sizeof(struct VIMGLFramebufferStats)},
 {0, reinterpret_cast<IOMethod>(&CLASS::surface_service_probe), kIOUCStructIStructO, sizeof(struct VIMGLServiceProbe), 16},
 {0, reinterpret_cast<IOMethod>(&CLASS::materialize_surface), kIOUCStructIStructO, sizeof(struct VIMSurfaceMaterialize), sizeof(struct VIMSurfaceState)},
-{0, reinterpret_cast<IOMethod>(&CLASS::defer_surface), kIOUCStructIStructO, sizeof(struct VIMSurfaceMaterialize), sizeof(struct VIMSurfaceState)},
+{0, reinterpret_cast<IOMethod>(&CLASS::defer_surface), kIOUCStructIStructO, kIOUCVariableStructureSize, sizeof(struct VIMSurfaceState)},
 {0, reinterpret_cast<IOMethod>(&CLASS::lock_gpu_surface), kIOUCScalarIStructO, 0, sizeof(struct VIMSurfaceMapping)},
 {0, reinterpret_cast<IOMethod>(&CLASS::get_vram_surface), kIOUCScalarIStructO, 1, sizeof(struct VIMSurfaceVRAM)},
 {0, reinterpret_cast<IOMethod>(&CLASS::get_ram_surface), kIOUCScalarIStructO, 2, sizeof(struct VIMSurfaceRAM)},
@@ -926,11 +926,14 @@ IOReturn CLASS::defer_surface(void const* input,void* output,size_t input_size,s
     if(!m_direct_lock)return kIOReturnNotReady;
     VIM2DDirectGuard guard(m_direct_lock);
     if(m_backing_loan || m_surface_future)return kIOReturnBusy;
-    if(!input || input_size!=sizeof(VIMSurfaceMaterialize) || !output || !output_size ||
-       *output_size!=sizeof(VIMSurfaceState))return kIOReturnBadArgument;
+    if(!input || (input_size!=sizeof(VIMSurfaceMaterialize) && input_size!=sizeof(VIMSurfaceDefer)) ||
+       !output || !output_size || *output_size!=sizeof(VIMSurfaceState))return kIOReturnBadArgument;
+    uint64_t flags=input_size==sizeof(VIMSurfaceDefer)?static_cast<VIMSurfaceDefer const*>(input)->flags:0;
+    if(flags & ~static_cast<uint64_t>(VIM_SURFACE_DEFER_HOLD|VIM_SURFACE_DEFER_PRESENT_ONLY) ||
+       flags==(VIM_SURFACE_DEFER_HOLD|VIM_SURFACE_DEFER_PRESENT_ONLY))return kIOReturnBadArgument;
     if(!bTargetIsCGSSurface || !m_surface_client || !m_surface_locked)return kIOReturnNotOpen;
     return m_surface_client->context_defer_gpu(static_cast<VIMSurfaceMaterialize const*>(input),
-        static_cast<VIMSurfaceState*>(output));
+        static_cast<VIMSurfaceState*>(output),static_cast<uint32_t>(flags));
 }
 
 HIDDEN

@@ -1,4 +1,4 @@
-/* Experimental local IPC ABI. SPDX-License-Identifier: GPL-2.0-or-later */
+/* Experimental local IPC ABI. SPDX-License-Identifier: MIT */
 #ifndef APPLE_GFX_OOP_WIRE_H
 #define APPLE_GFX_OOP_WIRE_H
 #include <stdint.h>

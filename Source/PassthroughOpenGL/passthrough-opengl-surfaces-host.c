@@ -674,7 +674,10 @@ static int DGSurfaceHoldCommand(const uint64_t namespace[2],struct DGSurfaceHold
         }
         // The exact sealed version carries its producer completion. This
         // connection has no CGL context and never reaches into the publisher.
-        r->error=DGDisplaySubmitSealed(holds,hold->version,&r->result);return 0;
+        int mirror=m->args[2]==VIM_GL_SERVICE_PRESENT_MIRROR;
+        if(mirror && (m->args[4]<(uint64_t)hold->version->width*4 || m->args[4]>UINT32_MAX)){r->error=GL_INVALID_VALUE;return 0;}
+        r->error=DGDisplaySubmitSealedMirror(holds,hold->version,&r->result,mirror,
+            mirror?m->args[3]:0,mirror?(uint32_t)m->args[4]:0);return 0;
     }
     if(m->op==DG_SURFACE_HOLD_READ) {
         struct DGSurfaceHold *hold=*holds;

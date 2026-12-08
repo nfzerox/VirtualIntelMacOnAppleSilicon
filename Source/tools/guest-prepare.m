@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <sys/mount.h>
 
 static void Check(BOOL condition,NSString *message) {
     if(!condition)@throw [NSException exceptionWithName:@"PreparationRejected" reason:message userInfo:nil];
@@ -155,6 +156,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
                 NSString *helper=metal?@"PVGBigSurMetalCompat.dylib":@"PVGOpenGLMetal.dylib";
                 NSString *helperInput=destination([@"GuestHelpers" stringByAppendingPathComponent:helper]);
                 Check([fm fileExistsAtPath:helperInput],[@"Missing bundled Metal/OpenGL adapter: " stringByAppendingString:helper]);
+                // vim-gpu-overlay.sh may show the repaired copy at the native
+                // path on Sonoma and later. Never prepare from that copy.
+                struct statfs overlay;NSString *nativePath=source(native);
+                if([guest isEqual:@"/"]&&statfs("/Library/GPUBundles",&overlay)==0&&!strcmp(overlay.f_mntonname,"/Library/GPUBundles"))
+                    Check(unmount("/Library/GPUBundles",0)==0,@"Cannot uncover /Library/GPUBundles");
+                if([guest isEqual:@"/"]&&statfs(nativePath.fileSystemRepresentation,&overlay)==0&&[@(overlay.f_mntonname) isEqual:nativePath]&&
+                   unmount(nativePath.fileSystemRepresentation,0)!=0) {
+                    [@"" writeToFile:@"/Library/Application Support/Virtual Intel Mac/GPUBundleOverlay/SkipNextBoot" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    Check(NO,@"The repaired GPU plugin is in use at the system path. Restart the guest, then repair again");
+                }
                 Check([fm fileExistsAtPath:source([native stringByAppendingPathComponent:[@"Contents/MacOS" stringByAppendingPathComponent:name]])],@"The guest's native GPU plugin is missing");
                 copyDirectory(source(native),relative);
                 NSString *binary=[relative stringByAppendingPathComponent:[@"Contents/MacOS" stringByAppendingPathComponent:name]];

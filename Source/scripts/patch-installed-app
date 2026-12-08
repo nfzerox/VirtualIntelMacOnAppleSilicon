@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Patch an installed release app for bug-fix iteration on a non-release builder.
+
+Development only. Release builds come from scripts/build-app --fresh-release on
+the release builder. This rebuilds only what the active (modern) Xcode can
+build on its own and swaps it into an already installed release app:
+
+  --app-code   the app executable and its compiled resources (strings, nibs,
+               assets). The bundled Runtime and Info.plist are kept.
+  --qemu DIR   qemu-system-x86_64 and qemu-img from a runtime directory made by
+               scripts/build-app-runtime.py (already signed with entitlements).
+  --donor-shaders
+               the Apple silicon PVG donor's default.metallib from
+               prebuilt/pvg-donor (re-seals the donor framework).
+
+It never builds guest payloads, firmware or anything that needs the period
+toolchains in resources/. Quit the app (and every VM in it) first.
+"""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SOURCE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SOURCE/'scripts'))
+from build_signing import resolve_identity
+
+APP_NAME = 'Virtual Intel Mac'
+
+
+def run(*command, **options):
+    subprocess.run([str(part) for part in command], check=True, **options)
+
+
+def running(app):
+    executable = app/'Contents/MacOS'/APP_NAME
+    return subprocess.run(['/usr/bin/pgrep', '-f', str(executable)], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def build_app(work):
+    derived = work/'DerivedData'
+    log = work/'xcodebuild.log'
+    with log.open('w') as stream:
+        result = subprocess.run([
+            'xcodebuild', '-project', str(SOURCE/'VirtualIntelMac.xcodeproj'),
+            '-scheme', APP_NAME, '-configuration', 'Release',
+            '-derivedDataPath', str(derived), 'CODE_SIGNING_ALLOWED=NO',
+            'ARCHS=arm64 x86_64', 'ONLY_ACTIVE_ARCH=NO',
+            'MACOSX_DEPLOYMENT_TARGET=11.0', '__DIAGNOSE_INVALID_DEPLOYMENT_TARGET_AS_ERROR=NO',
+            'OTHER_CFLAGS=$(inherited) -Werror=unguarded-availability-new', 'build',
+        ], stdout=stream, stderr=subprocess.STDOUT)
+    if result.returncode:
+        sys.exit(f'App build failed. Details: {log}')
+    built = derived/'Build/Products/Release'/(APP_NAME+'.app')
+    archs = set(subprocess.check_output(['lipo', '-archs', str(built/'Contents/MacOS'/APP_NAME)], text=True).split())
+    if archs != {'arm64', 'x86_64'}:
+        sys.exit(f'Unexpected app architectures: {archs}')
+    return built
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--app', type=Path, default=Path('/Applications')/(APP_NAME+'.app'))
+    parser.add_argument('--app-code', action='store_true')
+    parser.add_argument('--qemu', type=Path, metavar='DIR')
+    parser.add_argument('--donor-shaders', action='store_true')
+    parser.add_argument('--signing-identity')
+    args = parser.parse_args()
+    if not args.app_code and not args.qemu and not args.donor_shaders:
+        parser.error('nothing to patch: give --app-code, --qemu DIR and/or --donor-shaders')
+    app = args.app.resolve()
+    runtime = app/'Contents/Resources/Runtime'
+    if not (runtime/'bin/qemu-system-x86_64').is_file():
+        parser.error(f'{app} is not an installed release app with a bundled Runtime')
+    if running(app):
+        parser.error('Quit Virtual Intel Mac (and every virtual Mac in it) first')
+    identity = resolve_identity(SOURCE, args.signing_identity)
+    with tempfile.TemporaryDirectory(prefix='vim-patch-') as scratch:
+        work = Path(scratch)
+        if args.qemu:
+            for name in ('qemu-system-x86_64', 'qemu-img'):
+                candidate = args.qemu/name
+                if set(subprocess.check_output(['lipo', '-archs', str(candidate)], text=True).split()) != {'arm64', 'x86_64'}:
+                    sys.exit(f'{candidate} is not universal')
+                run('codesign', '--verify', '--strict', candidate)
+            for name in ('qemu-system-x86_64', 'qemu-img'):
+                shutil.copy2(args.qemu/name, runtime/'bin'/name)
+            print('Replaced QEMU from', args.qemu)
+        if args.donor_shaders:
+            donor = runtime/'Donor/ParavirtualizedGraphics.framework'
+            shutil.copyfile(SOURCE/'prebuilt/pvg-donor/default.metallib', donor/'Versions/A/Resources/default.metallib')
+            run('/usr/bin/codesign', '--force', '--sign', '-', donor)
+            print('Replaced the PVG donor shaders')
+        if args.app_code:
+            built = build_app(work)
+            shutil.copy2(built/'Contents/MacOS'/APP_NAME, app/'Contents/MacOS'/APP_NAME)
+            # Same compiled resources as the release started from; keep Runtime.
+            run('/usr/bin/rsync', '-a', '--exclude', '/Runtime', str(built/'Contents/Resources')+'/',
+                str(app/'Contents/Resources')+'/')
+            print('Replaced the app executable and resources')
+    # Nested code keeps its own signatures; reseal only the outer bundle with
+    # the same designated identity so privacy approvals survive.
+    run('codesign', '--force', '--sign', identity, app)
+    run('codesign', '--verify', '--deep', '--strict', app)
+    print(f'Patched {app}')
+
+
+if __name__ == '__main__':
+    main()

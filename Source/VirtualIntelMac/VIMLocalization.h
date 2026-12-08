@@ -24,7 +24,7 @@ static inline NSString *VIMLocalizedLabel(NSString *identifier) {
         @"Microphone": VIMLocalized(@"category.microphone", @"Microphone"),
         @"Camera": VIMLocalized(@"category.camera", @"Camera"),
         @"Keyboard": VIMLocalized(@"category.keyboard", @"Keyboard"),
-        @"Hard Disk": VIMLocalized(@"category.hard-disk", @"Hard Disk"),
+        @"Hard Disk": VIMLocalized(@"category.hard-disk", @"Startup Disk"),
         @"CD/DVD": VIMLocalized(@"category.optical", @"CD/DVD"),
         @"USB": VIMLocalized(@"category.usb", @"USB"),
         @"USB Devices": VIMLocalized(@"category.usb-devices", @"USB Devices"),

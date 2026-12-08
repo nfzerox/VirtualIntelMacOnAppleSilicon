@@ -75,6 +75,13 @@ static BOOL basicPrimitiveType(id self, SEL selector, NSUInteger type) {
     return type <= MTLPrimitiveTypeTriangleStrip;
 }
 
+static void ignoreEncoderClearHint(id self, SEL selector) {
+    (void)self; (void)selector;
+    // Big Sur+ AppleMetalOpenGLRenderer (gldClearFramebufferData) invokes
+    // setDepthCleared / setStencilCleared as optional driver hints on an active
+    // render encoder; Catalina/Mojave MTLSerializerRenderCommandEncoder lacks
+    // these selectors while the actual depth/stencil clear draw still runs.
+}
 static void defaultDepthStencilWriteMode(id self, SEL selector, BOOL disabled) {
     (void)self; (void)selector; (void)disabled;
     // Keep Catalina's general pipeline instead of specializing it for no
@@ -639,6 +646,12 @@ __attribute__((constructor)) static void enablePVGProfile(void) {
             if (![NSStringFromClass([device class]) isEqualToString:@"AppleParavirtDevice"])
                 continue;
             installSwizzleSerialization(device);
+            for (NSString *encoderClassName in @[@"MTLSerializerRenderCommandEncoder", @"AppleParavirtRenderCommandEncoder"]) {
+                Class encoderClass = objc_getClass(encoderClassName.UTF8String);
+                if (!encoderClass) continue;
+                class_addMethod(encoderClass, sel_registerName("setDepthCleared"), (IMP)ignoreEncoderClearHint, "v@:");
+                class_addMethod(encoderClass, sel_registerName("setStencilCleared"), (IMP)ignoreEncoderClearHint, "v@:");
+            }
             if(getenv("PVG_GL_TRACE_TEXTURES")&&!originalTextureCreate) {
                 SEL create=sel_registerName("newTextureWithDescriptor:");
                 Method method=class_getInstanceMethod([device class],create);

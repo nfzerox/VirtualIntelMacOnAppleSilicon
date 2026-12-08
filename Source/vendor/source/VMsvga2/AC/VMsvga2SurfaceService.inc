@@ -110,7 +110,7 @@ IOReturn CLASS::releaseGPUSurface(uint32_t hold)
 /* Metadata-only native-display handoff. This does not enable page-flip
  * capabilities by itself: the surface family must own the correct version
  * and the caller must preserve its CPU materialization/locking contract. */
-IOReturn CLASS::presentGPUSurface(uint32_t hold,uint64_t epoch,uint64_t* ticket)
+IOReturn CLASS::presentGPUSurface(uint32_t hold,uint64_t epoch,uint64_t* ticket,bool mirror_scanout)
 {
     if(!hold || !epoch || !ticket || !m_surface_service_lock)return kIOReturnBadArgument;
     *ticket=0;IOLockLock(m_surface_service_lock);
@@ -118,6 +118,14 @@ IOReturn CLASS::presentGPUSurface(uint32_t hold,uint64_t epoch,uint64_t* ticket)
     VIMGLServiceMessage message;VIMGLServiceReply reply;bzero(&message,sizeof(message));bzero(&reply,sizeof(reply));
     message.op=VIM_GL_SERVICE_PRESENT;message.flags=VIM_GL_SERVICE_REPLY;
     message.args[0]=hold;message.args[1]=epoch;
+    /* Optional, additive: ask the host to copy this version into the guest
+     * scanout after display submission, for CPU readers of the framebuffer
+     * aperture (Tiger screencapture, CGDisplayBaseAddress). Older hosts
+     * ignore these words. Cached mode values; no register access here. */
+    if(mirror_scanout && m_svga){
+        message.args[2]=VIM_GL_SERVICE_PRESENT_MIRROR;
+        message.args[3]=m_svga->getCurrentFBOffset();message.args[4]=m_svga->getCurrentPitch();
+    }
     if(!error)error=transferSurfaceService(&message,sizeof(message),true);
     if(!error)error=transferSurfaceService(&reply,sizeof(reply),false);
     if(!error && reply.bytes){m_surface_service_failed=true;closeSurfaceService();error=kIOReturnIOError;}

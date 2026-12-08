@@ -69,8 +69,17 @@ static uintptr_t pvgRIPByteStore(const uint8_t *instruction,uint8_t value) {
     return (uintptr_t)(instruction+7)+(intptr_t)displacement;
 }
 
+// movb %al, disp32(%rip): 88 05 disp32. Returns the stored-to address.
+static uintptr_t pvgRIPALStore(const uint8_t *instruction) {
+    if(instruction[0]!=0x88||instruction[1]!=0x05)return 0;
+    int32_t displacement;memcpy(&displacement,instruction+2,4);
+    return (uintptr_t)(instruction+6)+(intptr_t)displacement;
+}
+
 static void pvgEnableSkyLightClientStorage(void) {
-    if(NSProcessInfo.processInfo.operatingSystemVersion.majorVersion<14)return; // Ventura and earlier keep full Retina as measured
+    NSOperatingSystemVersion os=NSProcessInfo.processInfo.operatingSystemVersion;
+    BOOL isMojave=(os.majorVersion==10&&os.minorVersion==14);
+    if(os.majorVersion<14&&!isMojave)return; // Ventura and earlier (10.15-13) keep full Retina as measured
     if(strcmp(getprogname(),"WindowServer"))return;
     os_log_t log=os_log_create("com.pvgbackport.metal-compat","tiles");
     intptr_t slide=0;const struct mach_header_64 *header=pvgSkyLightImage(&slide);
@@ -98,6 +107,24 @@ static void pvgEnableSkyLightClientStorage(void) {
         uintptr_t target=0;
         for(const uint8_t *q=equal;q<equal+32&&!target;q++)
             if(q[0]==0xC6&&q[1]==0x05)target=pvgRIPByteStore(q,on?1:0);
+        // Mojave 10.14 SkyLight shares a single `mov %al, disp32(%rip)` store:
+        //   off (0x800000ef) -> `xor %eax,%eax; mov %al, flag(%rip)`
+        //   on  (0x800000ee) -> `mov $1,%al; jmp L_store` -> `mov %al, flag(%rip)`
+        if(!target) {
+            if(off&&equal+8<=end&&equal[0]==0x31&&equal[1]==0xC0) {
+                target=pvgRIPALStore(equal+2);
+            } else if(on&&equal+7<=end&&equal[0]==0xB0&&equal[1]==0x01) {
+                const uint8_t *dest=NULL;
+                if(equal[2]==0xE9) {
+                    int32_t disp;memcpy(&disp,equal+3,4);dest=(equal+7)+disp;
+                } else if(equal[2]==0xEB) {
+                    dest=(equal+4)+(int8_t)equal[3];
+                } else if(equal[2]==0x88&&equal[3]==0x05) {
+                    dest=equal+2;
+                }
+                if(dest&&dest>=start&&dest+6<=end)target=pvgRIPALStore(dest);
+            }
+        }
         if(!target)continue;
         if(flag&&flag!=target)ambiguous=YES;
         flag=target;sawOn|=on;sawOff|=off;

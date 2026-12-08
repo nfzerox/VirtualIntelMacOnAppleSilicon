@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: MIT */
 /* Software scanout for installers and opt-in PassthroughOpenGL research. PVG does
  * not use this path. One shared frame is owned by the app until its GPU ACK. */
 #include "qemu/osdep.h"

@@ -172,12 +172,29 @@ def main():
     # signature. It intentionally does not carry our shared signing identity.
     run('codesign', '--verify', '--strict', '-R', '=anchor apple', allocator)
     verify_linkage(allocator)
+    if (app/'Contents/Helpers/Rosetta Installer.app').exists():
+        raise RuntimeError('Obsolete Rosetta Installer helper must not be shipped')
+    for name in ('MojaveMetalSerializer', 'CatalinaMetalSerializer', 'PVGBigSurMetalCompat.dylib'):
+        if not (runtime/'PassthroughVideo'/name).is_file():
+            raise RuntimeError(f'Missing guest Metal compatibility payload: PassthroughVideo/{name}')
+    if (runtime/'bin/apple-gfx-helper').exists():
+        raise RuntimeError('The out-of-process PVG helper was removed and must not be shipped')
+    if (runtime/'Donor/libLLVM.dylib').exists():
+        raise RuntimeError('Obsolete Intel Donor/libLLVM.dylib must not be shipped')
+    donor_pvg = runtime/'Donor/ParavirtualizedGraphics.framework/Versions/A/ParavirtualizedGraphics'
+    donor_arches = set(run('lipo', '-archs', donor_pvg).split())
+    if not donor_arches or not donor_arches.issubset({'arm64', 'arm64e'}):
+        raise RuntimeError(f'Wrong architectures: Donor ParavirtualizedGraphics: {donor_arches}')
+    donor_shaders = runtime/'Donor/ParavirtualizedGraphics.framework/Versions/A/Resources/default.metallib'
+    expected_shaders = Path(__file__).resolve().parents[1]/'prebuilt/pvg-donor/default.metallib'
+    if not donor_shaders.is_file() or donor_shaders.read_bytes() != expected_shaders.read_bytes():
+        raise RuntimeError('Donor default.metallib must be prebuilt/pvg-donor/default.metallib '
+                           '(the donor original is Metal 4.0 and fails PVG device creation on macOS 15)')
     hosts = [app/'Contents/MacOS/Virtual Intel Mac', runtime/'bin/qemu-system-x86_64',
-             app/'Contents/Helpers/Rosetta Installer.app/Contents/MacOS/VIMRosettaInstaller',
-             runtime/'bin/qemu-img', runtime/'bin/apple-gfx-helper',
+             runtime/'bin/qemu-img',
              runtime/'bin/libVIMPassthroughOpenGLHost.dylib',
              runtime/'HostInstall/install-worker', runtime/'HostInstall/cryptex-decoder',
-             runtime/'HostInstall/offline-kext-notifications.dylib', runtime/'HostInstall/leopard-cache',
+             runtime/'HostInstall/host-prelink', runtime/'HostInstall/leopard-cache',
              runtime/'HostInstall/snow-leopard-cache', runtime/'HostInstall/lion-cache',
              runtime/'HostInstall/mountainlion-cache', runtime/'HostInstall/mavericks-cache',
              runtime/'HostInstall/yosemite-cache', runtime/'HostInstall/elcapitan-cache', runtime/'HostInstall/sierra-cache',
@@ -186,7 +203,7 @@ def main():
              app/'Contents/Library/LaunchServices/com.mac.virtualintelmac.network-helper']
     for path in hosts:
         architectures = set(run('lipo', '-archs', path).split())
-        expected = {'x86_64'} if path.name in ('apple-gfx-helper','VIMRosettaInstaller') else {'arm64', 'x86_64'}
+        expected = {'arm64', 'x86_64'}
         if architectures != expected:
             raise RuntimeError(f'Wrong architectures: {path.name}: {architectures}')
         run('codesign', '--verify', '--strict', '-R', '=certificate leaf = H"'+identity+'"', path)

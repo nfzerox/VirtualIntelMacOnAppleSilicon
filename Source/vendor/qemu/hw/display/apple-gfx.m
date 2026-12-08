@@ -22,6 +22,8 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "migration/blocker.h"
+#include "migration/misc.h"
+#include "system/runstate.h"
 #include "ui/console.h"
 #include "apple-gfx.h"
 #include "trace.h"
@@ -33,13 +35,50 @@
 #include <dlfcn.h>
 
 #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
+#if defined(__x86_64__)
 #include "apple-gfx-paging-probe.h"
+#endif
 #include "apple-gfx-oop-ram.h"
 #include "apple-gfx-oop-timing.h"
 #include "system/system.h"
 #include <Block.h>
 #import <objc/message.h>
 #include "apple-gfx-app.h"
+#if defined(__arm64__)
+#include "apple-gfx-arm64-bridge.h"
+void apple_gfx_legacy_shadow_install(void);
+void apple_gfx_legacy_shadow_set_suspending(bool suspending);
+void apple_gfx_legacy_shadow_drain(id pgdev);
+#endif
+
+void *apple_gfx_donor_handle(void)
+{
+    static void *handle = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *donor = getenv("PVG_OOP_DONOR");
+        if (donor && *donor) {
+            handle = dlopen(donor, RTLD_NOW | RTLD_LOCAL);
+            if (!handle) {
+                error_report("PVG donor dlopen failed (%s): %s", donor, dlerror());
+            }
+        }
+#if !defined(__arm64__)
+        /* Intel uses the host's own framework. Every PVG class and function
+         * is looked up at runtime, so the linker drops the framework from the
+         * load commands; load it here or nothing resolves. */
+        if (!handle) {
+            static const char system_pvg[] = "/System/Library/Frameworks/"
+                "ParavirtualizedGraphics.framework/Versions/A/ParavirtualizedGraphics";
+            handle = dlopen(system_pvg, RTLD_NOW | RTLD_GLOBAL);
+            if (!handle) {
+                error_report("PVG framework dlopen failed: %s", dlerror());
+            }
+        }
+#endif
+    });
+    return handle;
+}
 
 typedef struct AppleGFXOOPClient {
     int fd;
@@ -221,6 +260,7 @@ static void apple_gfx_oop_frame_bh(void *opaque)
     }
 }
 
+#if !defined(__arm64__)
 /* macOS 27 SPI; runtime encoding and PGMemoryMap constructor verified.
  * Experimental fixed-RAM mapping: memory hotplug is not supported yet. */
 typedef struct { uint64_t address, length; void *host; } AppleGFXGuestRange;
@@ -263,6 +303,7 @@ static bool apple_gfx_set_memory_map(PGDeviceDescriptor *desc)
     [c.descriptor release];
     return true;
 }
+#endif
 
 static const AppleGFXDisplayMode apple_gfx_default_modes[] = {
     { 1920, 1080, 60 },
@@ -312,6 +353,7 @@ struct PGTask_s {
     GPtrArray *mapped_regions;
 };
 
+#if !defined(__arm64__)
 static PGTask_t *apple_gfx_new_task(AppleGFXState *s, uint64_t len)
 {
     mach_vm_address_t task_mem;
@@ -353,6 +395,7 @@ static void apple_gfx_destroy_task(AppleGFXState *s, PGTask_t *task)
     QTAILQ_REMOVE(&s->tasks, task, node);
     g_free(task);
 }
+#endif
 
 void *apple_gfx_host_ptr_for_gpa_range(uint64_t guest_physical,
                                        uint64_t length, bool read_only,
@@ -384,6 +427,7 @@ void *apple_gfx_host_ptr_for_gpa_range(uint64_t guest_physical,
     return host_ptr;
 }
 
+#if !defined(__arm64__)
 static bool apple_gfx_task_map_memory(AppleGFXState *s, PGTask_t *task,
                                       uint64_t virtual_offset,
                                       PGPhysicalMemoryRange_t *ranges,
@@ -457,6 +501,7 @@ static void apple_gfx_task_unmap_memory(AppleGFXState *s, PGTask_t *task,
                          VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE);
     g_assert(r == KERN_SUCCESS);
 }
+#endif
 
 /* ------ Rendering and frame management ------ */
 
@@ -496,7 +541,7 @@ static void apple_gfx_render_new_frame(AppleGFXState *s)
     frame->stride = s->readback_stride;
     frame->width = width;
     frame->height = height;
-    frame->power_epoch = s->app ? qatomic_read(&s->app->power_epoch) : 0;
+    frame->power_epoch = 0;
     frame->direct = qemu_console_has_metal(s->con);
     frame->readback = !frame->direct || s->gfx_update_requested;
     frame->texture = [texture retain];
@@ -513,6 +558,11 @@ static void apple_gfx_render_new_frame(AppleGFXState *s)
          * This is not safe to call from the BQL/BH due to PVG-internal locks
          * causing deadlocks.
          */
+#if defined(__arm64__)
+        if (s->arm64_inproc) {
+            apple_gfx_arm64_sync_efi_framebuffers();
+        }
+#endif
         bool r = [s->pgdisp encodeCurrentFrameToCommandBuffer:command_buffer
                                                  texture:texture
                                                   region:region];
@@ -567,12 +617,6 @@ static void apple_gfx_render_frame_completed_bh(void *opaque)
     AppleGFXState *s = frame->s;
 
     @autoreleasepool {
-        if (s->app && frame->succeeded && !frame->presented) {
-            frame->presented = true;
-            app_present(s->app, frame->width, frame->height, frame->stride,
-                        frame->power_epoch, apple_gfx_present_done, frame);
-            return;
-        }
         if (frame->direct && frame->succeeded && !frame->presented &&
             frame->buffer == s->readback_buffer) {
             frame->presented = true;
@@ -622,7 +666,7 @@ static bool apple_gfx_fb_update_display(void *opaque)
 
     assert(bql_locked());
 
-    if (s->oop) { qemu_console_update_full(s->con); return true; }
+    if (s->oop || s->app) { qemu_console_update_full(s->con); return true; }
 
     if (qemu_console_has_metal(s->con) && s->surface && s->texture) {
         s->gfx_update_requested = true;
@@ -669,10 +713,14 @@ static void apple_gfx_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
         return;
     }
     /* Never hold BQL across framework calls that can invoke display callbacks. */
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_queue_t q = s->display_queue ?: dispatch_get_main_queue();
+    uint16_t hz = app_configured_refresh_hz();
+    dispatch_async(q, ^{
+        Class mode_cls = NSClassFromString(@"PGDisplayMode");
+        if (!mode_cls) { return; }
         PGDisplayCoord_t size = { width, height };
-        PGDisplayMode *mode = [[PGDisplayMode alloc]
-            initWithSizeInPixels:size refreshRateInHz:60];
+        PGDisplayMode *mode = [[mode_cls alloc]
+            initWithSizeInPixels:size refreshRateInHz:hz];
         s->pgdisp.modeList = @[mode];
         [mode release];
     });
@@ -807,6 +855,7 @@ static void set_cursor_glyph(void *opaque)
     g_free(job);
 }
 
+#if !defined(__arm64__)
 /* ------ DMA (device reading system memory) ------ */
 
 typedef struct AppleGFXReadMemoryJob {
@@ -846,6 +895,7 @@ static bool apple_gfx_read_memory(AppleGFXState *s, hwaddr physical_address,
     qemu_event_destroy(&job.event);
     return job.success;
 }
+#endif
 
 /* ------ Memory-mapped device I/O operations ------ */
 
@@ -855,6 +905,12 @@ typedef struct AppleGFXIOJob {
     uint64_t value;
     bool completed;
 } AppleGFXIOJob;
+
+static void apple_gfx_do_read_sync(void *opaque)
+{
+    AppleGFXIOJob *job = opaque;
+    job->value = [job->state->pgdev mmioReadAtOffset:job->offset];
+}
 
 static void apple_gfx_do_read(void *opaque)
 {
@@ -868,19 +924,50 @@ static void apple_gfx_do_read(void *opaque)
 
 static uint64_t apple_gfx_read(void *opaque, hwaddr offset, unsigned size)
 {
+    AppleGFXState *s = opaque;
     AppleGFXIOJob job = {
         .state = opaque,
         .offset = offset,
         .completed = false,
     };
-    AppleGFXState *s = opaque;
-    dispatch_queue_t queue = s->oop ? s->oop->control_queue : get_background_queue();
+    /* On in-process ARM64 PVG, all PGDevice callbacks (task map/unmap/read,
+     * async MSI BH, display queue) are BQL-free. Releasing BQL across the
+     * serialized MMIO call avoids stalling other vCPUs and QMP input. */
+    if (s->arm64_inproc && !s->oop && s->mmio_queue) {
+        bool had_bql = bql_locked();
+        DeviceState *dev = s->iomem_gfx.dev;
+        bool guarded = false;
+        if (had_bql) {
+            if (dev) {
+                guarded = dev->mem_reentrancy_guard.engaged_in_io;
+                dev->mem_reentrancy_guard.engaged_in_io = false;
+            }
+            bql_unlock();
+        }
+        dispatch_sync_f(s->mmio_queue, &job, apple_gfx_do_read_sync);
+        if (had_bql) {
+            bql_lock();
+            if (dev) {
+                dev->mem_reentrancy_guard.engaged_in_io = guarded;
+            }
+        }
+        trace_apple_gfx_read(offset, job.value);
+        return job.value;
+    }
+    dispatch_queue_t queue = s->oop ? s->oop->control_queue :
+                             (s->mmio_queue ?: get_background_queue());
 
     dispatch_async_f(queue, &job, apple_gfx_do_read);
     AIO_WAIT_WHILE(NULL, !qatomic_read(&job.completed));
 
     trace_apple_gfx_read(offset, job.value);
     return job.value;
+}
+
+static void apple_gfx_do_write_sync(void *opaque)
+{
+    AppleGFXIOJob *job = opaque;
+    [job->state->pgdev mmioWriteAtOffset:job->offset value:job->value];
 }
 
 static void apple_gfx_do_write(void *opaque)
@@ -898,14 +985,13 @@ static void apple_gfx_do_write(void *opaque)
 static void apple_gfx_write(void *opaque, hwaddr offset, uint64_t val,
                             unsigned size)
 {
+    AppleGFXState *s = opaque;
     /*
      * The methods mmioReadAtOffset: and especially mmioWriteAtOffset: can
      * trigger synchronous operations on other dispatch queues, which in turn
-     * may call back out on one or more of the callback blocks. For this reason,
-     * and as we are holding the BQL, we invoke the I/O methods on a pool
-     * thread and handle AIO tasks while we wait. Any work in the callbacks
-     * requiring the BQL will in turn schedule BHs which this thread will
-     * process while waiting.
+     * may call back out on one or more of the callback blocks. On in-process
+     * ARM64 PVG those callbacks never require BQL, so we release BQL and run
+     * synchronously on s->mmio_queue without aio_poll wakeup overhead.
      */
     AppleGFXIOJob job = {
         .state = opaque,
@@ -913,8 +999,29 @@ static void apple_gfx_write(void *opaque, hwaddr offset, uint64_t val,
         .value = val,
         .completed = false,
     };
-    AppleGFXState *s = opaque;
-    dispatch_queue_t queue = s->oop ? s->oop->control_queue : get_background_queue();
+    if (s->arm64_inproc && !s->oop && s->mmio_queue) {
+        bool had_bql = bql_locked();
+        DeviceState *dev = s->iomem_gfx.dev;
+        bool guarded = false;
+        if (had_bql) {
+            if (dev) {
+                guarded = dev->mem_reentrancy_guard.engaged_in_io;
+                dev->mem_reentrancy_guard.engaged_in_io = false;
+            }
+            bql_unlock();
+        }
+        dispatch_sync_f(s->mmio_queue, &job, apple_gfx_do_write_sync);
+        if (had_bql) {
+            bql_lock();
+            if (dev) {
+                dev->mem_reentrancy_guard.engaged_in_io = guarded;
+            }
+        }
+        trace_apple_gfx_write(offset, val);
+        return;
+    }
+    dispatch_queue_t queue = s->oop ? s->oop->control_queue :
+                             (s->mmio_queue ?: get_background_queue());
 
     dispatch_async_f(queue, &job, apple_gfx_do_write);
     AIO_WAIT_WHILE(NULL, !qatomic_read(&job.completed));
@@ -942,7 +1049,20 @@ void apple_gfx_reset(AppleGFXState *s)
         /* Current reset RPC has no callbacks requiring BQL in the helper. */
         apple_gfx_oop_rpc(s->oop, APPLE_GFX_OOP_RESET, 0, 0);
     } else if ([s->pgdev respondsToSelector:@selector(reset)]) {
-        ((void (*)(id, SEL))objc_msgSend)(s->pgdev, @selector(reset));
+        if (s->arm64_inproc && s->mmio_queue) {
+            bool had_bql = bql_locked();
+            if (had_bql) {
+                bql_unlock();
+            }
+            dispatch_sync(s->mmio_queue, ^{
+                ((void (*)(id, SEL))objc_msgSend)(s->pgdev, @selector(reset));
+            });
+            if (had_bql) {
+                bql_lock();
+            }
+        } else {
+            ((void (*)(id, SEL))objc_msgSend)(s->pgdev, @selector(reset));
+        }
     }
 }
 
@@ -950,9 +1070,12 @@ static size_t apple_gfx_get_default_mmio_range_size(void)
 {
     /* Qualified Intel 26 donor ABI; bootstrap rejects a differing size. */
     if (getenv("PVG_OOP_HELPER")) { return 16384; }
+    apple_gfx_donor_handle();
+    Class desc_cls = NSClassFromString(@"PGDeviceDescriptor");
+    if (!desc_cls) { return 16384; }
     size_t mmio_range_size;
     @autoreleasepool {
-        PGDeviceDescriptor *desc = [PGDeviceDescriptor new];
+        PGDeviceDescriptor *desc = [desc_cls new];
         mmio_range_size = desc.mmioLength;
         [desc release];
     }
@@ -972,6 +1095,7 @@ void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char* obj_name)
     /* TODO: PVG framework supports serialising device state: integrate it! */
 }
 
+#if !defined(__arm64__)
 static void apple_gfx_register_task_mapping_handlers(AppleGFXState *s,
                                                      PGDeviceDescriptor *desc)
 {
@@ -1006,11 +1130,17 @@ static void apple_gfx_register_task_mapping_handlers(AppleGFXState *s,
         return apple_gfx_read_memory(s, physical_address, length, dst);
     };
 }
+#endif
 
 static void new_frame_handler_bh(void *opaque)
 {
     AppleGFXState *s = opaque;
 
+    /* A frame can arrive before any mode change has created the surface
+     * (seen with -display none); there is nothing to read it back into. */
+    if (!s->surface) {
+        return;
+    }
     /* Drop frames if guest gets too far ahead. */
     if (s->pending_frames >= 2) {
         return;
@@ -1025,11 +1155,25 @@ static void new_frame_handler_bh(void *opaque)
     }
 }
 
-static PGDisplayDescriptor *apple_gfx_prepare_display_descriptor(AppleGFXState *s)
-{
-    PGDisplayDescriptor *disp_desc = [PGDisplayDescriptor new];
+typedef struct AppleGFXModeChangeJob {
+    AppleGFXState *s;
+    uint32_t width;
+    uint32_t height;
+} AppleGFXModeChangeJob;
 
-    disp_desc.name = @"QEMU display";
+static void apple_gfx_mode_change_bh(void *opaque)
+{
+    AppleGFXModeChangeJob *job = opaque;
+    set_mode(job->s, job->width, job->height);
+    g_free(job);
+}
+
+static PGDisplayDescriptor *apple_gfx_prepare_display_descriptor_for(
+    AppleGFXState *s, AppleGFXApp *app, NSString *display_name)
+{
+    PGDisplayDescriptor *disp_desc = [NSClassFromString(@"PGDisplayDescriptor") new];
+
+    disp_desc.name = display_name ?: @"QEMU display";
     /* Convey the host's pixel density instead of always claiming a 20-inch
      * low-DPI panel. Cocoa already reports backing-pixel resize dimensions. */
     CGDirectDisplayID hostDisplay = CGMainDisplayID();
@@ -1038,10 +1182,10 @@ static PGDisplayDescriptor *apple_gfx_prepare_display_descriptor(AppleGFXState *
     size_t hostPixelsWide = hostMode ? CGDisplayModeGetPixelWidth(hostMode) : 0;
     size_t hostPixelsHigh = hostMode ? CGDisplayModeGetPixelHeight(hostMode) : 0;
     size_t hostPointsWide = hostMode ? CGDisplayModeGetWidth(hostMode) : 0;
-    const char *app_scale = getenv("PVG_APP_DISPLAY_SCALE");
+    const char *app_scale = getenv("PVG_APP_DISPLAY_SCALE") ?: getenv("PVG_OOP_SCALE_FACTOR");
     bool retina = app_scale ? !strcmp(app_scale, "2") :
                   hostPointsWide && hostPixelsWide > hostPointsWide;
-    if (s->app &&
+    if (app &&
         [disp_desc respondsToSelector:sel_registerName("setScaleFactor:")]) {
         ((void (*)(id, SEL, uint8_t))objc_msgSend)(disp_desc,
             sel_registerName("setScaleFactor:"), retina ? 2 : 1);
@@ -1056,23 +1200,83 @@ static PGDisplayDescriptor *apple_gfx_prepare_display_descriptor(AppleGFXState *
         disp_desc.sizeInMillimeters = NSMakeSize(400., 300.);
     }
     if (hostMode) CGDisplayModeRelease(hostMode);
-    disp_desc.queue = dispatch_get_main_queue();
+    disp_desc.queue = s->display_queue ?: dispatch_get_main_queue();
+    if (app) {
+        disp_desc.newFrameEventHandler = ^(void) {
+            trace_apple_gfx_new_frame();
+            app_handle_new_frame(app);
+        };
+        SEL sleep_setter = sel_registerName("setSleepHandler:");
+        if ([disp_desc respondsToSelector:sleep_setter]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(disp_desc, sleep_setter,
+                ^{ app_display_power(app, true); });
+        }
+        disp_desc.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels,
+                                        OSType pixelFormat) {
+            trace_apple_gfx_mode_change(sizeInPixels.x, sizeInPixels.y);
+            if (sizeInPixels.x < 320 || sizeInPixels.y < 200 ||
+                sizeInPixels.x > APPLE_GFX_OOP_MAX_DIMENSION ||
+                sizeInPixels.y > APPLE_GFX_OOP_MAX_DIMENSION) {
+                return;
+            }
+            app->frame_width = sizeInPixels.x;
+            app->frame_height = sizeInPixels.y;
+            app->surface_generation++;
+            [app->legacy_texture release];
+            app->legacy_texture = nil;
+        };
+        disp_desc.cursorShowHandler = ^(BOOL show) {
+            trace_apple_gfx_cursor_show(show);
+            qatomic_set(&s->cursor_show, show);
+            int vis = show ? 1 : 0;
+            if (app->cursor_visibility == vis) { return; }
+            app->cursor_visibility = vis;
+            AppleGFXAppMessage m = { .magic = APPLE_GFX_APP_MAGIC,
+                .operation = APPLE_GFX_APP_CURSOR_STATE,
+                .width = (uint32_t)vis };
+            app_send(app, m, nil);
+        };
+        disp_desc.cursorGlyphHandler = ^(NSBitmapImageRep *glyph,
+                                         PGDisplayCoord_t hotspot) {
+            NSInteger w = glyph.pixelsWide, h = glyph.pixelsHigh;
+            if (glyph.bitsPerPixel != 32 || w <= 0 || h <= 0 ||
+                w > APPLE_GFX_OOP_CURSOR_MAX || h > APPLE_GFX_OOP_CURSOR_MAX ||
+                hotspot.x >= w || hotspot.y >= h || glyph.bytesPerRow < w * 4) {
+                return;
+            }
+            NSMutableData *pixels = [NSMutableData dataWithLength:w * h * 4];
+            uint32_t *dst = pixels.mutableBytes;
+            for (NSInteger y = 0; y < h; y++) {
+                const uint8_t *src = glyph.bitmapData + y * glyph.bytesPerRow;
+                for (NSInteger x = 0; x < w; x++, src += 4) {
+                    *dst++ = ((uint32_t)src[0] << 16) | ((uint32_t)src[1] << 8) |
+                             (uint32_t)src[2] | ((uint32_t)src[3] << 24);
+                }
+            }
+            AppleGFXAppMessage m = { .magic = APPLE_GFX_APP_MAGIC,
+                .operation = APPLE_GFX_APP_CURSOR_GLYPH,
+                .width = (uint32_t)w, .height = (uint32_t)h,
+                .stride = (uint32_t)hotspot.x | ((uint32_t)hotspot.y << 16) };
+            app_send(app, m, pixels);
+        };
+        return disp_desc;
+    }
+
     disp_desc.newFrameEventHandler = ^(void) {
-        app_display_power(s->app, false);
         trace_apple_gfx_new_frame();
         aio_bh_schedule_oneshot(qemu_get_aio_context(), new_frame_handler_bh, s);
     };
-    // Runtime metadata and the donor's _PGDisplayNub::_sleepState: show a
-    // void(void) callback, not a Boolean argument. Wake requests a new frame.
-    SEL sleep_setter = sel_registerName("setSleepHandler:");
-    if (s->app && [disp_desc respondsToSelector:sleep_setter]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(disp_desc, sleep_setter,
-            ^{ app_display_power(s->app, true); });
-    }
     disp_desc.modeChangeHandler = ^(PGDisplayCoord_t sizeInPixels,
                                     OSType pixelFormat) {
         trace_apple_gfx_mode_change(sizeInPixels.x, sizeInPixels.y);
-
+        if (s->arm64_inproc) {
+            AppleGFXModeChangeJob *job = g_new0(AppleGFXModeChangeJob, 1);
+            job->s = s;
+            job->width = sizeInPixels.x;
+            job->height = sizeInPixels.y;
+            aio_bh_schedule_oneshot(qemu_get_aio_context(), apple_gfx_mode_change_bh, job);
+            return;
+        }
         BQL_LOCK_GUARD();
         set_mode(s, sizeInPixels.x, sizeInPixels.y);
     };
@@ -1107,6 +1311,8 @@ static NSArray<PGDisplayMode *> *apple_gfx_create_display_mode_array(
     const AppleGFXDisplayMode display_modes[], uint32_t display_mode_count)
 {
     PGDisplayMode *mode_obj;
+    Class mode_cls = NSClassFromString(@"PGDisplayMode");
+    uint16_t override_hz = getenv("PVG_OOP_REFRESH_RATE") ? app_configured_refresh_hz() : 0;
     NSMutableArray<PGDisplayMode *> *mode_array =
         [[NSMutableArray alloc] initWithCapacity:display_mode_count];
 
@@ -1114,10 +1320,11 @@ static NSArray<PGDisplayMode *> *apple_gfx_create_display_mode_array(
         const AppleGFXDisplayMode *mode = &display_modes[i];
         trace_apple_gfx_display_mode(i, mode->width_px, mode->height_px);
         PGDisplayCoord_t mode_size = { mode->width_px, mode->height_px };
+        uint16_t hz = override_hz ? override_hz : mode->refresh_rate_hz;
 
         mode_obj =
-            [[PGDisplayMode alloc] initWithSizeInPixels:mode_size
-                                        refreshRateInHz:mode->refresh_rate_hz];
+            [[mode_cls alloc] initWithSizeInPixels:mode_size
+                                   refreshRateInHz:hz];
         [mode_array addObject:mode_obj];
         [mode_obj release];
     }
@@ -1151,13 +1358,196 @@ static id<MTLDevice> copy_suitable_metal_device(void)
     return dev;
 }
 
+#if defined(__arm64__)
+typedef struct {
+    MemoryListener listener;
+    GArray *regions;
+} AppleGFXArm64RAMCollector;
+
+static void apple_gfx_collect_arm64_ram(MemoryListener *listener,
+                                        MemoryRegionSection *section)
+{
+    AppleGFXArm64RAMCollector *c = container_of(listener, AppleGFXArm64RAMCollector, listener);
+    if (!memory_region_is_ram(section->mr) || section->readonly) {
+        return;
+    }
+    uint8_t *host = (uint8_t *)memory_region_get_ram_ptr(section->mr) +
+                    section->offset_within_region;
+    uint64_t length = int128_get64(section->size);
+    if (!host || !length) {
+        return;
+    }
+    memory_region_ref(section->mr);
+    AppleGFXArm64RAMRegion r = {
+        .guest = section->offset_within_address_space,
+        .length = length,
+        .host = host,
+    };
+    g_array_append_val(c->regions, r);
+}
+#endif
+
+static void apple_gfx_attach_displays(AppleGFXState *s)
+{
+    const AppleGFXDisplayMode *display_modes = apple_gfx_default_modes;
+    uint32_t num_display_modes = ARRAY_SIZE(apple_gfx_default_modes);
+    if (s->display_modes != NULL && s->num_display_modes > 0) {
+        display_modes = s->display_modes;
+        num_display_modes = s->num_display_modes;
+    }
+
+    NSString *disp_name = s->instance_index == 0 ? @"QEMU display"
+        : [NSString stringWithFormat:@"QEMU display %u", s->instance_index + 1];
+    PGDisplayDescriptor *disp_desc =
+        apple_gfx_prepare_display_descriptor_for(s, s->app, disp_name);
+    s->pgdisp = [s->pgdev newDisplayWithDescriptor:disp_desc
+                                              port:0
+                                         serialNum:next_pgdisplay_serial_num++];
+    [disp_desc release];
+    if (s->app) { s->app->pgdisp = s->pgdisp; }
+
+    NSArray<PGDisplayMode *> *mode_array = nil;
+    if (s->saved_frame_width >= 320 && s->saved_frame_height >= 200 &&
+        s->saved_frame_width <= APPLE_GFX_OOP_MAX_DIMENSION &&
+        s->saved_frame_height <= APPLE_GFX_OOP_MAX_DIMENSION) {
+        AppleGFXDisplayMode saved_mode = {
+            .width_px = (uint16_t)s->saved_frame_width,
+            .height_px = (uint16_t)s->saved_frame_height,
+            .refresh_rate_hz = app_configured_refresh_hz(),
+        };
+        mode_array = apple_gfx_create_display_mode_array(&saved_mode, 1);
+        if (s->app) {
+            s->app->frame_width = s->saved_frame_width;
+            s->app->frame_height = s->saved_frame_height;
+            s->app->surface_generation++;
+        }
+    } else {
+        mode_array = apple_gfx_create_display_mode_array(display_modes, num_display_modes);
+    }
+    s->pgdisp.modeList = mode_array;
+    [mode_array release];
+
+    if (s->app2) {
+        PGDisplayDescriptor *disp_desc2 =
+            apple_gfx_prepare_display_descriptor_for(s, s->app2, @"QEMU display 2");
+        s->pgdisp2 = [s->pgdev newDisplayWithDescriptor:disp_desc2
+                                                   port:1
+                                              serialNum:next_pgdisplay_serial_num++];
+        [disp_desc2 release];
+        s->app2->pgdisp = s->pgdisp2;
+        if (s->pgdisp2) {
+            NSArray<PGDisplayMode *> *mode_array2 =
+                apple_gfx_create_display_mode_array(display_modes, num_display_modes);
+            s->pgdisp2.modeList = mode_array2;
+            [mode_array2 release];
+        }
+    }
+}
+
+static int apple_gfx_capture_suspend_state(AppleGFXState *s, Error **errp)
+{
+    if (s->suspend_captured) {
+        return 0;
+    }
+    g_free(s->saved_state);
+    s->saved_state = NULL;
+    s->saved_state_len = 0;
+    s->saved_frame_width = s->app ? s->app->frame_width : 0;
+    s->saved_frame_height = s->app ? s->app->frame_height : 0;
+    if (!s->pgdev) {
+        s->suspend_captured = true;
+        return 0;
+    }
+    if (s->mmio_queue) {
+        dispatch_sync(s->mmio_queue, ^{});
+    }
+    if (![s->pgdev respondsToSelector:@selector(willSuspend)] ||
+        ![s->pgdev respondsToSelector:@selector(finishSuspend)]) {
+        error_setg(errp, "apple-gfx: PGDevice does not support suspend/resume");
+        return -1;
+    }
+    @autoreleasepool {
+#if defined(__arm64__)
+        apple_gfx_legacy_shadow_set_suspending(true);
+#endif
+        [s->pgdev willSuspend];
+        NSData *state = [s->pgdev finishSuspend];
+#if defined(__arm64__)
+        apple_gfx_legacy_shadow_drain(s->pgdev);
+        apple_gfx_legacy_shadow_set_suspending(false);
+#endif
+        if (!state || state.length == 0 || state.length > (256u * 1024u * 1024u)) {
+            error_setg(errp, "apple-gfx: PGDevice finishSuspend failed (len=%zu)",
+                       state ? (size_t)state.length : 0);
+            [state release];
+            return -1;
+        }
+        s->saved_state = g_malloc(state.length);
+        memcpy(s->saved_state, state.bytes, state.length);
+        s->saved_state_len = (uint32_t)state.length;
+        [state release];
+    }
+    s->suspend_captured = true;
+    fprintf(stderr, "apple-gfx: pre-RAM finishSuspend flushed GPU state (%u bytes, %ux%u)\n",
+            s->saved_state_len, s->saved_frame_width, s->saved_frame_height);
+    return 0;
+}
+
+static int apple_gfx_migration_notify(NotifierWithReturn *notify,
+                                      MigrationEvent *e, Error **errp)
+{
+    if (e->type == MIG_EVENT_SETUP) {
+        AppleGFXState *s = container_of(notify, AppleGFXState, mig_notifier);
+        if (s->pgdev && !runstate_check(RUN_STATE_INMIGRATE)) {
+            /* Flush all GPU-resident Metal textures/glyphs into guest RAM BEFORE
+             * QEMU's ram_save_complete() serializes guest RAM to disk! */
+            return apple_gfx_capture_suspend_state(s, errp);
+        }
+    }
+    return 0;
+}
+
+int apple_gfx_pre_save(AppleGFXState *s)
+{
+    Error *local_err = NULL;
+    int rc = apple_gfx_capture_suspend_state(s, &local_err);
+    if (local_err) {
+        error_report_err(local_err);
+    }
+    return rc;
+}
+
+int apple_gfx_post_load(AppleGFXState *s)
+{
+    if (!s->pgdev || !s->saved_state || s->saved_state_len == 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSData *state = [NSData dataWithBytes:s->saved_state length:s->saved_state_len];
+        g_free(s->saved_state);
+        s->saved_state = NULL;
+        s->saved_state_len = 0;
+        NSError *err = nil;
+        bool ok = [s->pgdev willResumeWithSuspendState:state error:&err];
+        if (!ok) {
+            error_report("apple-gfx: PGDevice willResumeWithSuspendState failed: %s",
+                         err ? err.localizedDescription.UTF8String : "unknown");
+            return -1;
+        }
+        if (s->deferred_display_attach) {
+            apple_gfx_attach_displays(s);
+            s->deferred_display_attach = false;
+            dispatch_resume(s->display_queue);
+        }
+        [s->pgdev didResume];
+    }
+    return 0;
+}
+
 bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
                               PGDeviceDescriptor *desc, Error **errp)
 {
-    PGDisplayDescriptor *disp_desc;
     const AppleGFXDisplayMode *display_modes = apple_gfx_default_modes;
-    uint32_t num_display_modes = ARRAY_SIZE(apple_gfx_default_modes);
-    NSArray<PGDisplayMode *> *mode_array;
 
     if (getenv("PVG_OOP_CHECK_RAM")) {
         GArray *ranges = apple_gfx_oop_ram_ranges(errp);
@@ -1192,7 +1582,7 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         }
         c->ranges = ranges;
         c->state = s;
-        c->irq = Block_copy(desc.raiseInterrupt);
+        c->irq = s->raise_interrupt ? Block_copy(s->raise_interrupt) : Block_copy(desc.raiseInterrupt);
         qemu_mutex_init(&c->rpc_lock);
         c->reply_ready = dispatch_semaphore_create(0);
         c->control_queue = dispatch_queue_create("pvg.oop.control", DISPATCH_QUEUE_SERIAL);
@@ -1227,20 +1617,89 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         return true;
     }
 
-    if (apple_gfx_mig_blocker == NULL) {
-        error_setg(&apple_gfx_mig_blocker,
-                  "Migration state blocked by apple-gfx display device");
-        if (migrate_add_blocker(&apple_gfx_mig_blocker, errp) < 0) {
-            return false;
-        }
+    if (s->display_modes != NULL && s->num_display_modes > 0) {
+        trace_apple_gfx_common_realize_modes_property(s->num_display_modes);
+        display_modes = s->display_modes;
     }
 
     qemu_mutex_init(&s->task_mutex);
     QTAILQ_INIT(&s->tasks);
     s->mtl = copy_suitable_metal_device();
     s->mtl_queue = [s->mtl newCommandQueue];
-    s->app = app_connect(s);
+    dispatch_queue_attr_t interactive = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    s->display_queue = dispatch_queue_create("pvg.display.frames", interactive);
+    s->mmio_queue = dispatch_queue_create("pvg.inproc.mmio", interactive);
+    static uint32_t next_apple_gfx_instance = 0;
+    s->instance_index = next_apple_gfx_instance++;
+    dispatch_suspend(s->display_queue);
+    if (s->instance_index == 0) {
+        s->app = app_connect(s, s->display_queue,
+                             display_modes[0].width_px, display_modes[0].height_px);
+    } else {
+        const char *second_socket = getenv("PVG_APP_DISPLAY_SOCKET_1");
+        if (second_socket && *second_socket) {
+            s->app = app_connect_path(s, s->display_queue, second_socket,
+                                      display_modes[0].width_px, display_modes[0].height_px);
+        }
+    }
 
+    void *donor_handle = NULL;
+#if defined(__arm64__)
+    donor_handle = apple_gfx_donor_handle();
+    if (!donor_handle || !desc) {
+        error_setg(errp, "PVG ARM64 in-process donor unavailable");
+        dispatch_resume(s->display_queue);
+        return false;
+    }
+    if (!getenv("PVG_LEGACY_SHADOW")) setenv("PVG_LEGACY_SHADOW", "1", 1);
+    if (!getenv("PVG_SHADOW_PRIVATE_PAGING")) setenv("PVG_SHADOW_PRIVATE_PAGING", "1", 1);
+    if (!getenv("PVG_SHADOW_TEXTURE_PAGING")) setenv("PVG_SHADOW_TEXTURE_PAGING", "1", 1);
+
+    AppleGFXArm64RAMCollector ram_collector = {
+        .listener = { .region_add = apple_gfx_collect_arm64_ram },
+        .regions = g_array_new(false, false, sizeof(AppleGFXArm64RAMRegion)),
+    };
+    memory_listener_register(&ram_collector.listener, &address_space_memory);
+    memory_listener_unregister(&ram_collector.listener);
+    if (!ram_collector.regions->len) {
+        g_array_free(ram_collector.regions, true);
+        error_setg(errp, "PVG ARM64 in-process found no guest RAM regions");
+        dispatch_resume(s->display_queue);
+        return false;
+    }
+    uint32_t ram_count = ram_collector.regions->len;
+    apple_gfx_arm64_register_ram(ram_count,
+                                 (const AppleGFXArm64RAMRegion *)ram_collector.regions->data,
+                                 s->mtl);
+    g_array_free(ram_collector.regions, true);
+    VIMInstallPacked422Backing();
+    apple_gfx_arm64_bridge_install();
+    apple_gfx_legacy_shadow_install();
+
+    desc.device = s->mtl;
+    desc.createTask = ^PGTask_t *(uint64_t length, void **base) {
+        return apple_gfx_arm64_task_create(length, base);
+    };
+    desc.destroyTask = ^(PGTask_t *task) {
+        apple_gfx_arm64_task_destroy(task);
+    };
+    desc.mapMemory = ^bool(PGTask_t *task, uint32_t count, uint64_t off,
+                           bool ro, PGPhysicalMemoryRange_t *ranges) {
+        return apple_gfx_arm64_task_map(task, off, ro, ranges, count);
+    };
+    desc.unmapMemory = ^bool(PGTask_t *task, uint64_t off, uint64_t len) {
+        return apple_gfx_arm64_task_unmap(task, off, len);
+    };
+    desc.readMemory = ^bool(uint64_t address, uint64_t size, void *out) {
+        uint8_t *source = apple_gfx_arm64_resolve_host(address, size);
+        if (!source) { return false; }
+        memcpy(out, source, size);
+        return true;
+    };
+    s->arm64_inproc = true;
+    s->cursor_show = true;
+#else
     desc.device = s->mtl;
 
     if (getenv("PVG_NATIVE_INTEL_GEOMETRY")) {
@@ -1248,12 +1707,14 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
          * before legacy guest aliases can be represented without rounding. */
         if (getpagesize() != 4096) {
             error_setg(errp, "Native Intel-geometry PVG requires a 4K-page process");
+            dispatch_resume(s->display_queue);
             return false;
         }
         apple_gfx_register_task_mapping_handlers(s, desc);
     } else if (@available(macOS 27.0, *)) {
         if (!apple_gfx_set_memory_map(desc)) {
             error_setg(errp, "PVG guest memory-map interface unavailable");
+            dispatch_resume(s->display_queue);
             return false;
         }
     } else {
@@ -1262,44 +1723,45 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
 
     s->cursor_show = true;
     VIMInstallPacked422Backing();
+#endif
+
+    if (s->app2 && [desc respondsToSelector:sel_registerName("setDisplayPortCount:")]) {
+        ((void (*)(id, SEL, uint32_t))objc_msgSend)(desc, sel_registerName("setDisplayPortCount:"), 2);
+    }
 
     /* The deprecated symbol is absent from the macOS 27 link stub. */
+    void *sym_handle = donor_handle ? donor_handle : RTLD_DEFAULT;
     id<PGDevice> (*create_device)(PGDeviceDescriptor *) =
-        dlsym(RTLD_DEFAULT, "PGCreateDeviceWithDescriptor");
+        dlsym(sym_handle, "PGCreateDeviceWithDescriptor");
     if (!create_device) {
-        create_device = dlsym(RTLD_DEFAULT, "PGNewDeviceWithDescriptor");
+        create_device = dlsym(sym_handle, "PGNewDeviceWithDescriptor");
     }
     s->pgdev = create_device ? create_device(desc) : nil;
     if (!s->pgdev) {
         error_setg(errp, "Apple PVG refused device creation");
+        dispatch_resume(s->display_queue);
         return false;
     }
+#if defined(__arm64__)
+    apple_gfx_arm64_use_single_queue(s->pgdev);
+#endif
 #if defined(__x86_64__)
     apple_gfx_install_paging_probe(s->mtl);
 #endif
 
-    disp_desc = apple_gfx_prepare_display_descriptor(s);
-    /*
-     * Although the framework does, this integration currently does not support
-     * multiple virtual displays connected to a single PV graphics device.
-     * It is however possible to create
-     * more than one instance of the device, each with one display. The macOS
-     * guest will ignore these displays if they share the same serial number,
-     * so ensure each instance gets a unique one.
-     */
-    s->pgdisp = [s->pgdev newDisplayWithDescriptor:disp_desc
-                                              port:0
-                                         serialNum:next_pgdisplay_serial_num++];
-    [disp_desc release];
-
-    if (s->display_modes != NULL && s->num_display_modes > 0) {
-        trace_apple_gfx_common_realize_modes_property(s->num_display_modes);
-        display_modes = s->display_modes;
-        num_display_modes = s->num_display_modes;
+    if (runstate_check(RUN_STATE_INMIGRATE)) {
+        /* Per PGDevice.h: reattach suspended displays after
+         * willResumeWithSuspendState: and before didResume. */
+        s->deferred_display_attach = true;
+    } else {
+        apple_gfx_attach_displays(s);
+        dispatch_resume(s->display_queue);
     }
-    s->pgdisp.modeList = mode_array =
-        apple_gfx_create_display_mode_array(display_modes, num_display_modes);
-    [mode_array release];
+    migration_add_notifier(&s->mig_notifier, apple_gfx_migration_notify);
+#if defined(__arm64__)
+    fprintf(stderr, "PVG in-process ARM64 ready: ranges=%u MMIO=%zu refresh=%uHz\n",
+            ram_count, (size_t)desc.mmioLength, app_configured_refresh_hz());
+#endif
 
     s->con = qemu_graphic_console_create(dev, 0, &apple_gfx_fb_ops, s);
     return true;

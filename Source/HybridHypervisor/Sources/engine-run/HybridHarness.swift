@@ -34,10 +34,10 @@ final class HybridHarness {
             }
         case 2:
             host(mailbox(1)).storeBytes(of: UInt32(truncatingIfNeeded: mailbox(2)), as: UInt32.self)
-            engine_note_write(handle, mailbox(1), 4)
+            _ = engine_note_write(handle, mailbox(1), 4)
         case 3:
             host(mailbox(1)).storeBytes(of: mailbox(2), as: UInt64.self)
-            engine_note_write(handle, mailbox(1), 8)
+            _ = engine_note_write(handle, mailbox(1), 8)
         case 4:
             pendingVector = true
             engine_set_irq_line(handle, true)
@@ -50,7 +50,7 @@ final class HybridHarness {
             slept = mach_absolute_time() - t0
         case 7:
             // Every frame of low RAM, far more than the ring holds. Few are marked, so write far more notes than that: all of the kernel image.
-            for _ in 0..<600 { engine_note_write(handle, 1 << 20, 16 << 20) }
+            for _ in 0..<600 { _ = engine_note_write(handle, 1 << 20, 16 << 20) }
         case 12: failed = "rep movsb under CR0.TS took \(mailbox(2)) ticks, against \(mailbox(1)) without"
         case 13:
             var buffer: UnsafeMutableRawPointer?
@@ -167,8 +167,8 @@ final class HybridHarness {
                     at.storeBytes(of: value[i], as: UInt8.self)
                 }
             }
-            engine_note_write(handle, mailbox(1) + UInt64(4096 - first), UInt64(first))
-            engine_note_write(handle, mailbox(2), UInt64(width - first))
+            _ = engine_note_write(handle, mailbox(1) + UInt64(4096 - first), UInt64(first))
+            _ = engine_note_write(handle, mailbox(2), UInt64(width - first))
         case 9:
             if s.fp_top != 0 || s.fp_tags != 0xFF || s.mm.3 != 0x1122_3344_5566_7788 || s.fp_exp.3 != 0xFFFF {
                 failed =
@@ -261,7 +261,9 @@ final class HybridHarness {
             has_interrupt_waiting: { _ in HybridHarness.current!.pendingVector },
             wait_for_interrupt: { _, _ in false },
             apic_eoi: { _, _ in },
-            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) })
+            apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) },
+            poll_and_ack_interrupt: nil,
+            cpuid_ex: nil)
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }
@@ -330,8 +332,8 @@ final class HybridHarness {
                 engine_tally_write(handle)
                 let tally = (try? String(contentsOfFile: tallyPath, encoding: .utf8)) ?? ""
                 for reason in [
-                    "unknown opcode", "x87: fcos", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
-                    "popcnt", "mmio form", "verr", "BCD adjust"
+                    "unknown opcode", "x87: f2xm1", "hlt", "far return", "mov cr8", "rdmsr 0x1b", "wrmsr 0x277",
+                    "mmio form", "verr", "BCD adjust"
                 ]
                 where !tally.contains(reason) {
                     FileHandle.standardError.write(Data("tally lacks \(reason)\n".utf8))

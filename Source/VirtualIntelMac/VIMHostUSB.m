@@ -99,7 +99,8 @@ void VIMHostRequestUSBStorageAccess(NSDictionary *device,NSArray<NSURL *> *prote
     // merely by being root. The authenticated user-session plugin preflight
     // requests the actual IOKit permission without opening any raw disk/file.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        NSMutableArray *protected=[NSMutableArray arrayWithObjects:NSBundle.mainBundle.bundleURL,VIMLibraryLocation.rootURL,nil];
+        NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
+        [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];
         [protected addObjectsFromArray:protectedURLs];
         NSError *failure=nil;NSDictionary *info=VIMHostUSBStorageInfo(device,protected,&failure);
         if(info&&[info[@"Protected"] boolValue])failure=USBReleaseError(VIMLocalized(@"hostusb.this-device-contains-virtual-intel-mac-or-its-library-and", @"This device contains Virtual Intel Mac or its library and cannot be connected. Move those files to another drive first."));
@@ -149,7 +150,7 @@ void VIMHostReleaseUSBDisks(NSDictionary *device,NSArray<NSURL *> *protectedURLs
     // Callers must supply an authorization decision, but never a BSD disk name.
     // Recheck all app/library locations immediately before the destructive edge.
     NSMutableArray *protected=[NSMutableArray arrayWithObject:NSBundle.mainBundle.bundleURL];
-    [protected addObject:VIMLibraryLocation.rootURL];[protected addObjectsFromArray:protectedURLs];
+    [protected addObjectsFromArray:VIMLibraryLocation.configuredURLs];[protected addObjectsFromArray:protectedURLs];
     NSError *error=nil;NSDictionary *info=VIMHostUSBStorageInfo(device,protected,&error);
     if(!info||[info[@"Protected"] boolValue]){completion(error?:USBReleaseError(VIMLocalized(@"hostusb.this-device-contains-virtual-intel-mac-or-its-library-and-2", @"This device contains Virtual Intel Mac or its library and cannot be unmounted. Move the app and library to another drive first.")));return;}
     NSArray *names=info[@"Disks"];

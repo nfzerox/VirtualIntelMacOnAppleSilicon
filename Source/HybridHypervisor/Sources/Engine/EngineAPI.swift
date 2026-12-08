@@ -20,11 +20,34 @@ final class CMachine: EngineMachine {
         ops.cpuid(ops.opaque, leaf, subleaf, &out)
         return (out[0], out[1], out[2], out[3])
     }
+    func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
+                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, cpl: UInt32)
+        -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
+        if let fn = ops.cpuid_ex {
+            var out: [UInt32] = [0, 0, 0, 0]
+            fn(ops.opaque, leaf, subleaf, argsVA, cr3, cr0, cr4, efer, cpl, &out)
+            return (out[0], out[1], out[2], out[3])
+        }
+        return cpuid(leaf: leaf, subleaf: subleaf)
+    }
     func acknowledgeInterrupt() -> UInt8? {
         let v = ops.acknowledge_interrupt(ops.opaque)
         return v < 0 ? nil : UInt8(truncatingIfNeeded: v)
     }
     func hasInterruptWaiting() -> Bool { ops.has_interrupt_waiting(ops.opaque) }
+    func pollAndAckInterrupt(canAck: Bool) -> (vector: UInt8?, stillWaiting: Bool) {
+        if let fn = ops.poll_and_ack_interrupt {
+            var waiting = false
+            let v = fn(ops.opaque, canAck, &waiting)
+            return (v < 0 ? nil : UInt8(truncatingIfNeeded: v), waiting)
+        }
+        let line = ops.has_interrupt_waiting(ops.opaque)
+        if canAck && line {
+            let v = ops.acknowledge_interrupt(ops.opaque)
+            return (v < 0 ? nil : UInt8(truncatingIfNeeded: v), ops.has_interrupt_waiting(ops.opaque))
+        }
+        return (nil, line)
+    }
     func waitForInterrupt(deadlineNanos: UInt64) -> Bool { ops.wait_for_interrupt(ops.opaque, deadlineNanos) }
     func apicEOI(vector: UInt8) { ops.apic_eoi(ops.opaque, vector) }
     func apicICR(_ icr: UInt64) { ops.apic_icr(ops.opaque, icr) }
@@ -172,10 +195,25 @@ public func engine_unmap_direct(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt
 public func engine_mark_device(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.markDevice(gpa: gpa, bytes: bytes) }
 
 @_cdecl("engine_note_write")
-public func engine_note_write(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) { handle(h).engine.noteWrite(gpa: gpa, bytes: bytes) }
+public func engine_note_write(_ h: OpaquePointer, _ gpa: UInt64, _ bytes: UInt64) -> Bool { handle(h).engine.noteWrite(gpa: gpa, bytes: bytes) }
 
 @_cdecl("engine_set_irq_line")
 public func engine_set_irq_line(_ h: OpaquePointer, _ level: Bool) { engine_ctx_set_irq_line(handle(h).engine.ctx, level) }
+
+@_cdecl("engine_apic_sync_from_host")
+public func engine_apic_sync_from_host(_ h: OpaquePointer, _ state: UnsafePointer<EngineApicState>) {
+    handle(h).engine.apicSyncFromHost(state.pointee)
+}
+
+@_cdecl("engine_apic_sync_to_host")
+public func engine_apic_sync_to_host(_ h: OpaquePointer, _ state: UnsafeMutablePointer<EngineApicState>) {
+    state.pointee = handle(h).engine.apicSyncToHost()
+}
+
+@_cdecl("engine_try_post_vector")
+public func engine_try_post_vector(_ h: OpaquePointer, _ vector: UInt8, _ level: Bool) -> Bool {
+    handle(h).engine.tryPostVector(vector, level: level)
+}
 
 @_cdecl("engine_set_tsc")
 public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: UInt64, _ num: UInt64, _ den: UInt64) {
@@ -186,6 +224,7 @@ public func engine_set_tsc(_ h: OpaquePointer, _ nsOffset: UInt64, _ tscOffset: 
 public func engine_tally_start(_ h: OpaquePointer, _ path: UnsafePointer<CChar>) {
     let tally = Tally(engine: handle(h).engine, path: String(cString: path))
     handle(h).engine.tally = tally
+    tr_set_timing(true)
     tally.startWriting()
 }
 
@@ -280,6 +319,8 @@ extension Engine {
         s.cpl = c.pointee.cpl
         s.mxcsr = mxcsr()
         readXMM(into: &s)
+        s.ymm_hi = c.pointee.ymm_hi
+        s.xcr0 = c.pointee.xcr0
         s.mm = c.pointee.mm
         s.fp_exp = c.pointee.fp_exp
         s.fp_top = c.pointee.fp_top
@@ -356,6 +397,8 @@ extension Engine {
         c.pointee.apic_icr_hi = s.hybrid_icr_hi
         c.pointee.resume_mxcsr = s.mxcsr
         writeXMM(from: s)
+        c.pointee.ymm_hi = s.ymm_hi
+        c.pointee.xcr0 = s.xcr0
         c.pointee.mm = s.mm
         c.pointee.compat = s.compat
         c.pointee.seg_bad = s.seg_bad
@@ -374,6 +417,7 @@ extension Engine {
         c.pointee.fds = s.fds
         c.pointee.fip = s.fip
         c.pointee.fdp = s.fdp
+        c.pointee.irq_shadow_rip = s.irq_shadow != 0 ? s.rip : ~0
         c.pointee.req_r.0 = s.rip
     }
 

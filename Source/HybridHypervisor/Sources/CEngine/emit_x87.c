@@ -5,6 +5,14 @@
 #include <stddef.h>
 #include "tr_internal.h"
 
+// Forward branches: point one at the current position, whatever its form (b, b.cond/cbz, tbz).
+static void x87_land(u32 *at) {
+    u32 words = (u32)(tr_cc - at), op = *at;
+    if ((op & 0x7C000000u) == 0x14000000u) *at |= words & 0x3FFFFFFu;
+    else if ((op & 0x7E000000u) == 0x36000000u) *at |= (words & 0x3FFFu) << 5;
+    else *at |= (words & 0x7FFFFu) << 5;
+}
+
 enum { NONE, LOAD16, LOAD32, LOAD64, LOAD80, AREA_READ, AREA_WRITE, STORE16, STORE32, STORE64, STORE80 };
 
 static int mem_kind(int esc, int reg) {
@@ -32,9 +40,14 @@ static void call_monitor(const Insn *in) {
 // Avoid an EL0 -> EL1 service for this common case, not x87 precision or
 // exception checks. All operand accesses precede these stores. Special values,
 // full stacks, pending/unmasked exceptions and CR0.EM/TS retain x87_op.
-static void load_normal(const Insn *in) {
+// raw80: fld m80 (S0 significand, S1 sign and exponent). The monitor pushes those ten bytes unchanged, whatever they
+// encode, so only the stack and mode checks apply.
+static void load_inline(const Insn *in, bool raw80) {
     int fraction = in->sub == 1 ? 23 : 52, exponent = in->sub == 1 ? 8 : 11;
     u32 *slow[6];
+    unsigned slows = raw80 ? 4 : 6;
+    if (raw80)
+        mov_reg(0, S4, S1);
     ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
     movimm(S5, 0xC);
     logic_reg(1, 0, 0, S1, S1, S5);
@@ -53,6 +66,7 @@ static void load_normal(const Insn *in) {
     lsl_imm(0, S1, S1, 8);
     logic_reg(0, 0, 0, S5, S3, S1);
     slow[3]=tr_cc; cbz(1, 0, S5, 0);
+    if (!raw80) {
     ubfx(1, S4, S0, fraction, exponent);
     slow[4]=tr_cc; cbz(0, 0, S4, 0);
     movimm(S5, (1u<<exponent)-1);
@@ -68,6 +82,7 @@ static void load_normal(const Insn *in) {
     lsl_imm(1, S0, S0, 63-fraction);
     movimm(S5, 1ULL<<63);
     logic_reg(1, 1, 0, S0, S0, S5);
+    }
     add_reg(1, 0, 0, S5, CTX, S2, 3);
     ldst(0, 8, S0, (Addr){.base=S5,.imm=offsetof(EngineCtx, mm)});
     add_reg(1, 0, 0, S5, CTX, S2, 1);
@@ -88,13 +103,233 @@ static void load_normal(const Insn *in) {
     logic_reg(0, 1, 0, S3, S3, S1);
     ldst(0, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
     u32 *done=tr_cc; b_rel(0);
-    for(unsigned i=0;i<6;i++)*slow[i]|=(u32)(tr_cc-slow[i])<<5;
+    for(unsigned i=0;i<slows;i++)*slow[i]|=(u32)(tr_cc-slow[i])<<5;
     call_monitor(in);
     *done|=(u32)(tr_cc-done);
 }
 
+// fst/fstp m64 and fstp m80 without the monitor, when that changes nothing but the value: modes as for loads, ST0
+// valid, and for m64 a normal value the 53-bit format holds exactly (the low 11 significand bits zero, exponent in
+// range), so no rounding, flag or C1. libm's floor results and fldl'd values are such. Leaves S0 (and S1 for m80)
+// the value and S3 the state word, as the monitor does; returns the branch over the monitor call to patch.
+static u32 *store_inline(const Insn *in, bool m80, bool pop) {
+    u32 *slow[12];
+    unsigned n = 0;
+    ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
+    movimm(S5, 0xC);
+    logic_reg(1, 0, 0, S1, S1, S5);
+    slow[n++]=tr_cc; cbz(1, 1, S1, 0);
+    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+    movimm(S5, 0xC3F); // every exception masked and RC to nearest
+    logic_reg(0, 0, 0, S1, S1, S5);
+    movimm(S5, 0x3F);
+    logic_reg(0, 2, 0, S1, S1, S5);
+    slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+    ldst(1, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+    slow[n++]=tr_cc; tbz(1, S3, 23, 0); // FSW.ES
+    ubfx(0, S2, S3, 0, 3); // TOP: ST0's physical register
+    movimm(S1, 1);
+    var_shift(0, 0, S1, S1, S2);
+    lsl_imm(0, S1, S1, 8);
+    logic_reg(0, 0, 0, S5, S3, S1);
+    slow[n++]=tr_cc; cbz(0, 0, S5, 0); // empty: underflow
+    add_reg(1, 0, 0, S5, CTX, S2, 3);
+    ldst(1, 8, S0, (Addr){.base=S5,.imm=offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S5, CTX, S2, 1);
+    ldst(1, 2, S4, (Addr){.base=S5,.imm=offsetof(EngineCtx, fp_exp)});
+    if (!m80) {
+        slow[n++]=tr_cc; tbz(0, S0, 63, 0); // unnormal, denormal, zero, pseudo forms
+        // Exponent within binary64's normal range, one short of the top so that rounding up cannot overflow,
+        // without touching NZCV (guest EFLAGS): e-15361 below 2048 and below 2045.
+        ubfx(0, S5, S4, 0, 15);
+        movimm(S1, 16383-1022);
+        add_reg(0, 1, 0, S5, S5, S1, 0);
+        lsr_imm(0, S1, S5, 11);
+        slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+        add_imm(0, 0, 0, S1, S5, 3);
+        lsr_imm(0, S1, S1, 11);
+        slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+        // Round the 64-bit significand to 53 bits, ties to even, as to_fp does under RC nearest.
+        // S4 ends as the flags: bit 0 inexact (PE), bit 1 rounded up (C1).
+        ubfx(1, S1, S0, 0, 11); // dropped bits
+        lsl_imm(1, S0, S0, 1);
+        lsr_imm(1, S0, S0, 12); // 52-bit fraction
+        u32 *exact=tr_cc; cbz(0, 1, S1, 0);
+        u32 *noinc=tr_cc; tbz(0, S1, 10, 0); // below one half
+        ubfx(1, S1, S1, 0, 10);
+        u32 *inc1=tr_cc; cbz(1, 1, S1, 0); // above one half
+        u32 *noinc2=tr_cc; tbz(0, S0, 0, 0); // exactly one half, even: stays
+        x87_land(inc1);
+        add_imm(1, 0, 0, S0, S0, 1);
+        u32 *nocarry=tr_cc; tbz(0, S0, 52, 0);
+        movimm(S1, 1ULL<<52);
+        logic_reg(1, 0, 1, S0, S0, S1);
+        add_imm(0, 0, 0, S5, S5, 1);
+        x87_land(nocarry);
+        movimm(S1, 3);
+        u32 *packed=tr_cc; b_rel(0);
+        x87_land(noinc); x87_land(noinc2);
+        movimm(S1, 1);
+        u32 *packed2=tr_cc; b_rel(0);
+        x87_land(exact);
+        movimm(S1, 0);
+        x87_land(packed); x87_land(packed2);
+        add_imm(0, 0, 0, S5, S5, 1);
+        bfi(1, S0, S5, 52, 11);
+        ubfx(0, S5, S4, 15, 1);
+        bfi(1, S0, S5, 63, 1);
+        mov_reg(0, S4, S1);
+    }
+    movimm(S5, 1u<<25); // C1
+    logic_reg(0, 0, 1, S3, S3, S5);
+    if (!m80) {
+        ubfx(0, S5, S4, 0, 1);
+        logic_sh(0, 1, 0, S3, S3, S5, 0, 21); // FSW.PE
+        ubfx(0, S5, S4, 1, 1);
+        logic_sh(0, 1, 0, S3, S3, S5, 0, 25); // FSW.C1: rounded up
+    }
+    if (pop) {
+        movimm(S5, 1);
+        var_shift(0, 0, S5, S5, S2);
+        lsl_imm(0, S5, S5, 8);
+        logic_reg(0, 0, 1, S3, S3, S5);
+        add_imm(0, 0, 0, S2, S2, 1);
+        ubfx(0, S2, S2, 0, 3);
+        movimm(S5, 7);
+        logic_reg(0, 0, 1, S3, S3, S5);
+        logic_reg(0, 1, 0, S3, S3, S2);
+    }
+    movimm(S5, in->sub<<8 | in->opc);
+    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fop)});
+    movimm(S5, in->rip);
+    ldst(0, 8, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fip)});
+    ldst(1, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+2});
+    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcs)});
+    ldst(0, 8, AD, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fdp)});
+    int segment=in->seg==1 ? 4 : in->seg==2 ? 5 : 3;
+    ldst(1, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+segment*2});
+    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fds)});
+    if (m80)
+        mov_reg(0, S1, S4);
+    u32 *done=tr_cc; b_rel(0);
+    for(unsigned i=0;i<n;i++) {
+        bool test=(*slow[i]&0x7E000000u)==0x36000000u; // tbz/tbnz: imm14
+        *slow[i]|=((u32)(tr_cc-slow[i])&(test?0x3FFFu:0x7FFFFu))<<5;
+    }
+    return done;
+}
+
+// frndint of a normal, finite ST0 under RC nearest with every exception masked and none pending, as f_rndint
+// does: integral values unchanged, otherwise round half to even, PE, and C1 when rounded up. libm floor starts
+// with one. Anything else takes the monitor. No flag-setting instruction: guest EFLAGS live in NZCV.
+static u32 *rndint_inline(const Insn *in) {
+    u32 *slow[9];
+    unsigned n = 0;
+    ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
+    movimm(S5, 0xC);
+    logic_reg(1, 0, 0, S1, S1, S5);
+    slow[n++]=tr_cc; cbz(1, 1, S1, 0);
+    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+    movimm(S5, 0xC3F);
+    logic_reg(0, 0, 0, S1, S1, S5);
+    movimm(S5, 0x3F);
+    logic_reg(0, 2, 0, S1, S1, S5);
+    slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+    ldst(1, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+    slow[n++]=tr_cc; tbz(1, S3, 23, 0); // FSW.ES
+    ubfx(0, S2, S3, 0, 3);
+    movimm(S1, 1);
+    var_shift(0, 0, S1, S1, S2);
+    lsl_imm(0, S1, S1, 8);
+    logic_reg(0, 0, 0, S5, S3, S1);
+    slow[n++]=tr_cc; cbz(0, 0, S5, 0); // empty
+    add_reg(1, 0, 0, S5, CTX, S2, 3);
+    ldst(1, 8, S0, (Addr){.base=S5,.imm=offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S5, CTX, S2, 1);
+    ldst(1, 2, S4, (Addr){.base=S5,.imm=offsetof(EngineCtx, fp_exp)});
+    slow[n++]=tr_cc; tbz(0, S0, 63, 0); // zero, denormal, unnormal, pseudo forms
+    ubfx(0, S5, S4, 0, 15);
+    slow[n++]=tr_cc; cbz(0, 0, S5, 0); // pseudo-denormal: DE
+    add_imm(0, 0, 0, S1, S5, 1);
+    slow[n++]=tr_cc; tbz(1, S1, 15, 0); // infinity, NaN
+    // From here on it is ours. Clear C1; PE and C1 are ORed into S3 as decided. S0 and S5 end as the new
+    // significand and sign-and-exponent.
+    movimm(S1, 1u<<25);
+    logic_reg(0, 0, 1, S3, S3, S1);
+    movimm(S1, 16383+63);
+    add_reg(0, 1, 0, S1, S5, S1, 0); // e - 16446
+    u32 *integral=tr_cc; tbz(0, S1, 31, 0); // e >= 16446: already an integer
+    movimm(S1, 16383+63);
+    add_reg(0, 1, 0, S1, S1, S5, 0); // shift = 16446 - e, at least 1
+    lsr_imm(0, S5, S1, 6);
+    u32 *small=tr_cc; cbz(1, 0, S5, 0); // shift >= 64: |x| < 1
+    var_shift(1, 1, S5, S0, S1); // v = m >> shift
+    add_reg(0, 1, 0, S1, XZR, S1, 0); // -shift: lsl by it is lsl by 64 - shift
+    var_shift(1, 0, S1, S0, S1); // rest, the bits shifted out, at the top
+    u32 *exact=tr_cc; cbz(0, 1, S1, 0);
+    u32 *noinc=tr_cc; tbz(0, S1, 63, 0);
+    lsl_imm(1, S1, S1, 1);
+    u32 *inc=tr_cc; cbz(1, 1, S1, 0);
+    u32 *noinc2=tr_cc; tbz(0, S5, 0, 0);
+    x87_land(inc);
+    add_imm(1, 0, 0, S5, S5, 1);
+    movimm(S1, 1u<<25);
+    logic_reg(0, 1, 0, S3, S3, S1); // C1: rounded up
+    x87_land(noinc); x87_land(noinc2);
+    movimm(S1, 1u<<21);
+    logic_reg(0, 1, 0, S3, S3, S1); // PE
+    clz(1, S1, S5);
+    var_shift(1, 0, S0, S5, S1);
+    movimm(S5, 16383+63);
+    add_reg(0, 1, 0, S5, S5, S1, 0);
+    ubfx(0, S1, S4, 15, 1);
+    bfi(0, S5, S1, 15, 1);
+    u32 *write1=tr_cc; b_rel(0);
+    x87_land(small); // 0.5 < |x| < 1 rounds to 1; |x| <= 0.5 to zero
+    ubfx(0, S5, S4, 15, 1);
+    lsl_imm(0, S5, S5, 15);
+    add_imm(0, 1, 0, S1, S1, 64);
+    u32 *zero=tr_cc; cbz(1, 0, S1, 0);
+    lsl_imm(1, S1, S0, 1);
+    u32 *zero2=tr_cc; cbz(0, 1, S1, 0);
+    movimm(S0, 1ULL<<63);
+    movimm(S1, 16383);
+    logic_reg(0, 1, 0, S5, S5, S1);
+    movimm(S1, (1u<<25) | (1u<<21));
+    logic_reg(0, 1, 0, S3, S3, S1);
+    u32 *write2=tr_cc; b_rel(0);
+    x87_land(zero); x87_land(zero2);
+    movimm(S0, 0);
+    movimm(S1, 1u<<21);
+    logic_reg(0, 1, 0, S3, S3, S1);
+    u32 *write3=tr_cc; b_rel(0);
+    x87_land(integral); x87_land(exact);
+    mov_reg(0, S5, S4);
+    x87_land(write1); x87_land(write2); x87_land(write3);
+    add_reg(1, 0, 0, S1, CTX, S2, 3);
+    ldst(0, 8, S0, (Addr){.base=S1,.imm=offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S1, CTX, S2, 1);
+    ldst(0, 2, S5, (Addr){.base=S1,.imm=offsetof(EngineCtx, fp_exp)});
+    ldst(0, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+    movimm(S1, in->sub<<8 | in->opc);
+    ldst(0, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fop)});
+    movimm(S1, in->rip);
+    ldst(0, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fip)});
+    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+2});
+    ldst(0, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcs)});
+    u32 *done=tr_cc; b_rel(0);
+    for(unsigned i=0;i<n;i++)x87_land(slow[i]);
+    return done;
+}
+
 void emit_x87(const Insn *in) {
     if (in->rm_reg) {
+        if (in->sub == 1 && in->opc == 0xFC) { // frndint
+            u32 *done = rndint_inline(in);
+            call_monitor(in);
+            x87_land(done);
+            return;
+        }
         call_monitor(in);
         if (in->sub == 7 && in->opc == 0xE0) // fnstsw ax
             gpr_write(0, 2, false, S0);
@@ -142,10 +377,21 @@ void emit_x87(const Insn *in) {
             break;
     }
     if((in->sub==1 || in->sub==5) && reg==0) {
-        load_normal(in);
+        load_inline(in, false);
         return;
     }
+    if(in->sub==3 && reg==5) { // fld m80
+        load_inline(in, true);
+        return;
+    }
+    u32 *fast = NULL;
+    if(in->sub==5 && (reg==2 || reg==3)) // fst, fstp m64
+        fast = store_inline(in, false, reg==3);
+    else if(in->sub==3 && reg==7) // fstp m80
+        fast = store_inline(in, true, true);
     call_monitor(in);
+    if (fast)
+        *fast|=(u32)(tr_cc-fast)&0x3FFFFFFu;
     if (kind < STORE16)
         return;
     switch (kind) {

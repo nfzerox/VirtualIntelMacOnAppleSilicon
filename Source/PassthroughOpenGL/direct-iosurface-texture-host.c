@@ -13,7 +13,7 @@ static int DGIOSurfaceTexture(struct DGHostContext *c,struct DGMessage *m,struct
     GLenum internal=(GLenum)m->args[0];
     int packed=m->op==DG_IOSURFACE_TEXTURE_PACKED;
     GLenum format=packed?(GLenum)m->args[6]:DGIOSurfaceInternalGLFormat(internal);
-    GLenum type=packed?(GLenum)m->args[7]:DGIOSurfaceGLType(DGIOSurfaceElementBytes(internal));
+    GLenum type=packed?(GLenum)m->args[7]:DGIOSurfaceInternalGLType(internal);
     unsigned element_bytes=DGIOSurfaceTransferBytes(internal,format,type);
     unsigned pixel_format=DGIOSurfaceTransferPixelFormat(internal,format,type);
     if(m->flags!=(DG_REPLY|DG_INPUT_ONLY) || !width || !height || !rows || width>8192 || height>8192 ||

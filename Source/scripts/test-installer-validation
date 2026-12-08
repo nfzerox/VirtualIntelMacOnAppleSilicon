@@ -8,5 +8,6 @@ xcrun clang -fobjc-arc -fmodules -Wall -mmacosx-version-min=11.0 \
     "$root/VirtualIntelMac/VIMLibraryLocation.m" "$root/VirtualIntelMac/VIMAlerts.m" \
     "$root/VirtualIntelMac/VIMInstallerSource.m" "$root/VirtualIntelMac/VIMInstallerCatalog.m" \
     "$root/VirtualIntelMac/VIMHFSInstallerDisk.c" \
+    "$root/VirtualIntelMac/VIMPackagePublication.c" \
     -o "$root/Build/Probes/installer-validation-tests"
 exec "$root/Build/Probes/installer-validation-tests" "$@"

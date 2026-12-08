@@ -1,7 +1,6 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
 #import "VIMNewMachineWindow.h"
-#import "VIMCPUBackend.h"
 #import "VIMMachine.h"
 #import "VIMLibraryLocation.h"
 #import "VIMSession.h"
@@ -25,20 +24,12 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/QuartzCore.h>
-#include <sys/sysctl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 
-static BOOL ExperimentalModernGuests(void) {
-    // A launch-time preference, not a live mutation of an in-progress wizard's
-    // item indexes. Both UI layouts remain in the same compiled application.
-    static BOOL enabled;static dispatch_once_t once;
-    dispatch_once(&once,^{enabled=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMEnableExperimentalModernGuests"];});
-    return enabled;
-}
-static NSArray<NSString *> *CreationGuests(void) {return VIMCreationGuestChoices(ExperimentalModernGuests());}
+static NSArray<NSString *> *CreationGuests(void) {return VIMSupportedGuests();}
 static NSString *CreationRemainingCopy(NSTimeInterval seconds) {
     if(!isfinite(seconds)||seconds<0)return VIMLocalized(@"creation.estimating-time-remaining", @"Estimating time remaining…");
     if(seconds<60)return VIMLocalized(@"vimnewmachinewindow.less-than-a-minute-remaining", @"Less than a minute remaining");
@@ -55,8 +46,36 @@ static NSDictionary *LibraryDestinationSpace(NSURL *library,NSError **error) {
     NSURL *machines=[VIMLibraryLocation machinesURLForLibrary:library];
     // Prefer the disk's actual destination (Machines may be a symlink or a
     // mount point). A new library may not have a Machines folder yet.
-    NSURL *destination=[fm fileExistsAtPath:machines.path]?machines:root;
-    return [fm attributesOfFileSystemForPath:destination.URLByResolvingSymlinksInPath.path error:error];
+    NSURL *destination=([fm fileExistsAtPath:machines.path]?machines:root).URLByResolvingSymlinksInPath;
+    NSDictionary *attributes=[fm attributesOfFileSystemForPath:destination.path error:error];
+    if(!attributes)return nil;
+    // On APFS, recently freed space frequently becomes purgeable until macOS
+    // reclaims it on demand. Honor volumeAvailableCapacityForImportantUsage so
+    // clearing space lets the user proceed immediately without waiting.
+    NSNumber *important=nil;
+    if([destination getResourceValue:&important forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil]&&important) {
+        uint64_t freeSize=[attributes[NSFileSystemFreeSize] unsignedLongLongValue];
+        if(important.unsignedLongLongValue>freeSize) {
+            NSMutableDictionary *merged=[attributes mutableCopy];
+            merged[NSFileSystemFreeSize]=important;
+            return merged;
+        }
+    }
+    return attributes;
+}
+static NSInteger DefaultMemoryGiB(NSString *guest) {
+    // macOS 13+ (Ventura through Tahoe) exhausts 4 GB RAM once 2+ apps open,
+    // causing heavy compressor thrashing (measured 3.4x slower app launches on
+    // Tahoe at 4 GB vs 8 GB). Default to 8 GB on >=16 GB hosts; keep 4 GB for
+    // earlier releases and <=8 GB hosts.
+    static NSSet<NSString *> *eightGiBGuests;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        eightGiBGuests=[NSSet setWithArray:@[@"ventura",@"sonoma",@"sequoia",@"tahoe"]];
+    });
+    NSUInteger hostGiB=(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024*1024));
+    if(hostGiB>=16&&[eightGiBGuests containsObject:guest?:@""])return 8;
+    return 4;
 }
 static NSInteger DefaultDiskGiB(NSURL *library) {
     static NSMutableDictionary *values,*pending;static dispatch_once_t once;
@@ -261,6 +280,8 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 // Set only by the unattended --create-new-guest development path.
 @property BOOL testInstall;
 @property NSPopUpButton *system;
+@property NSPopUpButton *libraryPopup;
+@property NSGridRow *libraryRow;
 @property NSTextField *nameField;
 @property NSTextField *diskField;
 @property NSTextField *status;
@@ -330,14 +351,13 @@ static NSURL *InstallerDownloadDirectory(NSURL *source,NSString *library) {
 @property NSSwitch *downloadSecurityUpdates;
 @property NSTimeInterval preparationEstimate;
 @property BOOL diskCustomized;
+@property BOOL memoryCustomized;
 @property NSView *securityUpdatesRow;
 @property NSView *securityUpdatesDivider;
 @property NSTextField *guestUsername;
 @property NSSecureTextField *guestPassword;
 @property NSTextField *visibleGuestPassword;
 @property NSButton *passwordVisibility;
-@property NSUUID *hostCheckRequest;
-@property NSString *hostApprovedGuest;
 - (void)focusConfigurationEditor;
 - (void)resetConfigurationUnlessResuming;
 - (void)continueToConfiguration:(id)sender;
@@ -357,6 +377,7 @@ static VIMNewMachineWindow *creationController;
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
     if(notification.object==self.diskField)self.diskCustomized=YES;
+    if(notification.object==self.memoryField)self.memoryCustomized=YES;
 }
 + (void)showConfigurationForGuest:(NSString *)guest {
     if(![CreationGuests() containsObject:guest])return;
@@ -423,7 +444,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     BOOL configureInstaller=NO;
     if(!controller.creating&&!controller.transfer&&!controller.assembly&&installer) {
         if(!controller.window.visible)[controller showChoices:nil];
-        controller.hostCheckRequest=nil;
         controller.installer=installer;controller.mediaLabel.stringValue=installer.path;
         NSUInteger index=[CreationGuests() indexOfObject:guest];
         if(index!=NSNotFound){[controller.system selectItemAtIndex:index];configureInstaller=YES;}
@@ -457,6 +477,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
             name:@"VIMLibraryCapacityMeasured" object:nil];
         self.cpuField=[NSTextField textFieldWithString:[NSString stringWithFormat:@"%lu",(unsigned long)MIN(4,NSProcessInfo.processInfo.processorCount)]];
         self.memoryField=[NSTextField textFieldWithString:@"4"];
+        self.memoryField.delegate=self;
         for(NSTextField *field in @[self.cpuField,self.memoryField,self.diskField]) {
             [field.widthAnchor constraintEqualToConstant:56].active=YES;field.alignment=NSTextAlignmentRight;
         }
@@ -466,24 +487,23 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         self.status=AssistantText(@"",12,NSFontWeightRegular);self.status.textColor=NSColor.secondaryLabelColor;
         self.configurationStatus=self.status;
         self.systemTitle=AssistantText(VIMLocalized(@"creation.configure-your-mac", @"Configure Your Mac"),27,NSFontWeightSemibold);
-#if defined(__arm64__)
-        BOOL appleSilicon=YES;
-#else
-        BOOL appleSilicon=NO;
-#endif
         NSUInteger hostGiB=NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024*1024);
-        NSUInteger maxNewMemoryGiB=MAX((NSUInteger)1,MIN(VIMMaximumMemoryMiB(nil,appleSilicon)/1024,MIN((NSUInteger)64,hostGiB>1?hostGiB-1:1)));
-        self.memorySlider=[NSSlider sliderWithValue:MIN(4,(double)maxNewMemoryGiB) minValue:1 maxValue:maxNewMemoryGiB target:self action:@selector(memoryChanged:)];
-        self.memorySlider.numberOfTickMarks=(NSInteger)self.memorySlider.maxValue;
-        self.memorySlider.allowsTickMarkValuesOnly=YES;
+        NSUInteger maxCreationGiB=MAX(1,MIN(512,hostGiB>1?hostGiB-1:1));
+        self.memorySlider=[NSSlider sliderWithValue:4 minValue:1 maxValue:maxCreationGiB target:self action:@selector(memoryChanged:)];
+        if(maxCreationGiB<=64){self.memorySlider.numberOfTickMarks=(NSInteger)maxCreationGiB;self.memorySlider.allowsTickMarkValuesOnly=YES;}
         [self.memorySlider.widthAnchor constraintEqualToConstant:140].active=YES;self.memorySlider.accessibilityLabel=VIMLocalized(@"creation.memory-in-gigabytes", @"Memory in gigabytes");
         self.memoryField.target=self;self.memoryField.action=@selector(memoryFieldChanged:);
-        self.cpuSlider=[NSSlider sliderWithValue:self.cpuField.doubleValue minValue:1 maxValue:VIMMaximumProcessorCount(nil,appleSilicon) target:self action:@selector(cpuChanged:)];
+        self.cpuSlider=[NSSlider sliderWithValue:self.cpuField.doubleValue minValue:1 maxValue:MIN(64,NSProcessInfo.processInfo.processorCount) target:self action:@selector(cpuChanged:)];
         [self.cpuSlider.widthAnchor constraintEqualToConstant:140].active=YES;
         self.cpuSlider.accessibilityLabel=VIMLocalized(@"creation.number-of-processors", @"Number of processors");self.cpuField.target=self;self.cpuField.action=@selector(cpuFieldChanged:);
         NSStackView *memory=[NSStackView stackViewWithViews:@[self.memorySlider,self.memoryField,[NSTextField labelWithString:@"GB"]]];memory.spacing=8;memory.alignment=NSLayoutAttributeCenterY;
         NSStackView *cpu=[NSStackView stackViewWithViews:@[self.cpuSlider,self.cpuField,[NSTextField labelWithString:VIMLocalized(@"ui.cores", @"cores")]]];cpu.spacing=8;cpu.alignment=NSLayoutAttributeCenterY;
         NSStackView *disk=[NSStackView stackViewWithViews:@[self.diskField,[NSTextField labelWithString:@"GB"]]];disk.spacing=8;disk.alignment=NSLayoutAttributeCenterY;
+        self.libraryPopup=[NSPopUpButton new];
+        self.libraryPopup.target=self;self.libraryPopup.action=@selector(creationLibraryChanged:);
+        self.libraryPopup.cell.lineBreakMode=NSLineBreakByTruncatingMiddle;
+        [self.libraryPopup.widthAnchor constraintEqualToConstant:240].active=YES;
+        self.libraryPopup.accessibilityLabel=VIMLocalized(@"creation.library-location", @"Library location");
         self.automaticSection=[self automaticSetupSection];
         NSGridView *form=[NSGridView gridViewWithViews:@[
             @[[self configurationLabel:@"Name" symbol:@"desktopcomputer"],self.nameField],
@@ -491,10 +511,13 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
             @[[self configurationLabel:@"Password" symbol:@"key"],self.passwordFieldContainer],
             @[[self configurationLabel:@"Processors" symbol:@"cpu"],cpu],
             @[[self configurationLabel:@"Memory" symbol:@"memorychip"],memory],
-            @[[self configurationLabel:@"Storage" symbol:@"internaldrive"],disk]]];
+            @[[self configurationLabel:@"Storage" symbol:@"internaldrive"],disk],
+            @[[self configurationLabel:@"Location" symbol:@"folder"],self.libraryPopup]]];
         form.rowSpacing=16;form.columnSpacing=14;form.yPlacement=NSGridCellPlacementCenter;[form columnAtIndex:0].xPlacement=NSGridCellPlacementLeading;
         self.hardwareForm=form;
         self.usernameRow=[form rowAtIndex:1];self.passwordRow=[form rowAtIndex:2];
+        self.libraryRow=[form rowAtIndex:6];
+        [self refreshLibraryChoices];
         NSTextField *intro=AssistantText(VIMLocalized(@"creation.start-with-the-recommended-settings-or-make-room-for-the", @"Start with the recommended settings, or make room for the apps you want to run."),14,NSFontWeightRegular);
         NSTextField *storage=AssistantText(VIMLocalized(@"creation.storage-size-can-t-be-changed-later-if-you-need", @"Storage size can’t be changed later. If you need additional storage in the future, set a larger size now."),12,NSFontWeightRegular);storage.textColor=NSColor.secondaryLabelColor;
         NSStackView *heading=[self headingWithTitle:self.systemTitle guest:@"mojave"];
@@ -640,7 +663,8 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         @"Password":VIMLocalized(@"creation.label.password", @"Password"),
         @"Processors":VIMLocalized(@"creation.label.processors", @"Processors"),
         @"Memory":VIMLocalized(@"creation.label.memory", @"Memory"),
-        @"Storage":VIMLocalized(@"creation.label.storage", @"Storage")};
+        @"Storage":VIMLocalized(@"creation.label.storage", @"Storage"),
+        @"Location":VIMLocalized(@"creation.label.location", @"Location")};
     NSImage *image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
         imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:NSFont.systemFontSize weight:NSFontWeightRegular]];
     if([symbol isEqual:@"arrow.down.circle"]){
@@ -823,8 +847,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 - (void)showChoices:(id)sender {
     if(self.transfer||self.assembly||self.creating)return;
     [self.otherSystemsPopover close];
-    self.hostCheckRequest=nil;
-    self.hostApprovedGuest=nil;
     self.archiveInstallerRecovery=NO;
     self.showingProgress=NO;
     [self sizeAssistantForConfiguration:NO];
@@ -836,10 +858,10 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     NSTextField *intro=AssistantText(VIMLocalized(@"creation.choose-a-version-to-run-the-intel-or-powerpc-apps", @"Choose a version to run the Intel or PowerPC apps you love and revisit classic Mac designs. Every version supports graphics acceleration."),13,NSFontWeightRegular);intro.alignment=NSTextAlignmentCenter;AddAssistantView(page,intro);
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.alignment=NSTextAlignmentCenter;paragraph.lineSpacing=5;
     intro.attributedStringValue=[[NSAttributedString alloc] initWithString:intro.stringValue attributes:@{NSFontAttributeName:intro.font,NSParagraphStyleAttributeName:paragraph,NSForegroundColorAttributeName:NSColor.labelColor}];
-    [NSLayoutConstraint activateConstraints:@[[heading.topAnchor constraintEqualToAnchor:page.topAnchor constant:25],[heading.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],[intro.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:ExperimentalModernGuests()?9:4],[intro.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],[intro.widthAnchor constraintEqualToConstant:450]]];
+    [NSLayoutConstraint activateConstraints:@[[heading.topAnchor constraintEqualToAnchor:page.topAnchor constant:25],[heading.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],[intro.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:9],[intro.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],[intro.widthAnchor constraintEqualToConstant:450]]];
     NSMutableArray *rows=[NSMutableArray array];
-    NSArray *guests=CreationGuests();BOOL experimental=ExperimentalModernGuests();
-    const NSUInteger columns=experimental?3:2;
+    NSArray *guests=CreationGuests();
+    const NSUInteger columns=3;
     for(NSUInteger i=0;i<guests.count;i++) {
         VIMSystemOption *button=[VIMSystemOption new];button.title=VIMSystemTitleForGuest(guests[i]);button.target=self;button.action=@selector(selectSystem:);
         button.doubleAction=@selector(continueToConfiguration:);
@@ -848,14 +870,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         button.state=i==self.system.indexOfSelectedItem?NSControlStateValueOn:NSControlStateValueOff;
         button.accessibilityLabel=button.title;
         [button.heightAnchor constraintEqualToConstant:46].active=YES;[rows addObject:button];
-    }
-    if(!experimental) {
-        VIMSystemOption *newer=[VIMSystemOption new];
-        newer.title=VIMLocalized(@"creation.macos-monterey-12-or-later", @"macOS Monterey 12 or later");
-        newer.target=self;newer.action=@selector(showNewerSystems:);newer.recommendation=YES;
-        newer.tag=rows.count;newer.columns=columns;newer.roundel=[NSImage imageNamed:@"montereyIcon"];
-        newer.bordered=NO;newer.focusRingType=NSFocusRingTypeNone;newer.accessibilityLabel=newer.title;
-        [newer.heightAnchor constraintEqualToConstant:46].active=YES;[rows addObject:newer];
     }
     // Each chronological column fits its own longest title, including the
     // icon/title insets. Equalizing all three to Snow Leopard's width pushes
@@ -878,28 +892,22 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         for(NSUInteger column=0;column<columns;column++)if(index+column*height<rows.count)[pair addObject:rows[index+column*height]];
         NSStackView *line=[NSStackView stackViewWithViews:pair];line.spacing=16;line.alignment=NSLayoutAttributeCenterY;[pairs addObject:line];
     }
-    NSStackView *stack=[NSStackView stackViewWithViews:pairs];stack.orientation=NSUserInterfaceLayoutOrientationVertical;stack.alignment=NSLayoutAttributeLeading;stack.spacing=experimental?5:4;AddAssistantView(page,stack);
+    NSStackView *stack=[NSStackView stackViewWithViews:pairs];stack.orientation=NSUserInterfaceLayoutOrientationVertical;stack.alignment=NSLayoutAttributeLeading;stack.spacing=5;AddAssistantView(page,stack);
     [NSLayoutConstraint activateConstraints:@[[stack.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],
         [stack.leadingAnchor constraintGreaterThanOrEqualToAnchor:page.leadingAnchor constant:20],
         [stack.trailingAnchor constraintLessThanOrEqualToAnchor:page.trailingAnchor constant:-20],
-        [stack.topAnchor constraintEqualToAnchor:intro.bottomAnchor constant:experimental?19:6]]];
+        [stack.topAnchor constraintEqualToAnchor:intro.bottomAnchor constant:19]]];
     NSButton *other=[NSButton buttonWithTitle:VIMLocalized(@"vimnewmachinewindow.looking-for-other-versions-of-macos-ios-or-ipados", @"Looking for other versions of macOS, iOS, or iPadOS?") target:self action:@selector(showOtherSystems:)];
     other.bordered=NO;other.font=[NSFont systemFontOfSize:12];other.contentTintColor=NSColor.linkColor;
     AddAssistantView(page,other);
     [NSLayoutConstraint activateConstraints:@[[other.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],
-        [other.centerYAnchor constraintEqualToAnchor:page.bottomAnchor constant:experimental?-116:-105]]];
+        [other.centerYAnchor constraintEqualToAnchor:page.bottomAnchor constant:-116]]];
     self.chooseButton.title=VIMLocalized(@"creation.use-an-existing-installer", @"Use an Existing Installer…");self.chooseButton.bezelStyle=NSBezelStyleRounded;
     NSButton *next=[NSButton buttonWithTitle:VIMLocalized(@"ui.continue", @"Continue") target:self action:@selector(continueToConfiguration:)];next.keyEquivalent=@"\r";
     [self footerOnPage:page leading:self.chooseButton trailing:@[next]];
     [self.window makeFirstResponder:self.systemOptions[self.system.indexOfSelectedItem]];
 }
 - (void)showOtherSystems:(NSButton *)sender {
-    [self showSystemRecommendations:sender modernOnly:NO];
-}
-- (void)showNewerSystems:(NSButton *)sender {
-    [self showSystemRecommendations:sender modernOnly:YES];
-}
-- (void)showSystemRecommendations:(NSButton *)sender modernOnly:(BOOL)modernOnly {
     if(self.otherSystemsPopover.shown){[self.otherSystemsPopover close];return;}
     NSFont *font=[NSFont systemFontOfSize:13];
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.lineSpacing=3;
@@ -932,18 +940,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         [text addAttributes:@{NSLinkAttributeName:[NSURL URLWithString:URL],NSForegroundColorAttributeName:NSColor.linkColor,
             NSUnderlineStyleAttributeName:@0} range:NSMakeRange(start,text.length-start)];
     };
-    if(modernOnly) {
-        int arm=0;size_t size=sizeof(arm);sysctlbyname("hw.optional.arm64",&arm,&size,NULL,0);
-        plain(VIMLocalized(@"creation.you-can-virtualize-macos-monterey-12-and-later-using", @"You can virtualize macOS Monterey 12 and later using "));
-        if(arm) {
-            app(@"VirtualBuddy",@"RecommendedVirtualBuddy",VIMVirtualBuddyReleaseURL().absoluteString);plain(@", ");
-            app(@"UTM",@"RecommendedUTM",@"https://getutm.app");plain(VIMLocalized(@"ui.or", @", or "));
-            app(@"Virtual Mac on iPad",@"RecommendedVirtualMac",@"https://github.com/nfzerox/VirtualMacOniPad");
-            plain(VIMLocalized(@"creation.then-run-intel-based-apps-using-rosetta", @", then run Intel-based apps using Rosetta."));
-        } else {
-            app(@"Parallels Desktop 26",@"RecommendedParallels",@"https://www.parallels.com/products/desktop/");plain(@".");
-        }
-    } else {
     heading(VIMLocalized(@"vimnewmachinewindow.powerpc-versions-of-mac-os-x", @"PowerPC versions of Mac OS X"));
     app(@"Ptolemy",@"RecommendedPtolemy",@"https://github.com/dadanobel/ptolemy/releases");plain(VIMLocalized(@"creation.or", @" or "));
     app(@"ppc-osx-vgpu",@"HostTerminal",@"https://github.com/linuxkid473/ppc-osx-vgpu");
@@ -956,8 +952,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     plain(@"\n\n");heading(VIMLocalized(@"creation.ios-and-ipados", @"iOS and iPadOS"));
     app(@"Light Touch",@"RecommendedLightTouch",@"https://samhenri.gold/lighttouch/");plain(VIMLocalized(@"creation.or", @" or "));
     app(@"vphone",@"RecommendedVphone",@"https://github.com/Lakr233/vphone-cli/releases/");
-    }
-    CGFloat width=modernOnly?350:390;
+    CGFloat width=390;
     VIMRecommendationParagraph *body=[[VIMRecommendationParagraph alloc] initWithFrame:NSMakeRect(18,16,width,240)];
     body.editable=NO;body.selectable=NO;body.drawsBackground=NO;body.textContainerInset=NSZeroSize;body.textContainer.lineFragmentPadding=0;
     body.textContainer.containerSize=NSMakeSize(width,CGFLOAT_MAX);[body.textStorage setAttributedString:text];
@@ -971,7 +966,6 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 }
 - (void)selectSystem:(NSButton *)sender {
     [self.otherSystemsPopover close];
-    if(self.system.indexOfSelectedItem!=sender.tag)self.hostCheckRequest=nil;
     [self.system selectItemAtIndex:sender.tag];[self systemChanged:nil];self.installer=nil;
     self.downloadSecurityUpdates.state=NSControlStateValueOn;
     for(VIMSystemOption *option in self.systemOptions)option.state=option.tag==sender.tag?NSControlStateValueOn:NSControlStateValueOff;
@@ -981,31 +975,19 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
 }
 - (void)checkSelectedGuestHost:(dispatch_block_t)proceed {
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-    if(!VIMGuestRequiresPVGHostSupport(guest)||[self.hostApprovedGuest isEqual:guest]){
+    if(!VIMGuestRequiresPVGHostSupport(guest)){
         proceed();return;
     }
     NSString *notice=VIMHostUpdateNoticeForGuest(NSProcessInfo.processInfo.operatingSystemVersion,guest);
     if(notice){VIMPresentHostUpdateRequiredAlert(notice,self.window);return;}
-    if(self.hostCheckRequest)return;
-    NSUUID *request=NSUUID.UUID;self.hostCheckRequest=request;
-    VIMCheckRosettaForPVG(^(BOOL missing,NSError *failure){
-        if(![self.hostCheckRequest isEqual:request])return;
-        self.hostCheckRequest=nil;
-        if(!self.window.visible||![guest isEqual:CreationGuests()[self.system.indexOfSelectedItem]])return;
-        if(failure){VIMPresentError(failure,self.window);return;}
-        if(missing){VIMPresentRosettaRequiredAlert(self.window,YES);return;}
-        self.hostApprovedGuest=guest;
-        proceed();
-    });
+    proceed();
 }
-// VirtualBuddy virtualizes macOS 12 and later natively on Apple silicon, far
-// faster than an emulated Intel Mac. Intel hosts can't run it; show the page
-// there only for testing (defaults write ... VIMShowVirtualBuddyRecommendation).
+// Hybrid Hypervisor delivers native-feeling macOS 12–26 performance directly,
+// so the VirtualBuddy recommendation page defaults off. Keep it available
+// behind `defaults write ... VIMShowVirtualBuddyRecommendation -bool YES`.
 static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(!VIMIsPostBigSurGuest(guest))return NO;
-    if([NSUserDefaults.standardUserDefaults boolForKey:@"VIMShowVirtualBuddyRecommendation"])return YES;
-    int arm=0;size_t size=sizeof(arm);sysctlbyname("hw.optional.arm64",&arm,&size,NULL,0);
-    return arm&&NSProcessInfo.processInfo.operatingSystemVersion.majorVersion>=12;
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"VIMShowVirtualBuddyRecommendation"];
 }
 - (void)showVirtualBuddyRecommendation {
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
@@ -1102,7 +1084,42 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if([NSUserDefaults.standardUserDefaults boolForKey:@"VIMTraceCreationTiming"])
         NSLog(@"Creation configuration transition: %.1f ms",(NSProcessInfo.processInfo.systemUptime-started)*1000);
 }
+- (NSURL *)selectedLibraryURL {
+    NSURL *chosen=self.libraryPopup.selectedItem.representedObject;
+    return [chosen isKindOfClass:NSURL.class]?chosen:VIMLibraryLocation.currentURL;
+}
+- (void)refreshLibraryChoices {
+    NSArray<NSURL *> *all=VIMLibraryLocation.allURLs;
+    NSString *preferredPath=self.job[@"Library"]?:self.selectedLibraryURL.path?:VIMLibraryLocation.currentURL.path;
+    [self.libraryPopup removeAllItems];
+    NSUInteger selectedIndex=0;
+    for(NSURL *url in all) {
+        BOOL connected=[NSFileManager.defaultManager fileExistsAtPath:url.path];
+        if(!connected&&all.count>1)continue;
+        NSString *title=url.lastPathComponent;
+        if([url.path isEqual:VIMLibraryLocation.defaultURL.path])title=VIMLocalized(@"app.default", @"Default");
+        else if([url.path hasPrefix:@"/Volumes/"]) {
+            NSArray *parts=url.pathComponents;
+            if(parts.count>=3)title=[NSString stringWithFormat:@"%@ (%@)",url.lastPathComponent,parts[2]];
+        }
+        [self.libraryPopup addItemWithTitle:title];
+        NSMenuItem *item=self.libraryPopup.lastItem;
+        item.representedObject=url;item.toolTip=url.path;
+        NSImage *icon=[NSWorkspace.sharedWorkspace iconForFile:url.path].copy;
+        icon.size=NSMakeSize(16,16);item.image=icon;
+        if([url.path isEqual:preferredPath])selectedIndex=(NSUInteger)(self.libraryPopup.numberOfItems-1);
+    }
+    if(self.libraryPopup.numberOfItems>0)[self.libraryPopup selectItemAtIndex:(NSInteger)selectedIndex];
+    BOOL visible=self.libraryPopup.numberOfItems>1&&!self.job;
+    self.libraryRow.hidden=!visible;
+    for(NSUInteger column=0;column<2;column++)
+        [self.hardwareForm cellAtColumnIndex:column rowIndex:6].contentView.hidden=!visible;
+}
+- (void)creationLibraryChanged:(id)sender {
+    if(!self.diskCustomized)self.diskField.integerValue=DefaultDiskGiB([self selectedLibraryURL]);
+}
 - (void)resetConfigurationUnlessResuming {
+    [self refreshLibraryChoices];
     NSUInteger index=(NSUInteger)self.system.indexOfSelectedItem;
     BOOL resuming=[self.job[@"Guest"] isEqual:CreationGuests()[index]];
     self.createButton.title=resuming?VIMLocalized(@"creation.resume-setup", @"Resume Setup"):VIMLocalized(@"ui.create", @"Create");
@@ -1110,9 +1127,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.nameField.stringValue=CreationNames()[index];
     self.cpuField.doubleValue=MIN(4,self.cpuSlider.maxValue);
     self.cpuSlider.doubleValue=self.cpuField.doubleValue;
-    self.memoryField.doubleValue=MIN(4,self.memorySlider.maxValue);
+    self.memoryCustomized=NO;
+    self.memoryField.doubleValue=MIN(DefaultMemoryGiB(CreationGuests()[index]),self.memorySlider.maxValue);
     self.memorySlider.doubleValue=self.memoryField.doubleValue;
-    self.diskCustomized=NO;self.diskField.integerValue=DefaultDiskGiB(VIMLibraryLocation.currentURL);
+    self.diskCustomized=NO;self.diskField.integerValue=DefaultDiskGiB([self selectedLibraryURL]);
     self.downloadSecurityUpdates.state=self.installer?NSControlStateValueOff:NSControlStateValueOn;
     for(NSSwitch *control in @[self.automaticSwitch,self.automaticSharing,self.automaticRemoteLogin,self.automaticLogin])
         control.state=NSControlStateValueOn;
@@ -1138,9 +1156,13 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     self.configurationIcon.image=[NSImage imageNamed:[guest stringByAppendingString:@"Icon"]];self.configurationArtwork.needsDisplay=YES;
     if(!self.nameField.stringValue.length||[CreationNames() containsObject:self.nameField.stringValue]||[@[@"macOS Mojave",@"macOS Catalina",@"macOS Big Sur"] containsObject:self.nameField.stringValue])
         self.nameField.stringValue=CreationNames()[self.system.indexOfSelectedItem];
+    if(!self.memoryCustomized&&!self.job) {
+        self.memoryField.doubleValue=MIN(DefaultMemoryGiB(guest),self.memorySlider.maxValue);
+        self.memorySlider.doubleValue=self.memoryField.doubleValue;
+    }
 }
-- (void)memoryChanged:(NSSlider *)sender {self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.memoryField.integerValue;}
-- (void)memoryFieldChanged:(id)sender {self.memorySlider.doubleValue=self.memoryField.doubleValue;}
+- (void)memoryChanged:(NSSlider *)sender {self.memoryCustomized=YES;self.memoryField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.memoryField.integerValue;}
+- (void)memoryFieldChanged:(id)sender {self.memoryCustomized=YES;self.memorySlider.doubleValue=self.memoryField.doubleValue;}
 - (void)cpuChanged:(NSSlider *)sender {self.cpuField.integerValue=(NSInteger)llround(sender.doubleValue);sender.doubleValue=self.cpuField.integerValue;}
 - (void)cpuFieldChanged:(id)sender {self.cpuSlider.doubleValue=self.cpuField.doubleValue;}
 - (void)choose:(id)sender {
@@ -1212,7 +1234,9 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 - (void)beginSetup:(id)sender {
     if(self.creating||self.transfer||self.assembly)return;
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-    if(!self.downloadOnly&&[self.job[@"HostInstall"] boolValue]&&!self.job[@"Machine"]&&[self.job[@"Guest"] isEqual:guest]) {
+    if(!self.downloadOnly&&[self.job[@"HostInstall"] boolValue]&&!self.job[@"Machine"]&&[self.job[@"Guest"] isEqual:guest]&&
+       [self.job[@"Name"] isKindOfClass:NSString.class]&&[self.job[@"Name"] length]>0&&
+       [self.job[@"CPU"] unsignedIntegerValue]>=1&&[self.job[@"Memory"] unsignedIntegerValue]>=1) {
         // A committed disk has already consumed its scratch budget and account
         // request. Recover it before requesting that space/password/source again.
         // Recovery never starts a worker: an absent result takes the full normal
@@ -1223,7 +1247,6 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         NSURL *library=[NSURL fileURLWithPath:job[@"Library"]];
         NSURL *work=[[VIMLibraryLocation machinesURLForLibrary:library]
             URLByAppendingPathComponent:[@".host-install-" stringByAppendingString:identifier.UUIDString] isDirectory:YES];
-        self.hostCheckRequest=nil;
         self.creating=YES;self.createButton.enabled=NO;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
             NSError *error=nil;
@@ -1243,25 +1266,6 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
 - (void)beginSetupCheckingHost {
     if(self.creating||self.transfer||self.assembly)return;
     if(self.downloadOnly){[self beginSetupAfterHostCheck];return;}
-    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
-    BOOL selectedInstaller=self.installer||self.job[@"SourceInstaller"]||[self.job[@"UserSelectedInstaller"] boolValue];
-    // Modern guests already check Intel execution through their PVG helper.
-    // Selected media and resumed catalog jobs must not bypass period-tool
-    // prerequisites just because they no longer need a download.
-    BOOL installerOnly=!VIMGuestRequiresPVGHostSupport(guest)&&VIMHostInstallerRequiresRosetta(guest,selectedInstaller);
-    if(installerOnly&&HostInstallForSelection(guest,self.installer,self.job)) {
-        if(self.hostCheckRequest)return;
-        NSUUID *request=NSUUID.UUID;self.hostCheckRequest=request;
-        VIMCheckRosettaForHostInstaller(^(BOOL missing,NSError *failure){
-            if(![self.hostCheckRequest isEqual:request])return;
-            self.hostCheckRequest=nil;
-            if(!self.window.visible||![guest isEqual:CreationGuests()[self.system.indexOfSelectedItem]])return;
-            if(failure){VIMPresentError(failure,self.window);return;}
-            if(missing){VIMPresentHostInstallerRosettaAlert(self.window);return;}
-            [self beginSetupAfterHostCheck];
-        });
-        return;
-    }
     [self checkSelectedGuestHost:^{[self beginSetupAfterHostCheck];}];
 }
 - (void)beginSetupAfterHostCheck {
@@ -1283,8 +1287,10 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if(![self wholeNumber:self.memoryField minimum:1 maximum:maxMemory]) {
         [self presentCreationTitle:VIMLocalized(@"creation.enter-a-valid-amount-of-memory", @"Enter a valid amount of memory") detail:[NSString stringWithFormat:VIMLocalized(@"creation.you-can-assign-between-1-and-ld-gb-of-memory", @"You can assign between 1 and %ld GB of memory to %@. Leave memory available for macOS and graphics processing."),(long)maxMemory,recipient]];return;
     }
-    if(![self wholeNumber:self.diskField minimum:40 maximum:2048]) {
-        [self presentCreationTitle:VIMLocalized(@"creation.enter-a-valid-storage-size", @"Enter a valid storage size") detail:[NSString stringWithFormat:VIMLocalized(@"creation.you-can-assign-between-40-and-2048-gb-of-storage", @"You can assign between 40 and 2048 GB of storage to %@."),recipient]];return;
+    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
+    NSInteger minDisk=(NSInteger)VIMMinimumDiskGiBForGuest(guest);
+    if(![self wholeNumber:self.diskField minimum:minDisk maximum:2048]) {
+        [self presentCreationTitle:VIMLocalized(@"creation.enter-a-valid-storage-size", @"Enter a valid storage size") detail:[NSString stringWithFormat:VIMLocalized(@"creation.you-can-assign-between-ld-and-2048-gb-of-storage", @"You can assign between %ld and 2048 GB of storage to %@."),(long)minDisk,recipient]];return;
     }
     if(!name.length) {
         [self presentCreationTitle:VIMLocalized(@"creation.enter-a-name-for-your-mac", @"Enter a name for your Mac") detail:VIMLocalized(@"creation.give-this-virtual-mac-a-name-so-you-can-find", @"Give this virtual Mac a name so you can find it in your library.")];return;
@@ -1293,7 +1299,6 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
     if((uint64_t)self.memoryField.integerValue*1024*1024*1024>=NSProcessInfo.processInfo.physicalMemory) {
         [self presentCreationError:VIMLocalized(@"creation.leave-memory-available-for-this-mac-allocating-all-of-your", @"Leave memory available for this Mac. Allocating all of your host’s memory can make both Macs unresponsive. Choose a smaller amount.")];return;
     }
-    NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
     NSString *password=self.visibleGuestPassword.hidden?self.guestPassword.stringValue:self.visibleGuestPassword.stringValue;
     BOOL automatic=!self.downloadOnly&&[VIMAutomaticSetup supportsGuest:guest]&&self.automaticSwitch.state==NSControlStateValueOn;
     if(automatic) {
@@ -1314,67 +1319,53 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         if(self.job[@"AutomaticSetup"]&&!self.job[@"Machine"])[VIMAutomaticSetup removePasswordForIdentifier:self.job[@"Identifier"] error:NULL];
         self.job=nil;
     }
-    if(!self.job){self.job=[@{@"Identifier":NSUUID.UUID.UUIDString,@"Library":VIMLibraryLocation.currentURL.path,@"Guest":guest} mutableCopy];self.overallProgress=0;}
-    if(!self.job[@"HostLocale"])self.job[@"HostLocale"]=VIMCaptureGuestLocale();
-    self.job[@"CreateAccount"]=@(automatic);
-    self.job[@"PassthroughOpenGLEnabled"]=@([guest isEqual:@"mojave"]&&self.creationPassthroughOpenGL);
-    if(automatic) {
-        NSError *issue=nil;
-        if(![VIMAutomaticSetup savePassword:password identifier:self.job[@"Identifier"] error:&issue]){[self presentCreationError:issue.localizedDescription];return;}
-        self.job[@"AutomaticSetup"]=@{@"FormatVersion":@1,@"Enabled":@YES,@"Username":self.guestUsername.stringValue,
-            @"FileSharing":@(self.automaticSharing.state==NSControlStateValueOn),@"RemoteLogin":@(self.automaticRemoteLogin.state==NSControlStateValueOn),
-            @"AutomaticLogin":@(self.automaticLogin.state==NSControlStateValueOn),@"CredentialIdentifier":self.job[@"Identifier"]};
-        if(self.testInstall){NSMutableDictionary *setup=[self.job[@"AutomaticSetup"] mutableCopy];setup[@"ScreenSaverDisabled"]=@YES;self.job[@"AutomaticSetup"]=setup;}
-    } else {
-        if(self.job[@"AutomaticSetup"]&&!self.job[@"Machine"])[VIMAutomaticSetup removePasswordForIdentifier:self.job[@"Identifier"] error:NULL];
-        [self.job removeObjectForKey:@"AutomaticSetup"];
-    }
+    NSMutableDictionary *candidate=self.job?[self.job mutableCopy]:[@{@"Identifier":NSUUID.UUID.UUIDString,@"Library":[self selectedLibraryURL].path,@"Guest":guest} mutableCopy];
+    double nextProgress=self.job?self.overallProgress:0;
+    if(!candidate[@"HostLocale"])candidate[@"HostLocale"]=VIMCaptureGuestLocale();
+    candidate[@"CreateAccount"]=@(automatic);
+    candidate[@"PassthroughOpenGLEnabled"]=@([guest isEqual:@"mojave"]&&self.creationPassthroughOpenGL);
     // Account creation and OS installation are independent. With Automatic
     // Setup off, assemble the same disk and drivers and let the user run Buddy.
     // Modern installer apps contain the same signed outer Apple package as a
     // catalog download. Lion–Catalina apps supply InstallESD directly (and
     // separate Recovery files from High Sierra). DVDs need their own adapter.
-    NSString *sourceInstaller=self.installer.path?:self.job[@"SourceInstaller"];
+    NSString *sourceInstaller=self.installer.path?:candidate[@"SourceInstaller"];
     BOOL assistantApp=VIMIsAssistantGuest(guest)&&[sourceInstaller.pathExtension.lowercaseString isEqual:@"app"];
-    if(!self.downloadOnly&&HostInstallForSelection(guest,self.installer,self.job))
-        self.job[@"HostInstall"]=@YES;
-    if(!self.downloadOnly&&!self.installer&&!self.job[@"SourceInstaller"]&&!self.job[@"Media"]) {
-        NSDictionary *retained=[VIMInstallerAssembly retainedInstallerForGuest:guest library:[NSURL fileURLWithPath:self.job[@"Library"]]];
-        if(retained[@"Media"]&&![self.job[@"HostInstall"] boolValue])self.job[@"Media"]=[retained[@"Media"] path];
+    if(!self.downloadOnly&&HostInstallForSelection(guest,self.installer,candidate))
+        candidate[@"HostInstall"]=@YES;
+    if(!self.downloadOnly&&!self.installer&&!candidate[@"SourceInstaller"]&&!candidate[@"Media"]) {
+        NSDictionary *retained=[VIMInstallerAssembly retainedInstallerForGuest:guest library:[NSURL fileURLWithPath:candidate[@"Library"]]];
+        if(retained[@"Media"]&&![candidate[@"HostInstall"] boolValue])candidate[@"Media"]=[retained[@"Media"] path];
         // A prepared guest-installer app is not a user-selected original
         // source for host assembly. Reuse its original download instead;
         // otherwise it bypasses catalog updates and may not match the native
         // disk-image recipe at all. Explicit selections were handled above.
-        else if(retained[@"SourceInstaller"]&&![self.job[@"HostInstall"] boolValue])
-            self.job[@"SourceInstaller"]=[retained[@"SourceInstaller"] path];
+        else if(retained[@"SourceInstaller"]&&![candidate[@"HostInstall"] boolValue])
+            candidate[@"SourceInstaller"]=[retained[@"SourceInstaller"] path];
     }
     NSError *spaceError=nil;
-    if(![NSFileManager.defaultManager createDirectoryAtPath:self.job[@"Library"] withIntermediateDirectories:YES attributes:nil error:&spaceError]){[self presentCreationError:spaceError.localizedDescription];return;}
+    if(![NSFileManager.defaultManager createDirectoryAtPath:candidate[@"Library"] withIntermediateDirectories:YES attributes:nil error:&spaceError]){[self presentCreationError:spaceError.localizedDescription];return;}
     // Measure the volume that will hold this Mac's disk: the selected library's
     // Machines destination, which may be a symlink or mount on another drive.
-    NSDictionary *space=LibraryDestinationSpace([NSURL fileURLWithPath:self.job[@"Library"]],&spaceError);
+    NSDictionary *space=LibraryDestinationSpace([NSURL fileURLWithPath:candidate[@"Library"]],&spaceError);
     if(!space){[self presentCreationError:spaceError.localizedDescription?:VIMLocalized(@"creation.connect-your-library-drive-before-continuing", @"Connect your library drive before continuing.")];return;}
     // The guest disk is sparse, so reserve what setup actually writes, not its
     // capacity: downloads, the peak of installer assembly and media creation
     // (scratch is deleted as each step finishes), and the installed system.
-    // Assistant installers grow by release (Big Sur 12 GB to Tahoe 18 GB).
-    NSDictionary *assistant=@{@"bigsur":@[@28,@64],@"monterey":@[@30,@66],@"ventura":@[@32,@68],
-                              @"sonoma":@[@34,@74],@"sequoia":@[@38,@80],@"tahoe":@[@42,@90]};
-    NSArray *budget=assistant[guest]?:@[@22,@44];
-    uint64_t required=[budget[self.job[@"Media"]?0:1] unsignedLongLongValue]<<30;
-    BOOL splitMedia=[@[@"lion",@"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra"] containsObject:guest];
-    if([self.job[@"HostInstall"] boolValue]) {
-        BOOL cached=NO;
+    // Classic releases (Tiger–Sierra) need far less space than modern macOS.
+    BOOL hostInstall=[candidate[@"HostInstall"] boolValue];
+    BOOL cached=NO;
+    if(hostInstall) {
         for(NSDictionary *entry in [VIMInstallerCatalog currentCatalogWithError:nil].supportedInstallers) {
             if(![entry[@"Guest"] isEqual:guest])continue;
-            NSArray *resolved=self.job[@"ResolvedFiles"];
+            NSArray *resolved=candidate[@"ResolvedFiles"];
             NSArray *sources=[entry[@"SoftwareUpdate"] isKindOfClass:NSDictionary.class]&&
                 [resolved isKindOfClass:NSArray.class]&&resolved.count?resolved:entry[@"Files"];
             cached=sources.count>0;
             for(NSDictionary *source in sources) {
                 NSURL *url=[NSURL URLWithString:source[@"URL"]];
                 if(!url){cached=NO;break;}
-                NSURL *dir=InstallerDownloadDirectory(url,self.job[@"Library"]);
+                NSURL *dir=InstallerDownloadDirectory(url,candidate[@"Library"]);
                 NSDictionary *download=[NSDictionary dictionaryWithContentsOfURL:[dir URLByAppendingPathComponent:@"Download.plist"]];
                 if(![download[@"Complete"] boolValue]||![download[@"SourceURL"] isEqual:url.absoluteString]||
                     ![NSFileManager.defaultManager fileExistsAtPath:[dir URLByAppendingPathComponent:@"Payload.pkg"].path]) {
@@ -1386,26 +1377,27 @@ static BOOL ShowsVirtualBuddyRecommendation(NSString *guest) {
         // A new preparation attempt starts from its cached installer, not from the
         // previous worker's discarded partial disk. Reset before the new
         // progress indicator is attached so it never visibly animates back.
-        if(cached)self.overallProgress=.50;
-        else if([self.job[@"HostInstallDownloadComplete"] boolValue])self.overallProgress=0;
-        self.job[@"Progress"]=@(self.overallProgress);
-        if([guest isEqual:@"tiger"])required=(cached?15ULL:20ULL)<<30;
-        else if(splitMedia)required=(cached?20ULL:25ULL)<<30;
-        else if([@[@"leopard",@"snowleopard"] containsObject:guest])required=(cached?27ULL:35ULL)<<30;
-        else if([guest isEqual:@"catalina"])required=(cached?48ULL:56ULL)<<30;
-        // Both the flat working disk and its QCOW2 export are thin. Count
-        // populated data and missing downloads, never the advertised capacity.
-        else if(VIMIsAssistantGuest(guest)) {
-            uint64_t downloadGiB=[@{@"bigsur":@12,@"monterey":@12,@"ventura":@13,@"sonoma":@14,
-                @"sequoia":@16,@"tahoe":@18}[guest] unsignedLongLongValue];
-            required=(VIMAssistantHostScratchGiB(guest)+((cached||assistantApp)?0:downloadGiB))<<30;
-        }
-        // The APFS path retains its larger reserve while the staged HFS
-        // filesystem, conversion and bundled graphics assets overlap.
+        if(cached)nextProgress=.50;
+        else if([candidate[@"HostInstallDownloadComplete"] boolValue])nextProgress=0;
+        candidate[@"Progress"]=@(nextProgress);
     }
-    if(!self.job[@"Machine"]&&[space[NSFileSystemFreeSize] unsignedLongLongValue]<required) {
+    uint64_t required=VIMRequiredFreeSpaceGiBForGuest(guest,hostInstall,self.downloadOnly,cached,candidate[@"Media"]!=nil,assistantApp)<<30;
+    if(!candidate[@"Machine"]&&[space[NSFileSystemFreeSize] unsignedLongLongValue]<required) {
         [self presentCreationError:[NSString stringWithFormat:VIMLocalized(@"creation.your-library-drive-needs-at-least-available-for-this-disk", @"Your library drive needs at least %@ available for this disk and installer preparation."),[NSByteCountFormatter stringFromByteCount:required countStyle:NSByteCountFormatterCountStyleFile]]];return;
     }
+    if(automatic) {
+        NSError *issue=nil;
+        if(![VIMAutomaticSetup savePassword:password identifier:candidate[@"Identifier"] error:&issue]){[self presentCreationError:issue.localizedDescription];return;}
+        candidate[@"AutomaticSetup"]=@{@"FormatVersion":@1,@"Enabled":@YES,@"Username":self.guestUsername.stringValue,
+            @"FileSharing":@(self.automaticSharing.state==NSControlStateValueOn),@"RemoteLogin":@(self.automaticRemoteLogin.state==NSControlStateValueOn),
+            @"AutomaticLogin":@(self.automaticLogin.state==NSControlStateValueOn),@"CredentialIdentifier":candidate[@"Identifier"]};
+        if(self.testInstall){NSMutableDictionary *setup=[candidate[@"AutomaticSetup"] mutableCopy];setup[@"ScreenSaverDisabled"]=@YES;candidate[@"AutomaticSetup"]=setup;}
+    } else {
+        if(candidate[@"AutomaticSetup"]&&!candidate[@"Machine"])[VIMAutomaticSetup removePasswordForIdentifier:candidate[@"Identifier"] error:NULL];
+        [candidate removeObjectForKey:@"AutomaticSetup"];
+    }
+    self.job=candidate;
+    self.overallProgress=nextProgress;
     self.job[@"Name"]=self.nameField.stringValue;self.job[@"CPU"]=@(self.cpuField.integerValue);
     self.job[@"DownloadSecurityUpdates"]=@(self.downloadSecurityUpdates.state==NSControlStateValueOn);
     if(![self.job[@"DownloadSecurityUpdates"] boolValue]) {
@@ -1973,9 +1965,10 @@ static void VIMRemoveAbandonedPreparation(NSURL *root,NSURL *library,NSString *j
     NSString *guest=CreationGuests()[self.system.indexOfSelectedItem];
     NSString *name=[self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSScanner *scanner=[NSScanner scannerWithString:self.diskField.stringValue];long long size=0;
-    if(!self.installer||!name.length||![scanner scanLongLong:&size]||!scanner.isAtEnd||size<40||size>2048){
+    long long minDisk=(long long)VIMMinimumDiskGiBForGuest(guest);
+    if(!self.installer||!name.length||![scanner scanLongLong:&size]||!scanner.isAtEnd||size<minDisk||size>2048){
         [self setPhase:@"failed"];
-        [self presentCreationError:VIMLocalized(@"creation.choose-an-installer-enter-a-name-and-use-a-disk", @"Choose an installer, enter a name, and use a disk size from 40 to 2048 GB.")];return;
+        [self presentCreationError:[NSString stringWithFormat:VIMLocalized(@"creation.choose-an-installer-enter-a-name-and-use-a-disk-minimum", @"Choose an installer, enter a name, and use a disk size from %lld to 2048 GB."),minDisk]];return;
     }
     NSURL *runtime=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Runtime"];
     NSURL *firmware=[runtime URLByAppendingPathComponent:[@"Firmware" stringByAppendingPathComponent:guest]];
@@ -2000,7 +1993,7 @@ static void VIMRemoveAbandonedPreparation(NSURL *root,NSURL *library,NSString *j
         [self setPhase:@"failed"];
         [self presentCreationError:[NSString stringWithFormat:VIMLocalized(@"creation.this-build-is-missing-a-creation-resource", @"This build is missing a creation resource: %@"),file.lastPathComponent]];return;
     }
-    NSURL *library=self.job?[NSURL fileURLWithPath:self.job[@"Library"]]:VIMLibraryLocation.currentURL,*installer=self.installer;
+    NSURL *library=self.job?[NSURL fileURLWithPath:self.job[@"Library"]]:[self selectedLibraryURL],*installer=self.installer;
     self.creating=YES;self.createButton.enabled=self.chooseButton.enabled=self.system.enabled=self.nameField.enabled=self.diskField.enabled=NO;
     [self setPhase:@"creating"];
     self.status.stringValue=VIMLocalized(@"creation.creating-macintosh-hd", @"Creating Macintosh HD.");

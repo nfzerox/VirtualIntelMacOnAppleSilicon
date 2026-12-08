@@ -48,6 +48,11 @@ int main(void){@autoreleasepool {
     assert(VIMOpenGLBundledSupportMatches(@"lion",report,versioned)); // no downgrade
     for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
         NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
+        assert(!VIMOpenGLBundledSupportMatches(guest,report,bundled)); // rev 12 upgrades across all families
+    }
+    graphics[@"GraphicsSupportRevision"]=@13;
+    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
+        NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
         BOOL affected=[@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest];
         assert(VIMOpenGLBundledSupportMatches(guest,report,bundled)==!affected);
     }

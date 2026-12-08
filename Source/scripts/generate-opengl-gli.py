@@ -204,8 +204,8 @@ for row in rows:
                 any(re.search(r"\blevel$", x.strip()) for x in params))
     if field == "delete_textures":
         out += ["    VIMFlushBeforeTextureDelete(ctx,n,textures);"]
-    if len(rows) == 975 and field in {"draw_buffer", "draw_buffers_ARB"}:
-        # Native Mojave's ordinary Flush publishes only after front selection.
+    if field in {"draw_buffer", "draw_buffers_ARB"}:
+        # Native macOS's ordinary Flush publishes only after front selection.
         # Keep a conservative, irreversible witness, including commands being
         # compiled into shared lists. No native query on the draw hot path.
         out += ["#if defined(VIM_PASSTHROUGH_OPENGL_BACKEND) && defined(VIM_GLI_PLUGIN)"]

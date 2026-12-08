@@ -15,7 +15,7 @@ typedef uint64_t u64;
 #define U 4ULL
 #define NX (1ULL << 63)
 #define ADDR 0x000FFFFFFFFFF000ULL
-#define MAX_CPUS 8
+#define MAX_CPUS 64
 #define APIC_VA 0xFFFF9000FEE00000ULL
 #define TEST_VA 0xFFFF900100000000ULL // data pages tests remap
 #define CODE_VA 0xFFFF900200000000ULL // code pages tests rewrite and remap

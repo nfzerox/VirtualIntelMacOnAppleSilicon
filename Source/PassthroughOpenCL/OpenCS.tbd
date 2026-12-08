@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, i386-macos ]
+install-name:    "/System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCS"
+current-version: 2.3.19
+compatibility-version: 1.0
+exports:
+  - targets:     [ x86_64-macos, i386-macos ]
+    symbols:     [ _gclBuildProgramBinaryAPPLE, _gclCreateArgsAPPLE, _gclDeleteArgsAPPLE, _gclExecKernelAPPLE, _gclRegisterBlockKernelMap, _gclReleaseSampler, _gclSetKernelArgAPPLE, _gclSetKernelArgMemAPPLE, _gclSetKernelArgSamplerAPPLE, _gcl_copy_image, _gcl_copy_image_to_ptr, _gcl_copy_ptr_to_image, _gcl_create_buffer_from_ptr, _gcl_create_dispatch_queue, _gcl_create_image, _gcl_create_kernel_from_block, _gcl_free, _gcl_get_context, _gcl_get_device_id_with_dispatch_queue, _gcl_get_kernel_block_workgroup_info, _gcl_get_supported_image_formats, _gcl_gl_create_image_from_renderbuffer, _gcl_gl_create_image_from_texture, _gcl_gl_create_ptr_from_buffer, _gcl_gl_set_sharegroup, _gcl_log_cl_error, _gcl_log_cl_fatal, _gcl_log_error, _gcl_log_fatal, _gcl_log_warning, _gcl_malloc, _gcl_map_image, _gcl_map_ptr, _gcl_memcpy, _gcl_memcpy_rect, _gcl_release_image, _gcl_retain_image, _gcl_set_finalizer, _gcl_start_timer, _gcl_stop_timer, _gcl_unmap ]
+...

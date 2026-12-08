@@ -91,6 +91,10 @@ if host_os == 'darwin' and \
    add_languages('objc', required: true, native: false)
   all_languages += ['objc']
   objc = meson.get_compiler('objc')
+  if host_machine.cpu_family() == 'aarch64' and add_languages('objcpp', required: true, native: false)
+    all_languages += ['objcpp']
+    objcpp = meson.get_compiler('objcpp')
+  endif
 endif
 
 have_rust = add_languages('rust', native: false,
@@ -876,8 +880,15 @@ elif host_os == 'darwin'
   coref = dependency('appleframeworks', modules: 'CoreFoundation')
   iokit = dependency('appleframeworks', modules: 'IOKit', required: false)
   host_dsosuf = '.dylib'
-  pvg = dependency('appleframeworks', modules: ['ParavirtualizedGraphics', 'Metal'],
-                   required: get_option('pvg'))
+  if host_arch == 'aarch64'
+    pvg = dependency('appleframeworks',
+                     modules: ['Metal', 'IOSurface', 'CoreGraphics', 'Foundation'],
+                     required: get_option('pvg'))
+  else
+    pvg = dependency('appleframeworks',
+                     modules: ['ParavirtualizedGraphics', 'Metal', 'IOSurface'],
+                     required: get_option('pvg'))
+  endif
 elif host_os == 'sunos'
   socket = [cc.find_library('socket'),
             cc.find_library('nsl'),

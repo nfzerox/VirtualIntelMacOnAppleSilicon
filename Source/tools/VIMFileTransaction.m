@@ -4,6 +4,7 @@
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mount.h>
 
 // Compiled only into the isolated fixture, never into a shipped guest tool.
 static void InterruptionPoint(void) {
@@ -32,6 +33,25 @@ static NSDictionary *Fingerprint(NSString *path) {
     NSMutableDictionary *children=[NSMutableDictionary dictionary];
     for(NSString *name in names)children[name]=Fingerprint([path stringByAppendingPathComponent:name]);
     return @{@"Type":@"directory",@"Mode":@(s.st_mode&0777),@"Children":children};
+}
+// On Sonoma and later a boot daemon (vim-gpu-overlay.sh) may mount read-only
+// images of the repaired /Library/GPUBundles bundles over their
+// /System/Library/Extensions paths, then cover /Library/GPUBundles itself.
+static BOOL GPUBundlesCovered(void) {
+    struct statfs fs;
+    return statfs("/Library/GPUBundles",&fs)==0&&!strcmp(fs.f_mntonname,"/Library/GPUBundles");
+}
+// Reading: check the repaired files through the overlay that shows them.
+static NSString *LiveReadPath(NSString *path) {
+    NSString *prefix=@"/Library/GPUBundles/";struct statfs fs;
+    if(![path hasPrefix:prefix]||Exists(path)||!GPUBundlesCovered())return path;
+    NSString *overlay=[@"/System/Library/Extensions" stringByAppendingPathComponent:[path substringFromIndex:prefix.length]];
+    NSString *bundle=[@"/System/Library/Extensions" stringByAppendingPathComponent:[path substringFromIndex:prefix.length].pathComponents.firstObject];
+    return statfs(bundle.fileSystemRepresentation,&fs)==0&&[@(fs.f_mntonname) isEqual:bundle]?overlay:path;
+}
+// Writing: uncover the real files. The overlay returns on the next boot.
+static void RevealGPUBundles(void) {
+    if(GPUBundlesCovered())Require(unmount("/Library/GPUBundles",0)==0,@"Cannot uncover /Library/GPUBundles");
 }
 static void Same(NSString *path,NSDictionary *expected){Require(Exists(path)&&[Fingerprint(path) isEqual:expected],[@"Transaction file changed: " stringByAppendingString:path]);}
 static void Flush(NSString *path,BOOL full) {
@@ -107,6 +127,7 @@ static void ValidateRecord(NSDictionary *record) {
     int creationLock=-1;
     @try {
         Require(journal.isFileURL,@"Journal must be a local file");
+        if([root.path isEqual:@"/"])RevealGPUBundles();
         MakeDirectory(journal.URLByDeletingLastPathComponent.path);
         creationLock=open([journal.path stringByAppendingString:@".lock"].fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
         Require(creationLock>=0&&flock(creationLock,LOCK_EX|LOCK_NB)==0,@"Transaction creation is already in use");
@@ -156,7 +177,7 @@ static void ValidateRecord(NSDictionary *record) {
         lock=[self lockOperation];ValidateRecord(self.record);
         Require([self.record[@"Phase"] isEqual:@"files-published"],@"Transaction has not completed publication");
         for(NSDictionary *entry in self.record[@"Entries"])
-            if(![paths containsObject:entry[@"RelativePath"]])Same(entry[@"Target"],entry[@"Replacement"]);
+            if(![paths containsObject:entry[@"RelativePath"]])Same(LiveReadPath(entry[@"Target"]),entry[@"Replacement"]);
         return YES;
     } @catch(NSException *exception){Fail(exception,error);return NO;}
     @finally {if(lock>=0)close(lock);}
@@ -166,6 +187,7 @@ static void ValidateRecord(NSDictionary *record) {
     @try {
         lock=[self lockOperation];
         ValidateRecord(self.record);
+        if([self.record[@"Root"] isEqual:@"/"])RevealGPUBundles();
         Require(![@[@"rolling-back",@"rolled-back"] containsObject:self.record[@"Phase"]],@"A rollback cannot be republished");
         // Copy and validate all replacement trees before changing any original.
         for(NSMutableDictionary *entry in self.record[@"Entries"]) {
@@ -201,6 +223,7 @@ static void ValidateRecord(NSDictionary *record) {
     @try {
         lock=[self lockOperation];
         ValidateRecord(self.record);
+        if([self.record[@"Root"] isEqual:@"/"])RevealGPUBundles();
         self.record[@"Phase"]=@"rolling-back";[self save];
         for(NSMutableDictionary *entry in [self.record[@"Entries"] reverseObjectEnumerator]) {
             NSString *target=entry[@"Target"],*holding=entry[@"Holding"],*original=[holding stringByAppendingPathComponent:@"original"],*failed=[holding stringByAppendingPathComponent:@"withdrawn"];

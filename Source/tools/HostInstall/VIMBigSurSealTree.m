@@ -126,6 +126,49 @@ BOOL VIMVerifyBigSurTreeNodes(uint64_t count,NSData *rootHash,NSData * (^readBlo
     return VIMVisitBigSurAuthenticatedTree(count,rootHash,readBlock,nil,cancelled);
 }
 
+// When the rebuilt tree misses Apple's root, record what the System
+// records contain, so a setup log shows which metadata the host changed.
+static void WriteSealDiagnostics(NSArray<NSArray<NSData *> *> *records,NSURL *output) {
+    NSCountedSet *kinds=[NSCountedSet set],*names=[NSCountedSet set],*flags=[NSCountedSet set],
+        *owners=[NSCountedSet set],*internal=[NSCountedSet set],*types=[NSCountedSet set];
+    for(NSArray<NSData *> *record in records) {
+        const uint8_t *key=record[0].bytes,*value=record[1].bytes;size_t k=record[0].length,v=record[1].length;
+        if(k<8)continue;
+        uint64_t kind=U64(key)>>60;[kinds addObject:@(kind)];
+        if(kind==4&&k>=10) {
+            size_t length=U16(key+8);if(length>k-10)length=k-10;
+            NSString *name=[[NSString alloc] initWithBytes:key+10 length:length?length-1:0 encoding:NSUTF8StringEncoding];
+            [names addObject:[NSString stringWithFormat:@"%@ flags=%u",name?:@"?",v>=2?U16(value):0]];
+            if(v==52&&(U16(value)&3)==1&&U64(value+20)>((U64(value+12)+4095)&~UINT64_C(4095)))
+                [kinds addObject:[NSString stringWithFormat:@"overallocated xattr stream %@",name?:@"?"]];
+        } else if(kind==3&&v>=92) {
+            [flags addObject:[NSString stringWithFormat:@"0x%x",U32(value+68)]];
+            [owners addObject:[NSString stringWithFormat:@"%u:%u",U32(value+72),U32(value+76)]];
+            [internal addObject:[NSString stringWithFormat:@"0x%llx",(unsigned long long)U64(value+48)]];
+            [types addObject:[NSString stringWithFormat:@"%o",U16(value+80)&0170000]];
+            size_t fields=v>=96?U16(value+92):0,payload=96+4*fields;
+            for(size_t i=0;i<fields&&payload<=v;i++) {
+                const uint8_t *field=value+96+4*i;size_t length=U16(field+2);
+                if(field[0]==8&&length==40&&payload+16<=v&&U64(value+payload+8)>((U64(value+payload)+4095)&~UINT64_C(4095)))
+                    [kinds addObject:@"overallocated data stream"];
+                [types addObject:[NSString stringWithFormat:@"xfield %u",field[0]]];
+                payload+=(length+7)&~(size_t)7;
+            }
+        }
+    }
+    NSMutableString *text=[NSMutableString stringWithFormat:@"records %lu\n",(unsigned long)records.count];
+    NSArray *sets=@[kinds,names,flags,owners,internal,types];
+    NSArray *titles=@[@"record kinds",@"xattr names",@"inode bsd_flags",@"inode uid:gid",@"inode internal_flags",@"inode types"];
+    for(NSUInteger i=0;i<sets.count;i++) {
+        [text appendFormat:@"== %@\n",titles[i]];
+        NSArray *sorted=[[sets[i] allObjects] sortedArrayUsingComparator:^NSComparisonResult(id a,id b){
+            return [@([sets[i] countForObject:b]) compare:@([sets[i] countForObject:a])];}];
+        for(id item in sorted)[text appendFormat:@"%8lu %@\n",(unsigned long)[sets[i] countForObject:item],item];
+    }
+    [text writeToURL:[output.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"SealDiagnostics.txt"]
+          atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 NSDictionary *VIMBuildBigSurSealedFilesystem(NSURL *raw,uint64_t offset,uint64_t size,NSUUID *system,
     NSURL *mtree,NSURL *database,NSURL *zip,NSData *rootHash,NSURL *output,
     BOOL (^cancelled)(void),NSError **error) {
@@ -142,7 +185,7 @@ NSDictionary *VIMBuildBigSurSealedFilesystem(NSURL *raw,uint64_t offset,uint64_t
         NSDictionary *tree=VIMBuildBigSurTreeWithDigests(records,database,rootHash,^BOOL(uint64_t address,NSData *block){
             return address<=INT64_MAX/Block&&block.length==Block&&Transfer(fd,(void *)block.bytes,address,YES);
         },cancelled,error);
-        if(!tree)return nil;
+        if(!tree){WriteSealDiagnostics(records,output);return nil;}
         // The builder already matched Apple's root. Authenticate readback once
         // from the final disk, not here and again in the snapshot planner.
         verified=!fsync(fd);

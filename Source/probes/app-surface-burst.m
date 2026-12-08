@@ -83,7 +83,10 @@ static void phase(VIMMetalView *view,unsigned mode)
         kern_return_t kr=0;
         if(i==2&&b->early)status=b->earlyStatus;
         else kr=VIMSurfaceReleaseReceive(b->replies[i],1,i+1,i,&status,5000);
-        uint32_t expected=mode||i==1?VIMSurfaceSkipped:VIMSurfaceGPUCompleted;
+        /* With asynchronous drawable acquisition, frame 0 has not encoded yet
+         * when frames 1 and 2 arrive in the same main-thread turn, so frame 0
+         * is also safely coalesced before encoding while frame 2 renders. */
+        uint32_t expected=(mode||i==1||(i==0&&view.asynchronousDrawableAcquisition))?VIMSurfaceSkipped:VIMSurfaceGPUCompleted;
         fprintf(stderr,"mode=%u ticket=%u release=%u expected=%u kr=%x\n",mode,i+1,status,expected,kr);
         check(!kr&&status==expected,"source ownership ends at completion, safe coalescing or explicit retirement");
         if(i==1)fill(b->surfaces[i],0xffff00ff); // Released intermediate storage is immediately reusable.

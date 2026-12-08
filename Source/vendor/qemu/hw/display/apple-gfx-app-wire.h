@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: MIT */
 #ifndef APPLE_GFX_APP_WIRE_H
 #define APPLE_GFX_APP_WIRE_H
 #include <stdint.h>
@@ -10,7 +10,10 @@ enum { APPLE_GFX_APP_HELLO = 1, APPLE_GFX_APP_FRAME = 2,
        APPLE_GFX_APP_ACK = 3, APPLE_GFX_APP_CURSOR_STATE = 4,
        APPLE_GFX_APP_CURSOR_GLYPH = 5, APPLE_GFX_APP_SET_MODE = 6,
        APPLE_GFX_APP_DISPLAY_POWER = 7, APPLE_GFX_APP_POWER_FRAME = 8,
-       APPLE_GFX_APP_GUEST_POWER = 9 };
+       APPLE_GFX_APP_GUEST_POWER = 9, APPLE_GFX_APP_SURFACE_SERVICE = 10 };
+/* SURFACE_SERVICE: app -> helper; width is UTF-8 byte length (1..255) of the
+ * Mach bootstrap service name following the header. Enables zero-copy IOSurface
+ * presentation over the audited VIMSurfaceFrameMessage transport. */
 /* GUEST_POWER: width=asleep (0/1), remaining fields zero. Producer serializes
  * it with native power events and tags frames with the resulting epoch. */
 /* DISPLAY_POWER: width=asleep (0/1), sequence=nonzero uint32 power epoch,

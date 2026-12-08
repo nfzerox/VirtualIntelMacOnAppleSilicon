@@ -81,6 +81,9 @@ check_same x87-loads t_x87_loads
 check_same shr16 t_shr16
 "$engine" "$images/t_shr16" 1 || fail=1
 "$engine" "$images/t_sse_scalar_lanes" || fail=1
+"$engine" "$images/t_bmi" > /dev/null && echo "pass bmi1/bmi2" || { echo "FAIL bmi1/bmi2"; fail=1; }
+"$engine" "$images/t_vex" > /dev/null && echo "pass avx/avx2/fma3/f16c/sse4/mmx/gather" || { echo "FAIL avx/avx2/fma3/f16c/sse4/mmx/gather"; fail=1; }
+python3 "$here/audit-isa-completeness.py" --strict --skip-corpus > /dev/null && echo "pass ISA completeness audit (Haswell-noTSX/Penryn)" || { echo "FAIL ISA completeness audit"; fail=1; }
 check_same corpus-O0 t_corpus_O0
 check_same corpus-O1 t_corpus_O1
 check_same corpus-O2 t_corpus_O2

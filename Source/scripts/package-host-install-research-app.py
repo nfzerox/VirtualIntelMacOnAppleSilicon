@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build only the universal host installer into a NEW, non-release app copy.
+"""Build only the universal host installer and prelinker into a NEW, non-release app copy.
 
 The reference app is never modified. The real Create flow and unchanged
 QEMU/guest payloads remain in use. Release verification rejects this package;
@@ -12,6 +12,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def main():
@@ -35,6 +36,13 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(reference, args.output, symlinks=True)
     recipe.build_host_install_worker(source, args.output / worker, identity)
+    prelink = args.output / "Contents/Resources/Runtime/HostInstall/host-prelink"
+    with tempfile.TemporaryDirectory(prefix="vim-host-prelink-") as built:
+        subprocess.run((sys.executable, source / "scripts/build-host-prelink.py", "--output", built), check=True)
+        shutil.copyfile(Path(built) / "host-prelink", prelink)
+    prelink.chmod(0o755)
+    recipe.require_universal(prelink)
+    subprocess.run(("codesign", "--force", "--sign", identity, prelink), check=True)
     marker = args.output / "Contents/Resources/Runtime/ResearchRuntime.plist"
     marker.write_bytes(plistlib.dumps({"ResearchOnly": True, "ProductionQualification": False,
         "Component": "HostInstall", "ReferenceRuntime": str(reference),

@@ -13,6 +13,8 @@
 static int Fail(const char *why){fprintf(stderr,"Tiger desktop connection: %s\n",why);return 75;}
 static BOOL Allowed(const char *path){
     return !strcmp(path,"/usr/bin/open")||!strcmp(path,"/bin/launchctl")||
+        !strcmp(path,"/Library/Application Support/Virtual Intel Mac/guest-drop")||
+        !strcmp(path,"/Library/Application Support/Virtual Intel Mac/GuestTools/guest-clipboard")||
         !strcmp(path,"/Library/Application Support/Virtual Intel Mac/GuestTools/guest-display")||
         !strcmp(path,"/Library/Application Support/Virtual Intel Mac/GuestTools/guest-host-connection");
 }

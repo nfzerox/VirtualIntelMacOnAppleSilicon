@@ -1,7 +1,7 @@
 /*
  * Exact instruction bytes for locally guarded hybrid fallback TBs.
  * Metadata shares the TB allocation lifetime; ordinary TBs allocate none.
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #ifndef EXEC_TCG_HANDOFF_CODE_H
 #define EXEC_TCG_HANDOFF_CODE_H

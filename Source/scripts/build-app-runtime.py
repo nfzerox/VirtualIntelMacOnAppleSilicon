@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build universal QEMU/qemu-img and the Intel Rosetta helper, without booting.
+"""Build universal QEMU/qemu-img and the native ARM64 PVG helper, without booting.
 
 Uses per-architecture static dependencies from build-universal-dependencies.py.
 Both QEMU slices come from the same clean checkout; no TSO-entitled variants.
@@ -113,14 +113,10 @@ for name in ('qemu-system-x86_64', 'qemu-img'):
     if name == 'qemu-system-x86_64':
         sign += ['--entitlements', str(a.qemu/'accel/hvf/entitlements.plist')]
     subprocess.run(sign+[str(a.output/name)], check=True)
-env = dict(os.environ, PVG_QEMU_SOURCE=str(a.qemu), PVG_OOP_HELPER_OUTPUT=str(a.output/'apple-gfx-helper'))
-subprocess.run(['zsh', str(source/'scripts/build-pvg-oop-helper')], env=env, check=True)
-subprocess.run(['codesign', '--force', '--sign', signing_identity, str(a.output/'apple-gfx-helper')], check=True)
-deployment_target.check_weak_libsystem_imports(a.output/'apple-gfx-helper')
 (a.output/'BuildReceipt.plist').write_bytes(plistlib.dumps({
     'Freshness': freshness.seal(runtime_inputs, freshness.snapshot(source, 'runtime', a.qemu),
                                 a.output, [a.output/name for name in
-                                ('qemu-system-x86_64', 'qemu-img', 'apple-gfx-helper')]),
+                                ('qemu-system-x86_64', 'qemu-img')]),
     'QEMURevision':revision, 'HostArchitectures':['x86_64','arm64'],
     'MinimumHostVersion':'11.0', 'ConfigureArguments':configurations,
     'BuildDirectory':str(build_root), 'DependencyPrefixes':str(deps),

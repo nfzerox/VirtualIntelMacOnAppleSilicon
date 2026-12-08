@@ -2,8 +2,12 @@
  * native GL texture. Rebinding a fresh texture to an IOSurface is expensive.
  * Names are in this producer/auxiliary CGL share group, never another one.
  * Active and spare allocations share the existing global snapshot budget.
- * Spares are additionally capped at 32 MiB per producer / 64 MiB globally.
+ * Spares are capped at 256 MiB per producer / 384 MiB globally so 4K/5K
+ * display scanouts (up to 4 x 59 MiB) recycle with zero per-frame IOSurface
+ * or Metal texture reallocations.
  */
+#define DG_SNAPSHOT_PRODUCER_SPARE_BYTES (256u * 1024u * 1024u)
+#define DG_SNAPSHOT_GLOBAL_SPARE_BYTES   (384u * 1024u * 1024u)
 struct DGSnapshotSpare {
     IOSurfaceRef storage;GLuint texture;int width,height;size_t bytes;
     struct DGPrivateTextureWatch texture_watch;
@@ -78,9 +82,9 @@ static int DGSnapshotPoolReturn(struct DGSurfaceSnapshot *v)
     // forever while the current repeatedly used size allocates every frame.
     // Evict only THIS producer's idle entries, under the existing byte limits.
     // Native deletion happens outside BOTH locks (it may enter its CGL queue).
-    if(!p->closed && s->bytes<=32u*1024u*1024u && s->bytes<=64u*1024u*1024u){
-        while(p->spares && (p->count>=4 || p->bytes>32u*1024u*1024u-s->bytes ||
-              dg_snapshot_spare_bytes>64u*1024u*1024u-s->bytes)){
+    if(!p->closed && s->bytes<=DG_SNAPSHOT_PRODUCER_SPARE_BYTES && s->bytes<=DG_SNAPSHOT_GLOBAL_SPARE_BYTES){
+        while(p->spares && (p->count>=4 || p->bytes>DG_SNAPSHOT_PRODUCER_SPARE_BYTES-s->bytes ||
+              dg_snapshot_spare_bytes>DG_SNAPSHOT_GLOBAL_SPARE_BYTES-s->bytes)){
             struct DGSnapshotSpare **oldest=&p->spares;
             while((*oldest)->next)oldest=&(*oldest)->next;
             struct DGSnapshotSpare *old=*oldest;*oldest=NULL;
@@ -88,8 +92,8 @@ static int DGSnapshotPoolReturn(struct DGSurfaceSnapshot *v)
             old->next=evicted;evicted=old;
         }
     }
-    if(!p->closed && p->count<4 && s->bytes<=32u*1024u*1024u-p->bytes &&
-       s->bytes<=64u*1024u*1024u-dg_snapshot_spare_bytes){
+    if(!p->closed && p->count<4 && s->bytes<=DG_SNAPSHOT_PRODUCER_SPARE_BYTES-p->bytes &&
+       s->bytes<=DG_SNAPSHOT_GLOBAL_SPARE_BYTES-dg_snapshot_spare_bytes){
         memcpy(s->readers,v->readers,sizeof(s->readers));memset(v->readers,0,sizeof(v->readers));
         s->next=p->spares;p->spares=s;p->count++;p->bytes+=s->bytes;dg_snapshot_spare_bytes+=s->bytes;accepted=1;
     }

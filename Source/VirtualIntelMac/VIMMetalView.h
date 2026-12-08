@@ -4,6 +4,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Shared PVG frame consumer. Caller retains frame ownership until completion.
 @interface VIMMetalView : NSView
 @property(nonatomic, copy, nullable) void (^inputHandler)(NSArray<NSDictionary *> *events);
+/// Genuine Apple USB multitouch trackpad frame handler (tsMs, fingers array).
+/// Receives indirect NSTouch multi-finger frames when trackpadEnabled is YES.
+@property(nonatomic) BOOL trackpadEnabled;
+@property(nonatomic, copy, nullable) void (^trackpadFrameHandler)(uint64_t tsMs, NSArray<NSDictionary *> *fingers);
 /// Explicit diagnostic only; the session reports the normal QMP input reply.
 @property(nonatomic, copy, nullable) void (^diagnosticInputObserver)(CFTimeInterval queued, NSError * _Nullable error);
 @property(nonatomic) BOOL displaySleeping;
@@ -16,6 +20,20 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL releaseWithControlOption;
 /// The boot's virtual ISO identity uses Apple's USB-to-ADB position swap.
 @property(nonatomic) BOOL appleISOKeyboard;
+/// Lion (10.7) and newer default to Natural Scrolling inside the guest OS;
+/// Tiger/Leopard/Snow Leopard do not support Natural Scrolling in the guest.
+@property(nonatomic) BOOL guestHasNaturalScrolling;
+/// Color space mode: "auto" (Display P3 on P3 screens), "p3", "hdr" (EDR), or "srgb".
+@property(nonatomic, copy) NSString *colorSpaceMode;
+@property(nonatomic, readonly) NSString *activeColorSpaceName;
+/// Normalized region inside the guest's combined desktop (default {0,0,1,1}).
+@property(nonatomic) CGRect pointerNormalizedRect;
+/// Called when the user drops host files or folders onto the display view at
+/// normalized guest desktop coordinates (0..1, 0..1 from top-left).
+@property(nonatomic, copy, nullable) void (^fileDropHandler)(NSArray<NSURL *> *urls, CGPoint normalizedPoint);
+- (void)refreshColorSpace;
+/// Lightweight main-thread snapshot for the optional Performance HUD popover.
+- (NSDictionary *)livePerformanceSnapshot;
 - (void)releaseInputCapture;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 - (void)releasePressedKeys;

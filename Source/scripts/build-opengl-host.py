@@ -40,6 +40,12 @@ def capture(directory):
 
 def build(output):
     inputs={p.relative_to(SOURCE).as_posix():sha(p) for p in sorted((SOURCE/'PassthroughOpenGL').iterdir()) if p.is_file() and p.name!='.DS_Store'}
+    for sub in ('PassthroughOpenCL','PassthroughVideo'):
+        d=SOURCE/sub
+        if d.is_dir():
+            for p in sorted(d.iterdir()):
+                if p.is_file() and p.name!='.DS_Store':
+                    inputs[p.relative_to(SOURCE).as_posix()]=sha(p)
     for p in (Path(__file__).resolve(),ARCHIVE,SOURCE/'vendor/qemu/include/hw/display/vim-passthrough-opengl-inprocess.h',
               SOURCE/'vendor/source/VMsvga2/vminclude/vim_gl_pixel_formats.h',
               SOURCE/'vendor/source/VMsvga2/vminclude/vim_gl_surface_service.h',
@@ -70,7 +76,8 @@ def build(output):
             '-Wno-deprecated-declarations','-Wno-misleading-indentation','-Wno-unused-function',
             '-arch','arm64','-arch','x86_64','-mmacosx-version-min=11.0','-fvisibility=hidden',
             '-DVIM_PASSTHROUGH_OPENGL_INPROCESS=1','-dynamiclib','-I',str(scratch),
-            str(SOURCE/'PassthroughOpenGL/passthrough-opengl-host.c'),'-framework','OpenGL','-framework','IOSurface',
+            str(SOURCE/'PassthroughOpenGL/passthrough-opengl-host.c'),'-framework','OpenGL','-framework','OpenCL','-framework','VideoToolbox',
+            '-framework','CoreMedia','-framework','CoreVideo','-framework','IOSurface',
             '-framework','CoreFoundation','-lbsm','-Wl,-install_name,@rpath/libVIMPassthroughOpenGLHost.dylib','-o',str(candidate)]
         # Explicit build flags only: no inherited research experiment macros.
         subprocess.run(command,check=True,env={k:v for k,v in os.environ.items() if k not in ('CFLAGS','CPPFLAGS','LDFLAGS','MACOSX_DEPLOYMENT_TARGET')})

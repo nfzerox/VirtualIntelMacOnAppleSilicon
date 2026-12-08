@@ -68,6 +68,24 @@ static void DGVRAMInitialize(void)
 }
 static int DGVRAMAvailable(void)
 {pthread_once(&dg_vram_once,DGVRAMInitialize);return dg_vram.address!=0 || dg_ram.address!=0;}
+/* Display-worker only, after GPU completion and window submission. Copies an
+ * immutable sealed version into the guest framebuffer aperture so direct CPU
+ * readers see the displayed image. Bounds come from the actual mapping. The
+ * synchronized read lock waits for the producer; no AvoidSync. */
+static void DGVRAMMirrorScanout(IOSurfaceRef storage,uint32_t width,uint32_t height,uint64_t offset,uint32_t pitch)
+{
+    if(!storage || !width || !height || pitch<(uint64_t)width*4 || !DGVRAMAvailable() || !dg_vram.address)return;
+    if(offset>dg_vram.bytes || (uint64_t)(height-1)*pitch+(uint64_t)width*4>dg_vram.bytes-offset)return;
+    if(IOSurfaceLock(storage,kIOSurfaceLockReadOnly,NULL)!=kIOReturnSuccess)return;
+    const unsigned char *base=IOSurfaceGetBaseAddress(storage);
+    size_t source_pitch=IOSurfaceGetBytesPerRow(storage),allocation=IOSurfaceGetAllocSize(storage);
+    if(base && source_pitch>=(size_t)width*4 && (size_t)(height-1)*source_pitch+(size_t)width*4<=allocation){
+        unsigned char *target=(unsigned char *)(uintptr_t)(dg_vram.address+offset);
+        for(uint32_t row=0;row<height;++row)
+            memcpy(target+(size_t)row*pitch,base+(size_t)row*source_pitch,(size_t)width*4);
+    }
+    IOSurfaceUnlock(storage,kIOSurfaceLockReadOnly,NULL);
+}
 static int DGVRAMWait(void);
 #ifdef VIM_VRAM_COMPLETION_EXPERIMENT
 static void DGVRAMExperimentDrawCopy(struct DGHostContext *,const struct DGMessage *,unsigned);
@@ -75,7 +93,7 @@ static void DGVRAMExperimentDrawCopy(struct DGHostContext *,const struct DGMessa
 static volatile int dg_vram_backing_reuse=1; // Process-local diagnostic A/B; default on.
 /* Owned-renderer same-boot A/B only; never changes completion/ownership. */
 static volatile int dg_vram_private_copy_state=1;
-#define DG_VRAM_SPARE_BYTES (UINT64_C(32)*1024*1024)
+#define DG_VRAM_SPARE_BYTES (UINT64_C(192)*1024*1024)
 static void DGVRAMDeleteBacking(struct DGVRAMDrawableBacking *b)
 {
     if(!b)return;

@@ -8,5 +8,6 @@ xcrun clang -O2 -arch x86_64 -mmacosx-version-min=11.0 -dynamiclib \
     "$repo/compat/PVGOpenGLProbe/PVGBigSurMetalCompat.m" \
     -framework Foundation -Wl,-reexport_framework,Metal \
     -Wl,-reexport_framework,IOSurface -Wl,-undefined,dynamic_lookup \
+    -compatibility_version 1.0.0 -current_version 244.255.0 \
     -install_name @loader_path/PVGBigSurMetalCompat.dylib -o "$output"
 codesign -f -s - "$output"

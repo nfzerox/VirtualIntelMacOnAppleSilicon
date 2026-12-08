@@ -98,6 +98,8 @@ struct VIMCGSDrawable {
     CGFloat bitmap_resolution;
     CGRect bitmap_bounds;
     int preserve_bitmap_binding;
+    int pvg_frontbuffer_verified;
+    volatile int pvg_gpu_consumed;
 #endif
 };
 #if VIM_GLI_DISPATCH_COUNT == 975
@@ -107,6 +109,34 @@ struct VIMCGSDrawable {
 // binding; destruction/resize may proceed after lookup without dangling data.
 static pthread_mutex_t vim_pvg_surfaces_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct VIMCGSDrawable *vim_pvg_surfaces;
+static volatile uint64_t vim_pvg_incarnation;
+static int VIMLookupPVGHostSurface(IOSurfaceRef surface,int width,int height,uint64_t *object,uint64_t *incarnation)
+{
+    if(!surface || !object || !incarnation)return 0;
+    IOSurfaceID target_id=IOSurfaceGetID(surface);
+    if(!target_id)return 0;
+    int found=0;
+    pthread_mutex_lock(&vim_pvg_surfaces_lock);
+    for(struct VIMCGSDrawable *d=vim_pvg_surfaces;d;d=d->pvg_next) {
+        if(d->pvg_surface && d->gpu_lease && d->width==width && d->height==height &&
+           IOSurfaceGetID(d->pvg_surface)==target_id) {
+            *object=d->gpu_object;*incarnation=d->gpu_incarnation;found=1;break;
+        }
+    }
+    pthread_mutex_unlock(&vim_pvg_surfaces_lock);
+    return found;
+}
+static void VIMMarkPVGHostSurfaceConsumed(uint64_t object,uint64_t incarnation)
+{
+    pthread_mutex_lock(&vim_pvg_surfaces_lock);
+    for(struct VIMCGSDrawable *d=vim_pvg_surfaces;d;d=d->pvg_next) {
+        if(d->gpu_object==object && d->gpu_incarnation==incarnation) {
+            __atomic_store_n(&d->pvg_gpu_consumed,1,__ATOMIC_RELEASE);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&vim_pvg_surfaces_lock);
+}
 /* A CGS window surface outlives the CGL context's current drawable. Native
  * Intel keeps its published surface bound when CA borrows the context for a
  * different layer. Releasing our auxiliary bitmap window at that point
@@ -1133,13 +1163,24 @@ static CGLError VIMCreatePVGWindowDrawable(struct VIMContext *c,const uint32_t *
     CGLError error=VIMSetPrivateDrawable(c,d->width,d->height,pixels);
     if(error){free(pixels);VIMDestroyDrawable(d);return error;}
     d->storage_key=pixels;VIMReplaceDrawable(c,d);
+    if(VIMBindGLI((GLIContext)c)) {
+        IOSurfaceID sid=IOSurfaceGetID(d->pvg_surface);
+        if(sid) {
+            uint64_t obj=(UINT64_C(1)<<62)|((uint64_t)(uint32_t)getpid()<<32)|(uint64_t)sid;
+            uint64_t inc=__sync_add_and_fetch(&vim_pvg_incarnation,1);
+            uint32_t lease=DGAcquireSurface(obj,inc,d->width,d->height);
+            if(lease) {
+                d->gpu_lease=lease;d->gpu_object=obj;d->gpu_incarnation=inc;
+            }
+        }
+    }
     pthread_mutex_lock(&vim_pvg_surfaces_lock);
     d->pvg_next=vim_pvg_surfaces;vim_pvg_surfaces=d;
     pthread_mutex_unlock(&vim_pvg_surfaces_lock);
     void (*external)(GLboolean)=(void *)DGGetProcAddress("DGSetExternalPresent");
     if(external&&VIMBindGLI((GLIContext)c))external(GL_TRUE);
-    VIMGLITrace("PVG drawable ready %dx%d format=%x",d->width,d->height,
-        (unsigned)IOSurfaceGetPixelFormat(d->pvg_surface));
+    VIMGLITrace("PVG drawable ready %dx%d format=%x lease=%u",d->width,d->height,
+        (unsigned)IOSurfaceGetPixelFormat(d->pvg_surface),d->gpu_lease);
     return kCGLNoError;
 }
 static void VIMPresentPVGWindow(struct VIMContext *c,struct VIMCGSDrawable *d)
@@ -1156,6 +1197,19 @@ static void VIMPresentPVGWindow(struct VIMContext *c,struct VIMCGSDrawable *d)
     if(planes>1 || IOSurfaceGetPixelFormat(surface)!=0x42475241u || element!=4 ||
        width<(size_t)d->width || height<(size_t)d->height || stride<(size_t)d->width*4 ||
        stride>SIZE_MAX/(size_t)d->height) {c->error=GL_INVALID_OPERATION;return;}
+    int gpu_published=d->gpu_lease && DGPublishSurface(d->gpu_lease,1,0);
+    if(gpu_published && d->pvg_frontbuffer_verified && c->native_surface_flush) {
+        __atomic_store_n(&d->pvg_gpu_consumed,0,__ATOMIC_RELEASE);
+        c->native_surface_flush(d->connection,d->window,d->surface,NULL,sync_options);
+        if(__atomic_load_n(&d->pvg_gpu_consumed,__ATOMIC_ACQUIRE)) {
+            if(d->direct_present_traces++<3)VIMGLITrace("PVG GPU-resident publication surface=%u size=%dx%d lease=%u",
+                IOSurfaceGetID(surface),d->width,d->height,d->gpu_lease);
+            return;
+        }
+        // Consumer did not read via our GPU alias; fall back to CPU readback
+        // and re-flush so the guest IOSurface is always coherent.
+        d->pvg_frontbuffer_verified=0;
+    }
     if(!d->scatter_unavailable && DGSupportsRAMScatterReads()) {
         uint32_t seed=0;IOReturn status=IOSurfaceLock(surface,0,&seed);
         if(status){c->error=GL_INVALID_OPERATION;return;}
@@ -1170,9 +1224,12 @@ static void VIMPresentPVGWindow(struct VIMContext *c,struct VIMCGSDrawable *d)
         if(read>0) {
             if(d->direct_present_traces++<3)VIMGLITrace("PVG prepared publication surface=%u size=%dx%d stride=%zu",
                 IOSurfaceGetID(surface),d->width,d->height,stride);
+            __atomic_store_n(&d->pvg_gpu_consumed,0,__ATOMIC_RELEASE);
             if(c->native_surface_flush)c->native_surface_flush(d->connection,d->window,d->surface,NULL,sync_options);
             else if(vim_pvg_flush_surface(d->connection,d->window,d->surface,NULL,1,1))
                 c->error=GL_INVALID_OPERATION;
+            if(gpu_published && c->native_surface_flush && __atomic_load_n(&d->pvg_gpu_consumed,__ATOMIC_ACQUIRE))
+                d->pvg_frontbuffer_verified=1;
             return;
         }
         // Negative means preparation was refused before any read command.
@@ -1200,9 +1257,12 @@ static void VIMPresentPVGWindow(struct VIMContext *c,struct VIMCGSDrawable *d)
     // CGSFlushSurface is a wrapper selecting index0: it succeeds but exposes
     // the untouched buffer, producing a black window despite valid GL pixels.
     if(destination&&!status){
+        __atomic_store_n(&d->pvg_gpu_consumed,0,__ATOMIC_RELEASE);
         if(c->native_surface_flush)c->native_surface_flush(d->connection,d->window,d->surface,NULL,sync_options);
         else if(vim_pvg_flush_surface(d->connection,d->window,d->surface,NULL,1,1))
             c->error=GL_INVALID_OPERATION;
+        if(gpu_published && c->native_surface_flush && __atomic_load_n(&d->pvg_gpu_consumed,__ATOMIC_ACQUIRE))
+            d->pvg_frontbuffer_verified=1;
     }
 }
 #endif
@@ -1266,11 +1326,11 @@ static CGLError VIMTextureFromAcceleratorSurface(struct VIMContext *c,unsigned o
      * instead of the live GPU alias. Preserve the ordinary 2D mipmap request,
      * and never read this word from the shorter 3e6/3e7 records. */
     unsigned mipmaps=operation==0x3e5 && a[1]!=GL_TEXTURE_RECTANGLE_ARB ? a[7] : 0;
-#if VIM_GLI_DISPATCH_COUNT == 975
     // Exported front storage can subsequently be written through a shared
     // texture/FBO, without a glDrawBuffer(FRONT) on the window context.
     // Keep the established publication path for the entire sharing group.
     if(operation!=0x3e5 || a[6]!=GL_BACK)VIMRequireFrontPublication((GLIContext)c);
+#if VIM_GLI_DISPATCH_COUNT == 975
     struct VIMCGSDrawable *window_source=c->drawable;
     if(operation==0x3e5 && window_source &&
        (window_source->backing || window_source->pvg_drawable) && c->format->double_buffer &&
@@ -1678,20 +1738,61 @@ static void VIMInitSurfaceNamespace(void)
 }
 /* The successful compound operation has already sealed this exact epoch.
  * Only the kernel ownership transaction remains; no second native submission. */
-static IOReturn VIMCommitSealedGPUFamily(struct VIMCGSDrawable *d,const struct VIMSurfaceState *state,uint64_t epoch)
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+/* Tiger's kernel presents the primary at each defer. A kernel without defer
+ * flags rejects their size; then every commit presents, as before. */
+static volatile int vim_defer_flags_unsupported;
+#endif
+/* *held: the kernel sealed without presenting; the caller's flush must present. */
+static IOReturn VIMCommitSealedGPUFamilyHeld(struct VIMCGSDrawable *d,const struct VIMSurfaceState *state,uint64_t epoch,
+    int hold,int *held)
 {
+    if(held)*held=0;
     pthread_once(&vim_surface_namespace_once,VIMInitSurfaceNamespace);
     if(!(vim_surface_namespace[0]|vim_surface_namespace[1]))return kIOReturnError;
-    struct VIMSurfaceMaterialize request={0};struct VIMSurfaceState after={0};
-    memcpy(request.namespace_id,vim_surface_namespace,16);
-    request.object=state->object;request.incarnation=state->incarnation;
-    request.cpu_epoch=state->content_epoch;request.gpu_epoch=epoch;
+    struct VIMSurfaceDefer request={{{0}}};struct VIMSurfaceState after={0};
+    memcpy(request.request.namespace_id,vim_surface_namespace,16);
+    request.request.object=state->object;request.request.incarnation=state->incarnation;
+    request.request.cpu_epoch=state->content_epoch;request.request.gpu_epoch=epoch;
     size_t size=sizeof(after);
-    IOReturn error=IOConnectCallStructMethod(d->updates,kIOVM2DDeferSurface,&request,sizeof(request),&after,&size);
+    IOReturn error=kIOReturnBadArgument;
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+    if(hold && !vim_defer_flags_unsupported) {
+        request.flags=VIM_SURFACE_DEFER_HOLD;
+        error=IOConnectCallStructMethod(d->updates,kIOVM2DDeferSurface,&request,sizeof(request),&after,&size);
+        if(error==kIOReturnBadArgument)vim_defer_flags_unsupported=1;
+        else if(held)*held=!error;
+    }
+#else
+    (void)hold;
+#endif
+    if(error==kIOReturnBadArgument) {
+        size=sizeof(after);
+        error=IOConnectCallStructMethod(d->updates,kIOVM2DDeferSurface,&request.request,sizeof(request.request),&after,&size);
+    }
     if(!error && (size!=sizeof(after) || !(after.flags&VIM_SURFACE_STATE_GPU_NEWER) || after.content_epoch!=epoch))
         error=kIOReturnError;
+    if(error && held)*held=0;
     return error;
 }
+static IOReturn VIMCommitSealedGPUFamily(struct VIMCGSDrawable *d,const struct VIMSurfaceState *state,uint64_t epoch)
+{ return VIMCommitSealedGPUFamilyHeld(d,state,epoch,0,NULL); }
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+/* The display flush ended an update whose framebuffer copy was held back and
+ * which sealed nothing itself: present that held version now. */
+static void VIMPresentHeldGPUFamily(struct VIMContext *c)
+{
+    c->gpu_present_pending=0;
+    struct VIMCGSDrawable *d=c->drawable && c->drawable->gpu_family_root?c->drawable:c->primary_drawable;
+    if(!d || !d->gpu_family_root || !d->updates)return;
+    struct VIMSurfaceMapping mapping;
+    if(VIMLockTextureSurface(d->updates,&mapping))return;
+    struct VIMSurfaceDefer request={{{0}}};struct VIMSurfaceState after={0};size_t size=sizeof(after);
+    request.flags=VIM_SURFACE_DEFER_PRESENT_ONLY;
+    (void)IOConnectCallStructMethod(d->updates,kIOVM2DDeferSurface,&request,sizeof(request),&after,&size);
+    if(mapping.layout.version)(void)VIMUnlockSurfaceMode(d->updates,1,NULL);
+}
+#endif
 /* Optional GA pre-copy route. Eligibility derives from the locked provider's
  * geometry/state, not a WindowServer name or reusable CGS ID. Coordinates are
  * exactly the existing GA/kernel CopyRegion contract: source is framebuffer
@@ -1763,8 +1864,14 @@ static uint32_t VIMTryGPUFramebufferCopy(io_connect_t connection,uint32_t surfac
         good=DGImportSurfacePatch(target.gpu_lease,next,d->origin_x+x,d->origin_y+y,right-x,bottom-y,
             x,d->unflipped?y:d->height-bottom,!d->unflipped);
     }
-    if(good){error=VIMCommitSealedGPUFamily(&target,&state,next);good=!error;}
+    int held=0;
+    if(good){error=VIMCommitSealedGPUFamilyHeld(&target,&state,next,1,&held);good=!error;}
     else error=kIOReturnError;
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+    if(held)c->gpu_present_pending=1;
+#else
+    (void)held;
+#endif
     if(mapping.layout.version){IOReturn unlocked=VIMUnlockSurfaceMode(connection,1,NULL);if(unlocked){error=unlocked;good=0;}}
     if(target.gpu_lease)DGReleaseSurface(target.gpu_lease);
     *status=good?kIOReturnSuccess:error;
@@ -1807,6 +1914,9 @@ static void VIMPublishGPUFamily(struct VIMContext *c,struct VIMCGSDrawable *d)
     good=good && next>state.content_epoch &&
         DGPublishSealedSurfaceRegions(d->gpu_lease,d->gpu_regions,count,!d->unflipped,0,epoch,next,0) &&
         !VIMCommitSealedGPUFamily(d,&state,next);
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+    if(good)c->gpu_present_pending=0; // that commit presented the newest version
+#endif
     if(mapping.layout.version && VIMUnlockSurfaceMode(d->updates,1,NULL))good=0;
     if(!good)c->error=GL_INVALID_OPERATION;
 }
@@ -2228,21 +2338,35 @@ static void VIMPresentDrawableKnown(GLIContext opaque,int known_framebuffer,GLin
 static volatile int vim_compound_flush=1;
 static void VIMPresentFlushedDrawable(GLIContext ctx,int known,GLint framebuffer,int swap,int render_only)
 {
-#if VIM_GLI_DISPATCH_COUNT == 975
     struct VIMContext *c=(void *)ctx;
-    // Native Intel: a back-only double-buffered window's Flush/Finish submits
-    // work, but only Swap publishes. Prove the cheap case; once any context
-    // selected/exported front storage, retain our original conservative path.
-    // All GPU completion, imported-surface writeback and errors still run.
-    if(!swap && !render_only && c->drawable && c->drawable->pvg_drawable &&
+    // Native Intel (verified on physical Mavericks 10.9.5 and Mojave 10.14.6):
+    // a back-only double-buffered window's Flush/Finish submits GPU work, but
+    // only Swap (CGLFlushDrawable) publishes to WindowServer. Once any context
+    // in the share group selects or exports front storage, retain the
+    // conservative path. Never skip WindowServer's primary surface (surface==1)
+    // or pbuffer/offscreen drawables. All GPU completion, imported-surface
+    // writeback and errors still run.
+    if(!swap && !render_only && c && c->drawable &&
+#if VIM_GLI_DISPATCH_COUNT == 975
+       (c->drawable->pvg_drawable ||
+        (c->drawable->native_window && !c->drawable->pixel_format && c->drawable->surface!=1)) &&
+#else
+       (c->drawable->native_window && !c->drawable->pixel_format && c->drawable->surface!=1) &&
+#endif
        c->format->double_buffer &&
        !__atomic_load_n(&c->group->front_publication_required,__ATOMIC_ACQUIRE))return;
-#else
-    (void)swap;(void)render_only;
-#endif
     VIMPresentDrawableKnown(ctx,known,framebuffer);
 }
+static void VIMGLIFlushModeBody(GLIContext ctx,int finish,int render_only,int swap);
 static void VIMGLIFlushMode(GLIContext ctx,int finish,int render_only,int swap)
+{
+    VIMGLIFlushModeBody(ctx,finish,render_only,swap);
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
+    struct VIMContext *c=(struct VIMContext *)ctx;
+    if(c && c->gpu_present_pending && !render_only)VIMPresentHeldGPUFamily(c);
+#endif
+}
+static void VIMGLIFlushModeBody(GLIContext ctx,int finish,int render_only,int swap)
 {
     struct VIMContext *c=(struct VIMContext *)ctx;
     if(!c)return;

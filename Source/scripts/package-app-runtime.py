@@ -225,7 +225,7 @@ def main():
         parser.error('Build the app with its Icon Composer icon and no legacy ICNS overrides before packaging.')
     runtime_build = plistlib.loads((args.runtime_bin/'BuildReceipt.plist').read_bytes())
     if not freshness.current(runtime_build, freshness.snapshot(source,'runtime',args.qemu),args.runtime_bin,
-                              ('qemu-system-x86_64','qemu-img','apple-gfx-helper')):
+                              ('qemu-system-x86_64','qemu-img')):
         parser.error('Runtime is stale, modified, or lacks a source/toolchain fingerprint. Use build-app to rebuild it.')
     if runtime_build.get('AppDisplayMaxDimension') != 8192 or runtime_build.get('AppleANSIKeyboard') is not True:
         parser.error('Runtime predates the app display/input protocol; run build-app --rebuild-runtime once.')
@@ -250,6 +250,14 @@ def main():
     donor_root = Path(donor_stage.name)
     donor_hash = extract_host_inputs(source, donor_root)
     donor = donor_root/'System/Library/Frameworks/ParavirtualizedGraphics.framework'
+    donor_binary = donor/'Versions/A/ParavirtualizedGraphics'
+    patched_donor_binary = donor_root/'ParavirtualizedGraphics-arm64-patched'
+    run(sys.executable, source/'scripts/patch-arm-pvg-intel.py', donor_binary, patched_donor_binary)
+    shutil.copyfile(patched_donor_binary, donor_binary)
+    donor_binary.chmod(0o755)
+    donor_arches = set(run('/usr/bin/lipo', '-archs', donor_binary).split())
+    if not donor_arches or not donor_arches.issubset({'arm64', 'arm64e'}):
+        raise RuntimeError(f'Patched Apple Silicon PVG donor must be arm64/arm64e: {donor_arches}')
     firmware_root = donor_root/'FirmwareInputs'
     firmware_root.mkdir()
     firmware_hash = extract_host_inputs(source, firmware_root, 'app-firmware-inputs.tar.gz', 'app-firmware-SHA256SUMS')
@@ -267,17 +275,50 @@ def main():
         'GuestTools/guest-progress': guest_tools/'guest-progress',
         'GuestTools/codesign_allocate': guest_tools/'codesign_allocate',
         'bin/qemu-system-x86_64': args.runtime_bin/'qemu-system-x86_64',
-        'bin/apple-gfx-helper': args.runtime_bin/'apple-gfx-helper',
         'bin/qemu-img': args.runtime_bin/'qemu-img',
         'Licenses/QEMU-GPL-2.0.txt': args.qemu/'COPYING',
         'Licenses/LightClick-MIT.txt': source.parent/'LICENSE',
         'Licenses/ipsw-MIT.txt': source/'vendor/licenses/ipsw-MIT.txt',
         'Donor/ParavirtualizedGraphics.framework/Versions/A/ParavirtualizedGraphics': donor/'Versions/A/ParavirtualizedGraphics',
-        'Donor/libLLVM.dylib': donor_root/'System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/31001/Libraries/libLLVM.dylib',
     }
     opengl_host=runpy.run_path(str(source/'scripts/build-opengl-host.py'))['build'](source/'Build/PassthroughOpenGLHostRuntime')
     require_universal(opengl_host)
     inputs['bin/libVIMPassthroughOpenGLHost.dylib']=opengl_host
+    opencl_guest=runpy.run_path(str(source/'scripts/build-opencl-guest.py'))['build'](source/'Build/PassthroughOpenCLGuestRuntime')
+    inputs['PassthroughOpenCL/OpenCL']=opencl_guest/'OpenCL'
+    inputs['PassthroughOpenCL/OpenCL-10.6']=opencl_guest/'OpenCL-10.6'
+    video_guest=runpy.run_path(str(source/'scripts/build-video-guest.py'))['build'](source/'Build/PassthroughVideoGuestRuntime')
+    inputs['PassthroughVideo/VideoToolbox']=video_guest/'VideoToolbox'
+    inputs['PassthroughVideo/VideoDecodeAcceleration']=video_guest/'VideoDecodeAcceleration'
+    inputs['PassthroughVideo/guest-video-relay']=video_guest/'guest-video-relay'
+    inputs['PassthroughVideo/vim-gpu-overlay.sh']=source/'support/vim-gpu-overlay.sh'
+    inputs['PassthroughVideo/VIMHardwareVideo.bundle/Contents/Info.plist']=video_guest/'VIMHardwareVideo.bundle/Contents/Info.plist'
+    inputs['PassthroughVideo/VIMHardwareVideo.bundle/Contents/MacOS/VIMHardwareVideo']=video_guest/'VIMHardwareVideo.bundle/Contents/MacOS/VIMHardwareVideo'
+    tlsfix_guest=runpy.run_path(str(source/'scripts/build-tlsfix.py'))['build'](source/'Build/TLSFixGuestRuntime')
+    inputs['TLSFix/Security']=tlsfix_guest/'Security'
+    inputs['TLSFix/Security.gz']=tlsfix_guest/'Security.gz'
+    inputs['TLSFix/curl-libressl']=tlsfix_guest/'curl-libressl'
+    inputs['TLSFix/curl-libressl.gz']=tlsfix_guest/'curl-libressl.gz'
+    inputs['TLSFix/curl-wrapper']=tlsfix_guest/'curl-wrapper'
+    inputs['TLSFix/cacert.pem']=tlsfix_guest/'cacert.pem'
+    inputs['TLSFix/cacert.pem.gz']=tlsfix_guest/'cacert.pem.gz'
+    for classic_name in ('Security-10.5', 'Security-10.5.gz', 'Security-10.4', 'Security-10.4.gz',
+                         'curl-libressl-10.4', 'curl-libressl-10.4.gz', 'curl-wrapper-10.4'):
+        if (tlsfix_guest/classic_name).is_file():
+            inputs[f'TLSFix/{classic_name}']=tlsfix_guest/classic_name
+    bigsur_metal_compat = guest_tools/'PVGBigSurMetalCompat.dylib' if (guest_tools/'PVGBigSurMetalCompat.dylib').is_file() else source/'prebuilt/bigsur/PVGBigSurMetalCompat.dylib'
+    if bigsur_metal_compat.is_file():
+        inputs['PassthroughVideo/PVGBigSurMetalCompat.dylib']=bigsur_metal_compat
+    catalina_metal_compat = guest_tools/'CatalinaMetalSerializer' if (guest_tools/'CatalinaMetalSerializer').is_file() else source/'prebuilt/catalina-gl/CatalinaMetalSerializer'
+    if catalina_metal_compat.is_file():
+        inputs['PassthroughVideo/CatalinaMetalSerializer']=catalina_metal_compat
+    mojave_metal_compat = guest_tools/'MojaveMetalSerializer' if (guest_tools/'MojaveMetalSerializer').is_file() else source/'prebuilt/mojave/MojaveMetalSerializer'
+    if mojave_metal_compat.is_file():
+        inputs['PassthroughVideo/MojaveMetalSerializer']=mojave_metal_compat
+    mojave_prebuilt=source/'prebuilt/PassthroughOpenGL/mojave'
+    inputs['PassthroughMojave/GLEngine']=mojave_prebuilt/'GuestTools/GLEngine'
+    inputs['PassthroughMojave/libVIMPassthroughOpenGL.dylib']=mojave_prebuilt/'GuestTools/libVIMPassthroughOpenGL.dylib'
+    inputs['PassthroughMojave/PassthroughOpenGLTransport']=mojave_prebuilt/'Kernel/PassthroughOpenGLTransport.kext/Contents/MacOS/PassthroughOpenGLTransport'
     opengl_guests={guest:source/'prebuilt/PassthroughOpenGL'/guest/'GuestTools'
                    for guest in ('highsierra','sierra','elcapitan','yosemite','mavericks','mountainlion','lion','snowleopard','leopard')}
     verify_opengl=runpy.run_path(str(source/'scripts/package-opengl-guest-support.py'))['verify']
@@ -305,7 +346,6 @@ def main():
     require_universal(args.app/'Contents/MacOS/Virtual Intel Mac', (11, 0, 0), exact=True)
     for path in [inputs['bin/qemu-system-x86_64'], inputs['bin/qemu-img']]:
         require_universal(path)
-    require_macos_11(inputs['bin/apple-gfx-helper'])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(args.app, args.output, symlinks=True)
     runtime = args.output/'Contents/Resources/Runtime'
@@ -315,12 +355,16 @@ def main():
     stage_dependency_licenses(source, runtime)
     host_install = runtime/'HostInstall'
     host_install.mkdir()
-    offline_notifications = host_install/'offline-kext-notifications.dylib'
-    run('xcrun','clang','-arch','arm64','-arch','x86_64','-mmacosx-version-min=11.0',
-        '-O2','-Wall','-Wextra','-Werror','-dynamiclib','-install_name','@rpath/offline-kext-notifications.dylib',
-        source/'tools/HostInstall/offline-kext-notifications.c','-o',offline_notifications)
-    require_universal(offline_notifications)
-    run('/usr/bin/codesign','--force','--sign',args.signing_identity,offline_notifications)
+    with tempfile.TemporaryDirectory(prefix='vim-host-prelink-') as prelink_dir:
+        run(sys.executable, source/'scripts/build-host-prelink.py', '--output', prelink_dir)
+        host_prelink = host_install/'host-prelink'
+        shutil.copyfile(Path(prelink_dir)/'host-prelink', host_prelink)
+        host_prelink.chmod(0o755)
+    require_universal(host_prelink)
+    run('/usr/bin/codesign','--force','--sign',args.signing_identity,host_prelink)
+    shutil.copyfile(source/'vendor/source/kxld-prelink/APPLE_LICENSE',host_install/'KXLD-APPLE_LICENSE')
+    shutil.copyfile(source/'vendor/source/oskext-prelink/APPLE_LICENSE',host_install/'OSKext-APPLE_LICENSE')
+    shutil.copyfile(source/'vendor/source/oskext-prelink/lzvn/LICENSE',host_install/'LZFSE-LICENSE')
     install_worker = host_install/'install-worker'
     build_host_install_worker(source, install_worker, args.signing_identity)
     build_host_install_cryptex_decoder(source, host_install/'cryptex-decoder', args.signing_identity)
@@ -371,6 +415,8 @@ def main():
     graphics_tools = host_install/'GraphicsTools'
     run(source/'scripts/build-host-pvg-prepare', graphics_tools, '--graphics-only')
     for tool in sorted(graphics_tools.iterdir()):
+        if tool.name.startswith('._') or not tool.is_file():
+            continue
         require_universal(tool)
         if tool.name != 'codesign_allocate':
             run('/usr/bin/codesign','--force','--sign',args.signing_identity,tool)
@@ -409,6 +455,11 @@ def main():
     # NSBundle-based shader lookup requires the framework structure/resources,
     # not just a relocatable Mach-O image.
     shutil.copytree(donor, runtime/'Donor/ParavirtualizedGraphics.framework', symlinks=True)
+    # The donor's own shaders are Metal 4.0, which macOS 15 cannot load, and
+    # device creation then fails. Ship the equivalent Metal 3.1 build instead;
+    # the donor framework is re-sealed below.
+    shutil.copyfile(source/'prebuilt/pvg-donor/default.metallib',
+                    runtime/'Donor/ParavirtualizedGraphics.framework/Versions/A/Resources/default.metallib')
     queue = []
     for relative, original in inputs.items():
         # BOOT.img is only a build input. The app boots the generated GPT ESP,
@@ -570,8 +621,6 @@ def main():
         source, args.output, args.signing_identity, dependencies=args.dependencies)
     receipt['NetworkHelper'] = runpy.run_path(str(source/'scripts/build-usb-helper.py'))['build'](
         source, args.output, args.signing_identity, dependencies=args.dependencies, kind='network')
-    runpy.run_path(str(source/'scripts/build-rosetta-installer.py'))['build'](
-        source, args.output, args.signing_identity)
     with (runtime/'Packaging.plist').open('wb') as stream:
         plistlib.dump(receipt, stream)
     apply_launch_minimum(args.output)

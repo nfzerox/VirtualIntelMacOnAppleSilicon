@@ -13,17 +13,12 @@ class PVGOpenGLProbe : public IOService {
     OSObject *previous_ = nullptr;
 public:
     bool start(IOService *provider) override {
-#ifdef PVG_RUNTIME_BOOT_POLICY
-        // The immutable Big Sur EFI contains this driver during installation
-        // too. Do not advertise a renderer before its guest bundles exist.
-        int enabled = 0;
-        if (!PE_parse_boot_argn("vim_gl", &enabled, sizeof(enabled)) || enabled != 1)
-            return false;
-#endif
-        if (!IOService::start(provider)) return false;
-        // Legacy PCI clients (including hardware inventory tools) consume
-        // "model" as a NUL-terminated CFData, not CFString. Normalize only
-        // this accelerator's PCI ancestor; retain the donor's exact name.
+        // Legacy PCI clients (including hardware inventory tools such as
+        // Geekbench 5) consume "model" as a NUL-terminated CFData, not
+        // CFString. Normalize only this accelerator's PCI ancestor before the
+        // vim_gl gate so macOS 12+ guests (which use native GL with vim_gl=0)
+        // also expose a spec-compliant CFData "model" property; retain the
+        // donor's exact name.
         for (IORegistryEntry *entry = provider; entry;
              entry = entry->getParentEntry(gIOServicePlane)) {
             if (!entry->metaCast("IOPCIDevice")) continue;
@@ -38,6 +33,14 @@ public:
             }
             break;
         }
+#ifdef PVG_RUNTIME_BOOT_POLICY
+        // The immutable Big Sur EFI contains this driver during installation
+        // too. Do not advertise a renderer before its guest bundles exist.
+        int enabled = 0;
+        if (!PE_parse_boot_argn("vim_gl", &enabled, sizeof(enabled)) || enabled != 1)
+            return false;
+#endif
+        if (!IOService::start(provider)) return false;
         previous_ = provider->getProperty("IOGLBundleName");
         if (previous_) previous_->retain();
         if (!provider->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer")) {

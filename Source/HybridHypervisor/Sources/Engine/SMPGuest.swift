@@ -36,7 +36,7 @@ public final class SMPGuest: @unchecked Sendable {
     fileprivate var vcpuCount: UInt32 { count }
 
     public func run(image: MachOImage) throws -> Int32 {
-        guard (1...8).contains(count) else { throw EngineError.stop("SMP vCPU count must be 1...8") }
+        guard (1...UInt32(kMaxVcpus)).contains(count) else { throw EngineError.stop("SMP vCPU count must be 1...\(kMaxVcpus)") }
         guard let entry = image.entry else { throw EngineError.badImage("no entry") }
         let first = try Engine(options: options)
         first.prepareCount(count)
@@ -197,7 +197,7 @@ final class SMPCPU: EngineMachine, @unchecked Sendable {
     func waitForInterrupt(deadlineNanos: UInt64) -> Bool {
         // Signals pile up while this vCPU is awake. Anything posted before this drain shows in the host IRR, and anything after leaves a signal.
         while wake.wait(timeout: .now()) == .success {}
-        let posted = withUnsafeBytes(of: &engine.ctx.pointee.apic_host_irr) { $0.bindMemory(to: UInt32.self).contains { $0 != 0 } }
+        let posted = engine_ctx_has_host_kick(engine.ctx)
         if posted { return true }
         _ = wake.wait(timeout: .now() + .nanoseconds(Int(deadlineNanos != 0 ? min(deadlineNanos, 100_000_000) : 100_000_000)))
         return true

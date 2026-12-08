@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BuildFingerprint</key>
+	<string>b692c93169fffe5f2394d4d12ae49ee49a5283e2080f25ade33648dd421bcd50</string>
 	<key>Configuration</key>
 	<string>RELEASE</string>
 	<key>EDKSource</key>
@@ -88,21 +90,23 @@
 	<integer>1</integer>
 	<key>Hashes</key>
 	<dict>
+		<key>.DS_Store</key>
+		<string>f123c2802bcef75384b849ea77465898975edfe36f7a11cfb9c8306829f1561f</string>
 		<key>PVGOpenGLProbe.kext/Contents/Info.plist</key>
 		<string>38a1f2bc3d8fe0835dc9be3109ad1d183c5e784325f0c2d0585447c92934c94e</string>
 		<key>PVGOpenGLProbe.kext/Contents/MacOS/PVGOpenGLProbe</key>
-		<string>8d58735ed01fc9037c86966ac1b8180ef4e43fc339a5df2a9358bc8fab5bc36a</string>
+		<string>3a5035e17190cefa0ad41a5d96e4721fb260355c4a6b56c2d69041febc9cfe3c</string>
 		<key>PVGOpenGLProbe.kext/Contents/_CodeSignature/CodeResources</key>
 		<string>6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b</string>
 		<key>VIMBootPolicy.efi</key>
-		<string>ab3f812bb4ea84cccd898a6f009f25eaa93b6c1dcef0f8175bd87ffa2e791860</string>
+		<string>cd5c0a3f87b0440e2f9ddbb5a2422ed0b2cb5f87dd2456b7cf043d63c745d386</string>
 	</dict>
 	<key>RuntimePolicyProtocol</key>
 	<integer>1</integer>
 	<key>SourceFiles</key>
 	<dict>
 		<key>compat/BootPolicy/BootPolicy.c</key>
-		<string>a1d233c8fb4ca4a0b8c2f03587ed801755039d31e230b8ae57ba3835fdfbdad9</string>
+		<string>ffdebcbd39faa3f74bda4887eb53ea32a85b3c582e20020fcf9ed98c14667fa4</string>
 		<key>compat/BootPolicy/BootPolicy.dsc</key>
 		<string>2d6313c850aca7e17a3c57e8c599dc85c941ac797c9afd33da1c0d7d868e5cd9</string>
 		<key>compat/BootPolicy/BootPolicy.inf</key>
@@ -110,11 +114,11 @@
 		<key>compat/PVGOpenGLProbe/Info.plist</key>
 		<string>8c5f6fdc7079d06fce44045e5f47f29c74b0ab0e3cef7e8f7d38a1387d9dd4e6</string>
 		<key>compat/PVGOpenGLProbe/PVGOpenGLProbe.cpp</key>
-		<string>ab37e1f48022abd59f67df68723491555a6f60295d1866f381bc1ca8bb4d2db2</string>
+		<string>111cda3bb1e657c5703b56d9e12869f57c6ca5d71723834bc84a9c5e1df46c09</string>
 		<key>compat/PVGOpenGLProbe/kmod_info.c</key>
 		<string>65343e8a212a9451a2d46f47e51ed92058ff7a9af32599387eb0d89fdcf549c9</string>
 		<key>scripts/build-boot-policy.py</key>
-		<string>872efbcbabc93b0771b1d7ee9aab4b6822d04de79c25a987b34fa249ee678905</string>
+		<string>e03f88a5b1cb5da2f938ab6ad8363285dc6ed4d95cbe6bd3938ecacc1e8a6311</string>
 	</dict>
 </dict>
 </plist>

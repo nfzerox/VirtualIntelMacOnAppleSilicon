@@ -1,4 +1,5 @@
 #import "VIMMetalView.h"
+#import "VIMLocalization.h"
 #import "VIMDisplayFingerprint.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -72,6 +73,8 @@
 @property id<MTLTexture> lastPresentedTexture;
 @property(nonatomic, copy) NSString *diagnosticsDirectory;
 @property NSMutableSet *pressedKeys;
+@property NSMutableDictionary<NSNumber *, id<MTLTexture>> *surfaceTextureCache;
+@property NSUInteger surfaceTextureCacheWidth, surfaceTextureCacheHeight;
 @property NSTrackingArea *mouseTracking;
 @property NSCursor *guestCursor;
 @property NSCursor *hiddenCursor;
@@ -90,6 +93,12 @@
 @property CFRunLoopSourceRef eventTapSource;
 @property CGFloat wheelRemainderX;
 @property CGFloat wheelRemainderY;
+@property NSMutableDictionary<id, NSNumber *> *trackpadTouchIDs;
+@property uint16_t trackpadIDMask;
+@property BOOL trackpadGestureActive;
+@property CFTimeInterval trackpadLastGestureEndedAt;
+@property(nonatomic, copy, readwrite) NSString *activeColorSpaceName;
+@property id<MTLRenderPipelineState> hdrCopyPipeline;
 - (void)routeCapturedKey:(NSEvent *)event;
 - (void)cancelPendingSurface;
 - (void)drainPendingSurface;
@@ -127,9 +136,47 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 @implementation VIMMetalView {
     VIMPresentationTiming _presentationTiming;
     uint64_t _distinctGaps[256];
+    CFTimeInterval _recentCompletionTimes[120];
+    NSUInteger _recentCompletionHead;
+    NSUInteger _recentCompletionCount;
 }
 @synthesize displaySleeping=_displaySleeping;
 @synthesize guestDisplaySleeping=_guestDisplaySleeping;
+- (NSDictionary *)livePerformanceSnapshot {
+    NSAssert(NSThread.isMainThread,@"Performance snapshot is main-thread owned");
+    CFTimeInterval now=CACurrentMediaTime();
+    NSUInteger count=_recentCompletionCount;
+    CFTimeInterval ordered[120];
+    NSUInteger start=(count==120)?_recentCompletionHead:0;
+    for(NSUInteger i=0;i<count;i++)ordered[i]=_recentCompletionTimes[(start+i)%120];
+    NSUInteger framesLastSec=0;
+    double gapsMs[120];NSUInteger gapCount=0;
+    for(NSUInteger i=0;i<count;i++) {
+        if(now-ordered[i]<=1.0)framesLastSec++;
+        if(i>0) {
+            double dt=(ordered[i]-ordered[i-1])*1000.0;
+            if(dt>0.1&&dt<1000.0)gapsMs[gapCount++]=dt;
+        }
+    }
+    double p50=0,p90=0;
+    if(gapCount>0) {
+        // Simple insertion sort on <=119 elements.
+        for(NSUInteger i=1;i<gapCount;i++){double v=gapsMs[i];NSInteger j=(NSInteger)i-1;while(j>=0&&gapsMs[j]>v){gapsMs[j+1]=gapsMs[j];j--;}gapsMs[j+1]=v;}
+        p50=gapsMs[gapCount/2];
+        p90=gapsMs[(NSUInteger)MIN(gapCount-1,(gapCount*9)/10)];
+    }
+    BOOL active=(count>0&&(now-ordered[count-1])<1.5);
+    return @{@"FPS":@(active?framesLastSec:0),
+             @"P50Ms":@(active?p50:0),
+             @"P90Ms":@(active?p90:0),
+             @"PixelWidth":@(self.lastPresentedTexture.width),
+             @"PixelHeight":@(self.lastPresentedTexture.height),
+             @"BackingScale":@(self.window.backingScaleFactor?:1.0),
+             @"ColorSpace":self.activeColorSpaceName?:@"sRGB",
+             @"EDREnabled":@(self.presentationLayer.wantsExtendedDynamicRangeContent),
+             @"CompletedFrames":@(self.completedFrames),
+             @"CoalescedFrames":@(self.coalescedBeforeEncoding)};
+}
 - (NSDictionary *)frameDiagnostics {
     NSAssert(NSThread.isMainThread,@"Frame geometry is main-thread owned");
     NSMutableDictionary *result=[@{@"PixelWidth":@(self.lastPresentedTexture.width),@"PixelHeight":@(self.lastPresentedTexture.height),
@@ -143,6 +190,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         @"FrameStorageBytes":@(self.frameBuffer.length),
         @"MaximumDrawableCount":@(self.presentationLayer.maximumDrawableCount),
         @"ScalingFilter":self.presentationLayer.magnificationFilter?:@"",
+        @"ColorSpace":self.activeColorSpaceName?:@"sRGB",
+        @"EDREnabled":@(self.presentationLayer.wantsExtendedDynamicRangeContent),
         @"AsynchronousDrawableAcquisition":@(self.asynchronousDrawableAcquisition),
         @"CoalescedBeforeEncoding":@(self.coalescedBeforeEncoding)} mutableCopy];
     if(self.measurePresentation) {
@@ -303,14 +352,21 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.releaseWithControlOption=YES;
+        self.guestHasNaturalScrolling=YES;
+        self.pointerNormalizedRect=CGRectMake(0,0,1,1);
+        _colorSpaceMode=@"auto";
+        self.activeColorSpaceName=@"sRGB";
         self.diagnosticsDirectory=NSProcessInfo.processInfo.environment[@"VIM_FRAME_DIAGNOSTICS"];
         self.measurePresentation=[NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_TIMING"] isEqualToString:@"1"];
         self.device = MTLCreateSystemDefaultDevice(); self.queue = [self.device newCommandQueue];
+        self.asynchronousDrawableAcquisition = YES;
+        self.surfaceTextureCache = [NSMutableDictionary dictionaryWithCapacity:6];
         self.drawableAcquisitionQueue=dispatch_queue_create("com.mac.virtualintelmac.drawable-acquisition",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
         if([NSProcessInfo.processInfo.environment[@"VIM_DISPLAY_DISTINCT"] isEqualToString:@"1"])
             [self setFingerprintMeasurementEnabled:YES];
         self.pressedKeys = [NSMutableSet set];
+        self.allowedTouchTypes = 0;
         self.guestCursorVisible = YES;
         self.wantsLayer = YES; self.layer.backgroundColor = NSColor.blackColor.CGColor;
         self.presentationLayer = [CAMetalLayer layer];
@@ -320,7 +376,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.presentationLayer.opaque = YES;
         self.presentationLayer.presentsWithTransaction = NO;
         self.presentationLayer.allowsNextDrawableTimeout = YES;
+        self.presentationLayer.maximumDrawableCount = 2;
         [self.layer addSublayer:self.presentationLayer];
+        [self refreshColorSpace];
         __weak VIMMetalView *weakSelf=self;
         self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event){
             VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}return event;
@@ -328,6 +386,67 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note){if(note.object==weakSelf.window)[weakSelf releaseInputCapture];}];
     }
     return self;
+}
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self refreshColorSpace];
+}
+- (void)setColorSpaceMode:(NSString *)colorSpaceMode {
+    NSString *normalized=[@[@"auto",@"p3",@"hdr",@"srgb"] containsObject:colorSpaceMode]?colorSpaceMode:@"auto";
+    if([_colorSpaceMode isEqualToString:normalized])return;
+    _colorSpaceMode=[normalized copy];
+    [self refreshColorSpace];
+}
+- (id<MTLRenderPipelineState>)ensureHDRCopyPipeline {
+    if(self.hdrCopyPipeline||!self.device)return self.hdrCopyPipeline;
+    static NSString *const src=
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct VOut{float4 pos [[position]]; float2 uv;};\n"
+         "vertex VOut hdr_vs(uint vid [[vertex_id]]){\n"
+         "  float2 p=float2((vid==1)?3.0:-1.0,(vid==2)?-3.0:1.0);\n"
+         "  VOut o; o.pos=float4(p,0,1); o.uv=float2((p.x+1.0)*0.5,(1.0-p.y)*0.5); return o;\n"
+         "}\n"
+         "fragment half4 hdr_fs(VOut in [[stage_in]], texture2d<half> tex [[texture(0)]]){\n"
+         "  constexpr sampler s(mag_filter::linear,min_filter::linear,address::clamp_to_edge);\n"
+         "  return half4(tex.sample(s,in.uv).rgb,1.0h);\n"
+         "}\n";
+    NSError *err=nil;
+    id<MTLLibrary> lib=[self.device newLibraryWithSource:src options:nil error:&err];
+    if(!lib)return nil;
+    MTLRenderPipelineDescriptor *desc=[MTLRenderPipelineDescriptor new];
+    desc.vertexFunction=[lib newFunctionWithName:@"hdr_vs"];
+    desc.fragmentFunction=[lib newFunctionWithName:@"hdr_fs"];
+    desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA16Float;
+    self.hdrCopyPipeline=[self.device newRenderPipelineStateWithDescriptor:desc error:&err];
+    return self.hdrCopyPipeline;
+}
+- (void)refreshColorSpace {
+    if(!self.presentationLayer)return;
+    NSScreen *screen=self.window.screen?:NSScreen.mainScreen;
+    BOOL supportsP3=!screen||[screen canRepresentDisplayGamut:NSDisplayGamutP3];
+    BOOL supportsEDR=screen&&(screen.maximumPotentialExtendedDynamicRangeColorComponentValue>1.0);
+    NSString *mode=self.colorSpaceMode?:@"auto";
+    CFStringRef csName=kCGColorSpaceSRGB;
+    MTLPixelFormat pixelFormat=MTLPixelFormatBGRA8Unorm;
+    BOOL wantsEDR=NO;
+    NSString *label=@"sRGB";
+    if([mode isEqualToString:@"hdr"]&&supportsEDR&&[self ensureHDRCopyPipeline]) {
+        csName=kCGColorSpaceExtendedDisplayP3;
+        pixelFormat=MTLPixelFormatRGBA16Float;
+        wantsEDR=YES;
+        label=@"HDR (Extended Display P3)";
+    } else if([mode isEqualToString:@"p3"]||([mode isEqualToString:@"hdr"]&&supportsP3)||([mode isEqualToString:@"auto"]&&supportsP3)) {
+        csName=kCGColorSpaceDisplayP3;
+        label=@"Display P3";
+    }
+    CGColorSpaceRef cs=CGColorSpaceCreateWithName(csName);
+    if(cs) {
+        self.presentationLayer.colorspace=cs;
+        CGColorSpaceRelease(cs);
+    }
+    self.presentationLayer.wantsExtendedDynamicRangeContent=wantsEDR;
+    if(self.presentationLayer.pixelFormat!=pixelFormat)self.presentationLayer.pixelFormat=pixelFormat;
+    self.activeColorSpaceName=label;
 }
 - (void)dealloc {
     [self cancelPendingSurface];
@@ -435,11 +554,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.displaySleeping=YES;
     self.displayEpoch++;self.lastPresentedTexture=nil;
     self.presentationLayer.hidden=YES;self.frameBuffer=nil;
+    [self.surfaceTextureCache removeAllObjects];
     [self cancelPendingSurface];
 }
 - (void)invalidatePresentation {
     NSAssert(NSThread.isMainThread,@"Presentation is main-thread owned");
     self.displayEpoch++;self.lastPresentedTexture=nil;self.presentationLayer.hidden=YES;
+    [self.surfaceTextureCache removeAllObjects];
     [self cancelPendingSurface];
 }
 - (void)setSoftwareCursor:(BOOL)value {
@@ -632,26 +753,40 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // One ordered request, rather than a separate round trip for every held
     // key/button when a menu opens or capture/focus is released.
     [self emit:events];
+    [self releaseTrackpadTouches];
 }
-- (void)mouseMoved:(NSEvent *)event {
-    if(!self.window.isKeyWindow||event.window!=self.window)return;
+- (NSArray *)pointerPositionEventsForEvent:(NSEvent *)event allowInactive:(BOOL)allowInactive {
+    if((!allowInactive&&!self.window.isKeyWindow)||event.window!=self.window)return nil;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];CGRect frame=self.presentationLayer.frame;
-    if(frame.size.width<=0||frame.size.height<=0)return;
+    if(frame.size.width<=0||frame.size.height<=0)return nil;
     BOOL dragging=event.type==NSEventTypeLeftMouseDragged||event.type==NSEventTypeRightMouseDragged||event.type==NSEventTypeOtherMouseDragged;
     // AppKit can deliver mouseMoved to the first responder after the pointer
     // leaves its tracking area. Do not clamp those outside hovers into guest
     // edge motion. A captured drag still needs boundary motion and button-up.
-    if((!NSPointInRect(p,self.bounds)||!CGRectContainsPoint(frame,p))&&!(dragging&&self.inputCaptured))return;
-    int x=(int)(MAX(0,MIN(1,(p.x-frame.origin.x)/frame.size.width))*32767);
-    int y=(int)(MAX(0,MIN(1,1-(p.y-frame.origin.y)/frame.size.height))*32767);
-    [self emit:@[@{@"type":@"abs",@"data":@{@"axis":@"x",@"value":@(x)}},
-                 @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}]];
+    if((!NSPointInRect(p,self.bounds)||!CGRectContainsPoint(frame,p))&&!(dragging&&self.inputCaptured))return nil;
+    double u=MAX(0.0,MIN(1.0,(p.x-frame.origin.x)/frame.size.width));
+    double v=MAX(0.0,MIN(1.0,1.0-(p.y-frame.origin.y)/frame.size.height));
+    CGRect nr=self.pointerNormalizedRect;
+    if(nr.size.width<=0||nr.size.height<=0)nr=CGRectMake(0,0,1,1);
+    int x=(int)(MAX(0.0,MIN(1.0,nr.origin.x+u*nr.size.width))*32767.0);
+    int y=(int)(MAX(0.0,MIN(1.0,nr.origin.y+v*nr.size.height))*32767.0);
+    return @[@{@"type":@"abs",@"data":@{@"axis":@"x",@"value":@(x)}},
+             @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}];
+}
+- (void)mouseMoved:(NSEvent *)event {
+    NSArray *pos=[self pointerPositionEventsForEvent:event allowInactive:NO];
+    if(pos)[self emit:pos];
 }
 - (void)button:(NSString *)button event:(NSEvent *)event down:(BOOL)down {
     if(down&&(event.window!=self.window||
        !CGRectContainsPoint(self.presentationLayer.frame,[self convertPoint:event.locationInWindow fromView:nil])))return;
-    [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];[self mouseMoved:event];
-    [self emit:@[@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}]];
+    if(down&&!self.window.isKeyWindow)[self.window makeKeyAndOrderFront:nil];
+    [self.window makeFirstResponder:self];if(down&&!self.inputCaptured)[self captureInput];
+    NSMutableArray *batch=[NSMutableArray arrayWithCapacity:3];
+    NSArray *pos=[self pointerPositionEventsForEvent:event allowInactive:YES];
+    if(pos)[batch addObjectsFromArray:pos];
+    [batch addObject:@{@"type":@"btn",@"data":@{@"button":button,@"down":@(down)}}];
+    [self emit:batch];
 }
 - (void)mouseDown:(NSEvent *)e { [self button:@"left" event:e down:YES]; }
 - (void)mouseUp:(NSEvent *)e { [self button:@"left" event:e down:NO]; }
@@ -662,25 +797,150 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+- (void)setTrackpadEnabled:(BOOL)trackpadEnabled {
+    if(_trackpadEnabled==trackpadEnabled)return;
+    _trackpadEnabled=trackpadEnabled;
+    if(trackpadEnabled) {
+        if(!self.trackpadTouchIDs)self.trackpadTouchIDs=[NSMutableDictionary dictionaryWithCapacity:10];
+        self.allowedTouchTypes=NSTouchTypeMaskIndirect;
+        self.wantsRestingTouches=NO;
+    } else {
+        [self releaseTrackpadTouches];
+        self.allowedTouchTypes=0;
+    }
+}
+- (void)releaseTrackpadTouches {
+    if(!self.trackpadGestureActive&&!self.trackpadTouchIDs.count)return;
+    [self.trackpadTouchIDs removeAllObjects];
+    self.trackpadIDMask=0;
+    BOOL wasActive=self.trackpadGestureActive;
+    self.trackpadGestureActive=NO;
+    self.trackpadLastGestureEndedAt=CACurrentMediaTime();
+    if(wasActive&&self.trackpadFrameHandler) {
+        self.trackpadFrameHandler((uint64_t)llround(CACurrentMediaTime()*1000.0),@[]);
+    }
+}
+- (uint8_t)allocateTrackpadTouchIDForIdentity:(id<NSObject,NSCopying>)identity {
+    NSNumber *existing=self.trackpadTouchIDs[identity];
+    if(existing)return (uint8_t)existing.unsignedIntValue;
+    for(uint8_t tid=1;tid<=15;tid++) {
+        if(!(self.trackpadIDMask&(1u<<tid))) {
+            self.trackpadIDMask|=(uint16_t)(1u<<tid);
+            self.trackpadTouchIDs[identity]=@(tid);
+            return tid;
+        }
+    }
+    return 0;
+}
+// A Magic Mouse also reports indirect touches from its top surface. Fingers
+// that merely hold the mouse must not become a resting multi-finger gesture
+// on the guest's trackpad (the guest then ignores pointer and wheel input
+// until a key press cancels the gesture). Its surface is portrait; every
+// Apple trackpad is landscape. Unknown sizes keep the trackpad behavior.
+static BOOL VIMTouchIsFromTrackpad(NSTouch *touch) {
+    if(touch.type!=NSTouchTypeIndirect)return NO;
+    NSSize size=touch.deviceSize;
+    if(!(size.width>0)||!(size.height>0))return YES;
+    return size.width>=size.height;
+}
+- (void)handleTrackpadTouchesEvent:(NSEvent *)event {
+    if(!self.trackpadEnabled||!self.trackpadFrameHandler||!self.window.isKeyWindow) {
+        [self releaseTrackpadTouches];
+        return;
+    }
+    NSSet<NSTouch *> *touches=[event touchesMatchingPhase:NSTouchPhaseAny inView:self];
+    NSUInteger activeCount=0;
+    for(NSTouch *touch in touches) {
+        if(!VIMTouchIsFromTrackpad(touch))continue;
+        NSTouchPhase ph=touch.phase;
+        if(ph==NSTouchPhaseBegan||ph==NSTouchPhaseMoved||ph==NSTouchPhaseStationary)activeCount++;
+    }
+    // Keep 1-finger cursor motion on usb-tablet (seamless absolute pointer);
+    // engage the genuine Apple USB multitouch trackpad once >=2 fingers touch.
+    if(!self.trackpadGestureActive) {
+        if(activeCount<2)return;
+        self.trackpadGestureActive=YES;
+        self.wheelRemainderX=0;
+        self.wheelRemainderY=0;
+    }
+    NSMutableArray<NSDictionary *> *fingers=[NSMutableArray arrayWithCapacity:touches.count];
+    NSMutableArray *endedIdentities=[NSMutableArray array];
+    for(NSTouch *touch in touches) {
+        if(!VIMTouchIsFromTrackpad(touch))continue;
+        id<NSObject,NSCopying> ident=touch.identity;
+        if(!ident)continue;
+        NSTouchPhase ph=touch.phase;
+        BOOL ending=(ph==NSTouchPhaseEnded||ph==NSTouchPhaseCancelled);
+        NSNumber *known=self.trackpadTouchIDs[ident];
+        uint8_t tid=known?(uint8_t)known.unsignedIntValue:(ending?0:[self allocateTrackpadTouchIDForIdentity:ident]);
+        if(!tid)continue;
+        NSInteger phaseCode=ending?2:(ph==NSTouchPhaseBegan?0:1);
+        NSPoint pos=touch.normalizedPosition;
+        double nx=isfinite(pos.x)?MAX(0.0,MIN(1.0,pos.x)):0.5;
+        double ny=isfinite(pos.y)?MAX(0.0,MIN(1.0,pos.y)):0.5;
+        [fingers addObject:@{@"id":@(tid),@"phase":@(phaseCode),@"x":@(nx),@"y":@(ny)}];
+        if(ending)[endedIdentities addObject:ident];
+    }
+    for(id ident in endedIdentities) {
+        NSNumber *tid=self.trackpadTouchIDs[ident];
+        if(tid)self.trackpadIDMask&=(uint16_t)~(1u<<tid.unsignedIntValue);
+        [self.trackpadTouchIDs removeObjectForKey:ident];
+    }
+    uint64_t tsMs=(uint64_t)llround((event.timestamp>0?event.timestamp:CACurrentMediaTime())*1000.0);
+    self.trackpadFrameHandler(tsMs,fingers);
+    if(activeCount==0) {
+        [self.trackpadTouchIDs removeAllObjects];
+        self.trackpadIDMask=0;
+        self.trackpadGestureActive=NO;
+        self.trackpadLastGestureEndedAt=CACurrentMediaTime();
+    }
+}
+- (void)touchesBeganWithEvent:(NSEvent *)event { if(self.trackpadEnabled)[self handleTrackpadTouchesEvent:event]; }
+- (void)touchesMovedWithEvent:(NSEvent *)event { if(self.trackpadEnabled)[self handleTrackpadTouchesEvent:event]; }
+- (void)touchesEndedWithEvent:(NSEvent *)event { if(self.trackpadEnabled)[self handleTrackpadTouchesEvent:event]; }
+- (void)touchesCancelledWithEvent:(NSEvent *)event { if(self.trackpadEnabled)[self handleTrackpadTouchesEvent:event]; }
 - (void)scrollWheel:(NSEvent *)e {
-    if(e.phase==NSEventPhaseCancelled){self.wheelRemainderX=0;self.wheelRemainderY=0;return;}
-    // Precise scrollingDelta values are points, not wheel detents. AppKit's
-    // legacy delta representation supplies its device-normalized wheel scale
-    // without assuming a fixed points-per-line setting. Conserve fractions:
-    // rounding every tiny Magic Mouse event UP amplifies motion and jitter.
-    CGFloat x=e.hasPreciseScrollingDeltas?e.deltaX:e.scrollingDeltaX;
-    CGFloat y=e.hasPreciseScrollingDeltas?e.deltaY:e.scrollingDeltaY;
+    if(e.phase==NSEventPhaseCancelled||e.momentumPhase==NSEventPhaseCancelled){self.wheelRemainderX=0;self.wheelRemainderY=0;return;}
+    // When the genuine Apple USB trackpad owns an active multi-finger gesture
+    // (or its host-synthesized trailing momentum), suppress duplicate USB wheel
+    // events: the guest's own AppleMultitouchDriver computes native smooth
+    // scrolling, inertia, and elastic rubber-banding directly from raw touches.
+    // Discrete mice (hasPreciseScrollingDeltas=NO) and Apple Magic Mouse (whose
+    // touches VIMTouchIsFromTrackpad filters out) continue using scrollWheel:.
+    if(self.trackpadEnabled&&self.trackpadFrameHandler) {
+        if(self.trackpadGestureActive) {
+            self.wheelRemainderX=0;self.wheelRemainderY=0;return;
+        }
+        CFTimeInterval sinceTrackpadEnd=self.trackpadLastGestureEndedAt>0?(CACurrentMediaTime()-self.trackpadLastGestureEndedAt):1e9;
+        if(e.hasPreciseScrollingDeltas&&
+           ((e.momentumPhase!=NSEventPhaseNone&&sinceTrackpadEnd<3.0)||
+            (e.phase!=NSEventPhaseNone&&sinceTrackpadEnd<0.25))) {
+            self.wheelRemainderX=0;self.wheelRemainderY=0;return;
+        }
+    }
+    // On precise trackpads, scrollingDeltaX/Y are linear points (10 pt ~= 1
+    // line) whereas legacy deltaX/Y already include host acceleration; combining
+    // host acceleration with the guest's USB wheel acceleration causes runaway
+    // exponential scrolling. Scale linear points proportionally instead.
+    static const CGFloat kPointsPerDetent=10.0;
+    BOOL precise=e.hasPreciseScrollingDeltas;
+    CGFloat x=precise?(e.scrollingDeltaX/kPointsPerDetent):e.scrollingDeltaX;
+    CGFloat y=precise?(e.scrollingDeltaY/kPointsPerDetent):e.scrollingDeltaY;
     if(!isfinite(x)||!isfinite(y))return;
-    if(e.phase==NSEventPhaseBegan){self.wheelRemainderX=0;self.wheelRemainderY=0;}
-    // Send physical direction exactly once; macOS in the guest applies its
-    // own natural-scrolling preference. Include both axes for diagonal motion.
-    CGFloat direction=e.isDirectionInvertedFromDevice?-1:1;
+    if(e.phase==NSEventPhaseBegan||!precise){self.wheelRemainderX=0;self.wheelRemainderY=0;}
+    // Lion (10.7)+ applies its own Natural Scrolling preference to USB wheel
+    // events, so un-invert host Natural Scrolling once for Lion+ guests.
+    // Tiger/Leopard/Snow Leopard have no Natural Scrolling in the guest OS, so
+    // preserve the host's already-directed scroll delta directly.
+    CGFloat direction=(self.guestHasNaturalScrolling&&e.isDirectionInvertedFromDevice)?-1:1;
     CGFloat totals[2]={self.wheelRemainderX+x*direction,self.wheelRemainderY+y*direction};
+    // Cap per-event precise wheel bursts so a single fast trackpad event does
+    // not emit a dense click burst that triggers exponential guest HID wheel
+    // acceleration; keep discrete wheel mice bounded to 16 ticks per event.
+    CGFloat limit=precise?4:16;
     NSMutableArray *events=[NSMutableArray array];
     for(NSUInteger axis=0;axis<2;axis++) {
-        // Bound anomalous/accelerated inputs to one <=64-event request. Don't
-        // retain a large backlog that would scroll after the gesture ends.
-        CGFloat total=MAX(-16,MIN(16,totals[axis]));
+        CGFloat total=MAX(-limit,MIN(limit,totals[axis]));
         NSUInteger count=(NSUInteger)floor(fabs(total)+1e-9);
         NSString *button=axis==0?(total>0?@"wheel-left":@"wheel-right"):
             (total>0?@"wheel-up":@"wheel-down");
@@ -694,6 +954,54 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.wheelRemainderX=totals[0];self.wheelRemainderY=totals[1];
     if(events.count)[self emit:events];
 }
+- (NSArray<NSURL *> *)draggedFileURLsFrom:(id<NSDraggingInfo>)sender {
+    NSArray *urls=[sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    return urls.count?urls:nil;
+}
+- (CGPoint)normalizedGuestPointForWindowPoint:(NSPoint)winPt {
+    NSPoint p=[self convertPoint:winPt fromView:nil];
+    CGRect frame=self.presentationLayer.frame;
+    if(frame.size.width<=0||frame.size.height<=0)return CGPointMake(0.5,0.5);
+    double u=MAX(0.0,MIN(1.0,(p.x-frame.origin.x)/frame.size.width));
+    double v=MAX(0.0,MIN(1.0,1.0-(p.y-frame.origin.y)/frame.size.height));
+    CGRect nr=self.pointerNormalizedRect;
+    if(nr.size.width<=0||nr.size.height<=0)nr=CGRectMake(0,0,1,1);
+    return CGPointMake(MAX(0.0,MIN(1.0,nr.origin.x+u*nr.size.width)),
+                       MAX(0.0,MIN(1.0,nr.origin.y+v*nr.size.height)));
+}
+- (void)emitPointerForNormalizedPoint:(CGPoint)pt {
+    int x=(int)(MAX(0.0,MIN(1.0,pt.x))*32767.0);
+    int y=(int)(MAX(0.0,MIN(1.0,pt.y))*32767.0);
+    [self emit:@[@{@"type":@"abs",@"data":@{@"axis":@"x",@"value":@(x)}},
+                 @{@"type":@"abs",@"data":@{@"axis":@"y",@"value":@(y)}}]];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if(!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
+    self.layer.borderWidth=3.0;
+    self.layer.borderColor=NSColor.controlAccentColor.CGColor;
+    [self emitPointerForNormalizedPoint:[self normalizedGuestPointForWindowPoint:sender.draggingLocation]];
+    return NSDragOperationCopy;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    if(!self.fileDropHandler||![self draggedFileURLsFrom:sender].count)return NSDragOperationNone;
+    [self emitPointerForNormalizedPoint:[self normalizedGuestPointForWindowPoint:sender.draggingLocation]];
+    return NSDragOperationCopy;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    self.layer.borderWidth=0.0;
+    self.layer.borderColor=NULL;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    self.layer.borderWidth=0.0;
+    self.layer.borderColor=NULL;
+    NSArray<NSURL *> *urls=[self draggedFileURLsFrom:sender];
+    if(!self.fileDropHandler||!urls.count)return NO;
+    CGPoint pt=[self normalizedGuestPointForWindowPoint:sender.draggingLocation];
+    self.fileDropHandler(urls,pt);
+    return YES;
+}
 - (BOOL)installFrameDescriptor:(int)fd length:(NSUInteger)length error:(NSError **)error {
     NSAssert(NSThread.isMainThread, @"Metal view state is main-thread owned");
     struct stat st;
@@ -704,7 +1012,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if (mapping == MAP_FAILED || !self.device || !self.queue) {
         if (mapping != MAP_FAILED) munmap(mapping, length);
         if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Display" code:1
-            userInfo:@{NSLocalizedDescriptionKey:@"The shared graphics surface could not be opened."}];
+            userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"metalview.shared-surface-could-not-be-opened", @"The shared graphics surface could not be opened.")}];
         return NO;
     }
     id<MTLBuffer> buffer = [self.device newBufferWithBytesNoCopy:mapping length:length
@@ -714,7 +1022,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if (!buffer) {
         munmap(mapping, length);
         if (error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Display" code:2
-            userInfo:@{NSLocalizedDescriptionKey:@"Metal could not import the shared graphics memory."}];
+            userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"metalview.metal-could-not-import-shared-memory", @"Metal could not import the shared graphics memory.")}];
         return NO;
     }
     self.frameBuffer = buffer; return YES;
@@ -759,11 +1067,27 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
        IOSurfaceGetHeight(surface)<height || IOSurfaceGetBytesPerRow(surface)<width*4) {
         completion(NO);return;
     }
-    MTLTextureDescriptor *descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-        width:IOSurfaceGetWidth(surface) height:IOSurfaceGetHeight(surface) mipmapped:NO];
-    descriptor.usage=MTLTextureUsageShaderRead;
-    id<MTLTexture> texture=[self.device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
-    if(!texture){completion(NO);return;}
+    NSUInteger surfW=IOSurfaceGetWidth(surface),surfH=IOSurfaceGetHeight(surface);
+    IOSurfaceID surfID=IOSurfaceGetID(surface);
+    id<MTLTexture> texture=nil;
+    if(surfID) {
+        if(self.surfaceTextureCacheWidth!=surfW||self.surfaceTextureCacheHeight!=surfH) {
+            [self.surfaceTextureCache removeAllObjects];
+            self.surfaceTextureCacheWidth=surfW;self.surfaceTextureCacheHeight=surfH;
+        }
+        texture=self.surfaceTextureCache[@(surfID)];
+    }
+    if(!texture) {
+        MTLTextureDescriptor *descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:surfW height:surfH mipmapped:NO];
+        descriptor.usage=MTLTextureUsageShaderRead;
+        texture=[self.device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+        if(!texture){completion(NO);return;}
+        if(surfID) {
+            if(self.surfaceTextureCache.count>=6)[self.surfaceTextureCache removeAllObjects];
+            self.surfaceTextureCache[@(surfID)]=texture;
+        }
+    }
     [self presentWidth:width height:height stride:0 sourceTexture:texture offered:offered completion:completion];
 }
 - (void)cancelPendingSurface {
@@ -867,18 +1191,38 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // querying texture after present; the completion handler needs this same
     // resource, not a new drawable or an additional copy.
     id<MTLTexture> presentedTexture=drawable.texture;
-    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-    if (!blit) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
-    // Same GPU copy required by the command-line renderer; no CPU readback,
-    // new pixel allocation, network frame encoding or intermediate texture.
-    if(sourceTexture) {
-        [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-            sourceSize:MTLSizeMake(width,height,1) toTexture:presentedTexture destinationSlice:0
-            destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-    } else [blit copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
-        sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(width, height, 1)
-        toTexture:presentedTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
+    if(sourceTexture && presentedTexture.pixelFormat!=sourceTexture.pixelFormat && self.hdrCopyPipeline) {
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=presentedTexture;
+        pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> render=[command renderCommandEncoderWithDescriptor:pass];
+        if(!render){self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return;}
+        [render setRenderPipelineState:self.hdrCopyPipeline];
+        [render setFragmentTexture:sourceTexture atIndex:0];
+        [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [render endEncoding];
+    } else {
+        if(!sourceTexture && presentedTexture.pixelFormat!=MTLPixelFormatBGRA8Unorm) {
+            // CPU fallback buffer is always BGRA8Unorm; revert layer format safely.
+            self.presentationLayer.pixelFormat=MTLPixelFormatBGRA8Unorm;
+            self.presentationLayer.wantsExtendedDynamicRangeContent=NO;
+            self.activeColorSpaceName=@"Display P3";
+            self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return;
+        }
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        if (!blit) { self.frameInFlight=NO;[self drainPendingSurface];completion(NO);return; }
+        // Same GPU copy required by the command-line renderer; no CPU readback,
+        // new pixel allocation, network frame encoding or intermediate texture.
+        if(sourceTexture) {
+            [blit copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                sourceSize:MTLSizeMake(width,height,1) toTexture:presentedTexture destinationSlice:0
+                destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        } else [blit copyFromBuffer:self.frameBuffer sourceOffset:0 sourceBytesPerRow:stride
+            sourceBytesPerImage:stride * height sourceSize:MTLSizeMake(width, height, 1)
+            toTexture:presentedTexture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    }
     NSUInteger epoch=self.displayEpoch;
     VIMPresentedFingerprint *fingerprint=nil;id<MTLBuffer> fingerprintOutput=nil;NSUInteger fingerprintWords=0;
     if(self.measureFingerprint) {
@@ -975,7 +1319,11 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             self.frameInFlight = NO;
             BOOL current=finished.status==MTLCommandBufferStatusCompleted&&epoch==self.displayEpoch&&!self.displaySleeping;
             if(current){self.lastPresentedTexture=presentedTexture;self.presentationLayer.hidden=NO;
-                self.completedFrames++;self.lastFrameCompletedAt=CACurrentMediaTime();}
+                CFTimeInterval now=CACurrentMediaTime();
+                self.completedFrames++;self.lastFrameCompletedAt=now;
+                self->_recentCompletionTimes[self->_recentCompletionHead]=now;
+                self->_recentCompletionHead=(self->_recentCompletionHead+1)%120;
+                if(self->_recentCompletionCount<120)self->_recentCompletionCount++;}
             // Explicit developer diagnostic only. Snapshot our own shared frame
             // after successful GPU presentation, before returning its ownership.
             // No capture or filesystem work occurs in normal app launches.

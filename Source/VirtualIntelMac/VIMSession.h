@@ -8,12 +8,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSString *displayScalingFilter;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)tlsFixPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)sharedFoldersChangedForMachine:(VIMMachine *)machine;
++ (void)fullScreenMenuBarPreferenceChanged;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
 + (void)showMachineWindow:(VIMMachine *)machine;
 /// Read-only toolbar layout inspection, without booting or opening menus.
 + (NSDictionary *)inspectToolbarForMachine:(VIMMachine *)machine;
-/// YES accepts the request; Apple silicon first verifies Rosetta asynchronously.
-/// Missing Rosetta cancels that start and presents Apple's installation option.
+/// Starts or focuses a machine session after checking host compatibility.
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error;
 /// Development/production-path preparation entry point; does not install yet.
 + (BOOL)prepareMachine:(VIMMachine *)machine error:(NSError **)error;
@@ -38,7 +40,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<NSString *> *)runningMachineNames;
 + (void)requestShutdownAll;
 - (IBAction)configureMachine:(id)sender;
+- (IBAction)showSnapshots:(id)sender;
 - (IBAction)startAgain:(id)sender;
+- (IBAction)suspendMachine:(id)sender;
+- (IBAction)discardSavedState:(id)sender;
 - (IBAction)shutdown:(id)sender;
 - (IBAction)forceStop:(id)sender;
 - (IBAction)showInstallationGuide:(id)sender;
@@ -46,6 +51,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)finishGraphicsSetup:(id)sender;
 - (IBAction)checkGraphicsSetup:(id)sender;
 - (IBAction)showGuestDiagnostics:(id)sender;
+- (IBAction)togglePerformanceHUD:(id)sender;
 - (void)releaseGuestKeys;
 - (NSMenu *)deviceMenuForKind:(NSString *)kind;
 - (IBAction)sendMenuShortcut:(NSMenuItem *)sender;

@@ -40,7 +40,7 @@ int main(void) { @autoreleasepool {
     strlcpy(address.sun_path,path.fileSystemRepresentation,sizeof(address.sun_path));
     Check(listener>=0&&!bind(listener,(struct sockaddr *)&address,sizeof(address))&&!listen(listener,1),"Local listener");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
-        int fd=accept(listener,NULL,NULL); Check(fd>=0,"Accept local owner");
+        __block int fd=accept(listener,NULL,NULL); Check(fd>=0,"Accept local owner");
         int one=1; setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
         struct timeval timeout={.tv_sec=10};
         setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
@@ -56,10 +56,25 @@ int main(void) { @autoreleasepool {
         NSDictionary *query=Read(fd);
         Check([query[@"execute"] isEqual:@"fixture-status"],"No old command is replayed");
         if(!Send(fd,@{@"return":@{@"working":@YES}})){close(fd);return;}
+        // A silent command times out; the owner must hang up (Apple's agent
+        // recovers only on a port hang-up) and synchronize on a fresh stream.
+        NSDictionary *slow=Read(fd);
+        Check([slow[@"execute"] isEqual:@"fixture-slow"],"Slow command reaches the agent");
+        Check(Read(fd)==nil,"Timed-out stream is hung up");
+        close(fd);
+        fd=accept(listener,NULL,NULL); Check(fd>=0,"Owner reconnects");
+        setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
+        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+        setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+        // A serial agent sees no hang-up: it still sends the late reply first.
+        if(!Send(fd,@{@"return":@{@"late":@YES}})){close(fd);return;}
+        NSDictionary *resync=Read(fd);
+        Check([resync[@"execute"] isEqual:@"guest-sync-delimited"],"Fresh stream resynchronizes");
+        if(!Write(fd,&delimiter,1)||!Send(fd,@{@"return":resync[@"arguments"][@"id"]})) {close(fd);return;}
         NSDictionary *large=Read(fd);
         Check([large[@"execute"] isEqual:@"fixture-large"],"Fresh oversized response control");
         // The same data AFTER synchronization must still be refused.
-        for(unsigned i=0;i<258;i++) if(!Write(fd,stale+18,sizeof(stale)-18))break;
+        for(unsigned i=0;i<8300;i++) if(!Write(fd,stale+18,sizeof(stale)-18))break;
         close(fd);
     });
     VIMQMPConnection *agent=[[VIMQMPConnection alloc] initWithGuestAgentSocketPath:path];
@@ -68,13 +83,19 @@ int main(void) { @autoreleasepool {
         Check(!error,"Discard six MiB of stale output and synchronize");
         [agent execute:@"fixture-status" arguments:@{} completion:^(id result,NSError *failure){
             Check(!failure&&[result[@"working"] isEqual:@YES],"Fresh response after delimiter");
-            [agent execute:@"fixture-large" arguments:@{} completion:^(id ignored,NSError *oversized){
-                Check(oversized&&[oversized.localizedDescription containsString:@"size limit"],"Fresh response limit remains enforced");
-                done=YES;
+            [agent execute:@"fixture-slow" arguments:@{} completion:^(id late,NSError *timeout){
+                Check(timeout!=nil,"Silent command times out");
+                [agent connectWithCompletion:^(NSError *again){
+                    Check(!again,"Resynchronize on a fresh stream past the late reply");
+                    [agent execute:@"fixture-large" arguments:@{} completion:^(id ignored,NSError *oversized){
+                        Check(oversized&&[oversized.localizedDescription containsString:@"size limit"],"Fresh response limit remains enforced");
+                        done=YES;
+                    }];
+                }];
             }];
         }];
     }];
-    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:20];
+    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:40];
     while(!done&&deadline.timeIntervalSinceNow>0)
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
     Check(done,"Finite fixture completion");

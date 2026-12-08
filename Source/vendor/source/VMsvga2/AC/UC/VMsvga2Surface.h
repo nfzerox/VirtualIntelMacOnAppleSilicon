@@ -69,6 +69,8 @@ private:
 	uint64_t* m_shared_ram_pages;
 	uint32_t m_shared_ram_page_count;
 	uint64_t m_gpu_epoch;
+	uint64_t m_gpu_presented_epoch; // Tiger primary: last held version sent to the panel
+	IOReturn waitForBackingLoan(); // m_content_lock held
 	IOReturn materializeGPU(); // m_content_lock held; retain dirty state on failure
 	void discardGPU(); // m_content_lock held
 	IOReturn beginContentRead();
@@ -289,7 +291,7 @@ public:
 	IOReturn context_set_writer_thread(VMsvga2PreparedBacking*,OSObject*,bool);
 	IOReturn context_get_state(struct VIMSurfaceState*);
 	IOReturn context_materialize_gpu(struct VIMSurfaceMaterialize const*,struct VIMSurfaceState*);
-	IOReturn context_defer_gpu(struct VIMSurfaceMaterialize const*,struct VIMSurfaceState*);
+	IOReturn context_defer_gpu(struct VIMSurfaceMaterialize const*,struct VIMSurfaceState*,uint32_t flags=0);
 	IOReturn context_lock_backing(task_t, struct VIMSurfaceMapping*, bool wait = false);
 	IOReturn context_lock_gpu_backing(struct VIMSurfaceMapping*);
 	IOReturn context_get_clip(struct VIMSurfaceClip*);

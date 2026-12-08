@@ -58,6 +58,16 @@ static uint32_t PCIProperty(io_service_t service,CFStringRef key)
 
 static int HasTransport(void)
 {
+    /* Sandboxed processes (such as Safari's WebContent under WebProcess.sb)
+     * deny iokit-get-properties on IOPCIDevice (vendor-id/device-id), but
+     * allow matching the IOAccelerator service published by our headless
+     * transport kext. Check the service class first before PCI fallback. */
+    io_service_t transport=IOServiceGetMatchingService(kIOMasterPortDefault,
+                                                       IOServiceMatching("PassthroughOpenGLTransport"));
+    if(transport) {
+        IOObjectRelease(transport);
+        return 1;
+    }
     io_iterator_t iterator=0;
     if(IOServiceGetMatchingServices(kIOMasterPortDefault,IOServiceMatching("IOPCIDevice"),&iterator))return 0;
     io_service_t service;int found=0;

@@ -2,12 +2,12 @@
 
 ![Screenshot of Virtual Intel Mac](Source/screenshots/Virtual_Intel_Mac.png)
 
-For the first time ever, run every Intel version of macOS between Mac OS X Tiger 10.4 and macOS Big Sur 11 on Apple silicon with graphics acceleration, so you can run older 32-bit and 64-bit Intel apps like iWork ’09, iLife ’11, Aperture, Final Cut Pro 7, and Front Row, or PowerPC apps like AppleWorks, and re-experience iconic Aqua desktop effects like the translucent menu bar, reflective blurred Dock, and water ripple animation in Dashboard. This marks an exciting new chapter in the preservation of the history of Mac.
+For the first time ever, run every Intel version of macOS between Mac OS X Tiger 10.4 and macOS Tahoe 26 on Apple silicon with graphics acceleration, so you can run older 32-bit and 64-bit Intel apps like iWork ’09, iLife ’11, Aperture, Final Cut Pro 7, and Front Row, or PowerPC apps like AppleWorks, and re-experience iconic Aqua desktop effects like the translucent menu bar, reflective blurred Dock, and water ripple animation in Dashboard. This marks an exciting new chapter in the preservation of the history of Mac.
 <p align="center">
-  <a href="https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases/download/2.2.1/VirtualIntelMac.2.2.1.zip"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Intel Mac"></a>
+  <a href="https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases/download/2.3/VirtualIntelMac.2.3.zip"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Intel Mac"></a>
 </p>
 
-Virtual Intel Mac seamlessly integrates many technical breakthroughs into an intuitive Mac app. It uses Hybrid Hypervisor for fast Intel emulation on Apple silicon, supports Metal and OpenGL acceleration, 32-bit and 64-bit Intel apps, PowerPC apps, Retina resolution, live resizing, automatic setup, USB and audio passthrough, shared and bridged networking, file sharing, remote login, clipboard sync, and more.
+Virtual Intel Mac seamlessly integrates many technical breakthroughs into an intuitive Mac app. It uses Hybrid Hypervisor for fast Intel emulation on Apple silicon, supports Metal, OpenGL, OpenCL, video encoding and decoding acceleration, 32-bit and 64-bit Intel apps, PowerPC apps, Retina resolution, live resizing, automatic setup, USB and audio passthrough, shared and bridged networking, file sharing, remote login, clipboard sync, and more.
 
 Virtual Intel Mac is a community project and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, or Apple. Contributions are welcome!
 
@@ -15,9 +15,9 @@ Virtual Intel Mac is a community project and is not affiliated with UTM, Virtual
 
 ### Which versions of macOS guests can I run?
 
-You can run Mac OS X Tiger 10.4, Mac OS X Leopard 10.5, Mac OS X Snow Leopard 10.6, Mac OS X Lion 10.7, OS X Mountain Lion 10.8, OS X Mavericks 10.9, OS X Yosemite 10.10, OS X El Capitan 10.11, macOS Sierra 10.12, macOS High Sierra 10.13, macOS Mojave 10.14, macOS Catalina 10.15, and macOS Big Sur 11 guests.
+You can run Mac OS X Tiger 10.4, Mac OS X Leopard 10.5, Mac OS X Snow Leopard 10.6, Mac OS X Lion 10.7, OS X Mountain Lion 10.8, OS X Mavericks 10.9, OS X Yosemite 10.10, OS X El Capitan 10.11, macOS Sierra 10.12, macOS High Sierra 10.13, macOS Mojave 10.14, macOS Catalina 10.15, macOS Big Sur 11, macOS Monterey 12, macOS Ventura 13, macOS Sonoma 14, macOS Sequoia 15, and macOS Tahoe 26 guests.
 
-OpenGL acceleration is available in Mac OS X Tiger 10.4 up to macOS Big Sur 11 guests. Metal acceleration is available in macOS Mojave 10.14, macOS Catalina 10.15, and macOS Big Sur 11 guests. Contributions to expand app and game compatibility are welcome!
+OpenGL, OpenCL, video encoding and decoding acceleration are available in Mac OS X Tiger 10.4 up to macOS Tahoe 26 guests. Metal acceleration is available in macOS Mojave 10.14 up to macOS Tahoe 26 guests. Contributions to expand app and game compatibility are welcome!
 
 To avoid potential account lockouts, signing into iCloud or an Apple Account is not supported. You can download apps from the web.
 
@@ -90,7 +90,7 @@ Big Sur's compiler plugin is built against LLVM 31001, whose C++ layouts differ 
 
 OpenGL acceleration on Catalina comes from Big Sur's Metal-based OpenGL renderer, with [`PVGOpenGLMetal`](Source/compat/PVGOpenGLProbe/PVGOpenGLMetal.m) filling in the Metal and IOSurface APIs it expects and a [small registration driver](Source/compat/PVGOpenGLProbe/PVGOpenGLProbe.cpp) connecting it to the virtual accelerator. Its built-in shaders are [downgraded](Source/scripts/opengl-downgrade-builtins) to Mojave's AIR 2.1, while [pixel-buffer lifetime compatibility](Source/compat/PVGOpenGLProbe/PVGCGLPBufferCompat.m) handles older CGL clients.
 
-On Apple silicon, the arm64e slice of ParavirtualizedGraphics uses a different wire protocol compared to the x86_64 slice; therefore, the Intel slice is run through an [x86_64 helper](Source/vendor/qemu/hw/display/apple-gfx-helper.m) under Rosetta 2 while [sharing guest memory](Source/vendor/qemu/hw/display/apple-gfx.m) with arm64 QEMU. Since Metal rejects buffers spanning fragmented 4 KB guest pages on a 16 KB page host, the helper [shadows them with GPU scatter and gather blits](Source/vendor/qemu/hw/display/apple-gfx-legacy-shadow.m). An update to Virtual Intel Mac is planned for macOS 28 and later so it continues to work after the removal of Rosetta 2.
+The arm64 slice of ParavirtualizedGraphics expects guests with 16 KB pages, but Intel guests use 4 KB pages. Therefore Tahoe's arm64 slice is [patched](Source/scripts/patch-arm-pvg-intel.py) to use the page geometry of Intel guests, and runs natively [inside arm64 QEMU](Source/vendor/qemu/hw/display/apple-gfx-arm64-bridge.mm) with an [Intel page table walker](Source/vendor/qemu/hw/display/apple-gfx-intel-pages.m) locating guest data. Since Metal rejects buffers spanning fragmented 4 KB guest pages on a 16 KB page host, the bridge serves them directly from mapped guest RAM in small no-copy Metal buffers.
 
 Additional QEMU optimizations are made to reduce [audio skips and crackling](Source/vendor/qemu/hw/audio/hda-codec.c), as well as improve [USB passthrough](Source/USBHelper/main.m) and [networking support](Source/NetworkHelper/main.m).
 

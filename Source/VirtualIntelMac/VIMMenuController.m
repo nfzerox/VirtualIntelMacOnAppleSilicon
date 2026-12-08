@@ -1,5 +1,6 @@
 #import "VIMLocalization.h"
 #import "VIMMenuController.h"
+#import "VIMFeatureFlags.h"
 #import "VIMLibraryViewController.h"
 #import "VIMMachine.h"
 #import "VIMSession.h"
@@ -90,6 +91,8 @@
     [self.viewMenu removeAllItems];
     if(guest) {
         NSMenuItem *full=[self add:(self.activeWindow.styleMask&NSWindowStyleMaskFullScreen)?VIMLocalized(@"menu.exit-full-screen", @"Exit Full Screen"):VIMLocalized(@"menu.enter-full-screen", @"Enter Full Screen") action:@selector(toggleFullScreen:) key:@"f" to:self.viewMenu target:self.activeWindow];full.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
+        NSMenuItem *hideMenuBar=[self add:VIMLocalized(@"menu.hide-menu-bar-in-full-screen", @"Hide Menu Bar in Full Screen") action:@selector(toggleHideMenuBarInFullScreen:) key:@"" to:self.viewMenu target:self];
+        hideMenuBar.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
         [self.viewMenu addItem:NSMenuItem.separatorItem];
         NSMenuItem *retina=[self.viewMenu addItemWithTitle:session.supportsRetinaDisplay?VIMLocalized(@"ui.retina-resolution", @"Retina Resolution"):VIMLocalized(@"ui.resolution", @"Resolution") action:nil keyEquivalent:@""];retina.identifier=@"vim.resolution";retina.submenu=[NSMenu new];
         for(NSUInteger i=0;i<3;i++) {
@@ -101,7 +104,12 @@
             NSMenuItem *item=[self add:[value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):VIMLocalized(@"ui.linear", @"Linear") action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
             item.representedObject=value;item.state=[session.displayScalingFilter isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
         }
-        [self.viewMenu addItem:NSMenuItem.separatorItem];[self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
+        [self.viewMenu addItem:NSMenuItem.separatorItem];
+        if(VIMPerformanceHUDEnabled()) {
+            NSMenuItem *perf=[self add:VIMLocalized(@"menu.performance-monitor", @"Performance Monitor") action:@selector(togglePerformanceHUD:) key:@"p" to:self.viewMenu target:session];
+            perf.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
+        }
+        [self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
     } else {
         for(NSUInteger i=0;i<2;i++){NSMenuItem *item=[self add:i?VIMLocalized(@"menu.compact-view", @"Compact View"):VIMLocalized(@"menu.expanded-view", @"Expanded View") action:@selector(setDensity:) key:@"" to:self.viewMenu target:self];item.tag=i;item.state=self.library.compact==(i==1)?NSControlStateValueOn:NSControlStateValueOff;}
         [self.viewMenu addItem:NSMenuItem.separatorItem];
@@ -119,6 +127,13 @@
     compact.state=VIMCompactToolbarEnabled()?NSControlStateValueOn:NSControlStateValueOff;
     NSMenuItem *toolbar=[self add:self.activeWindow.toolbar.visible?VIMLocalized(@"menu.hide-toolbar", @"Hide Toolbar"):VIMLocalized(@"menu.show-toolbar", @"Show Toolbar") action:@selector(toggleToolbarShown:) key:@"t" to:self.viewMenu target:self];
     toolbar.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
+}
+- (void)toggleHideMenuBarInFullScreen:(id)sender {
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    [defaults setBool:![defaults boolForKey:@"VIMHideMenuBarInFullScreen"] forKey:@"VIMHideMenuBarInFullScreen"];
+    [VIMSession fullScreenMenuBarPreferenceChanged];
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMFullScreenMenuBarPreferenceChanged" object:nil];
+    [self refresh];
 }
 - (void)toggleCompactToolbar:(id)sender {
     [NSUserDefaults.standardUserDefaults setBool:!VIMCompactToolbarEnabled() forKey:@"VIMCompactToolbar"];
@@ -140,10 +155,12 @@
 - (void)buildGuestMenus:(VIMSession *)session {
     NSMenu *actions=self.actionsItem.submenu,*devices=self.devicesItem.submenu;[actions removeAllItems];[devices removeAllItems];
     actions.autoenablesItems=devices.autoenablesItems=session!=nil;
-    NSArray *titles=@[VIMLocalized(@"library.start", @"Start"),VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.stop", @"Stop…"),VIMLocalized(@"menu.reset", @"Reset…")],*selectors=@[@"startAgain:",@"shutdown:",@"forceStop:",@"resetMachine:"];
-    NSArray *symbols=@[@"power",@"power.circle",@"stop.fill",@"arrow.counterclockwise"];
+    NSArray *titles=@[VIMLocalized(@"library.start", @"Start"),VIMLocalized(@"menu.suspend", @"Suspend"),VIMLocalized(@"menu.discard-saved-state", @"Discard Saved State…"),VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.stop", @"Stop…"),VIMLocalized(@"menu.reset", @"Reset…")],*selectors=@[@"startAgain:",@"suspendMachine:",@"discardSavedState:",@"shutdown:",@"forceStop:",@"resetMachine:"];
+    NSArray *symbols=@[@"power",@"pause.circle",@"trash",@"power.circle",@"stop.fill",@"arrow.counterclockwise"];
+    BOOL suspendResume=VIMSuspendResumeEnabled();
     for(NSUInteger i=0;i<titles.count;i++) {
-        if(i==1||i==2)[actions addItem:NSMenuItem.separatorItem];
+        if(!suspendResume&&[@[@"suspendMachine:",@"discardSavedState:"] containsObject:selectors[i]])continue;
+        if([@[@"suspendMachine:",@"shutdown:",@"forceStop:"] containsObject:selectors[i]])[actions addItem:NSMenuItem.separatorItem];
         NSMenuItem *item=[self add:titles[i] action:NSSelectorFromString(selectors[i]) key:@"" to:actions target:session];item.image=VIMSystemSymbolImage(symbols[i],titles[i]);item.enabled=session!=nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
@@ -152,9 +169,15 @@
     [actions addItem:NSMenuItem.separatorItem];
     NSMenuItem *apps=[self add:VIMLocalized(@"menu.download-apps", @"Download Apps…") action:@selector(downloadApps:) key:@"" to:actions target:session];
     apps.image=VIMAppsSymbolImage();apps.enabled=session!=nil;
-    [actions addItem:NSMenuItem.separatorItem];NSMenuItem *configure=[self add:VIMLocalized(@"library.configure", @"Configure…") action:@selector(configureMachine:) key:@"" to:actions target:session];configure.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];configure.enabled=session!=nil;
+    [actions addItem:NSMenuItem.separatorItem];
+    NSMenuItem *snapshots=nil;
+    if(VIMSnapshotsEnabled()) {
+        snapshots=[self add:VIMLocalized(@"menu.snapshots", @"Snapshots…") action:@selector(showSnapshots:) key:@"" to:actions target:session];
+        snapshots.image=[NSImage imageWithSystemSymbolName:@"clock.arrow.circlepath" accessibilityDescription:nil];snapshots.enabled=session!=nil;
+    }
+    NSMenuItem *configure=[self add:VIMLocalized(@"library.configure", @"Configure…") action:@selector(configureMachine:) key:@"" to:actions target:session];configure.image=[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:nil];configure.enabled=session!=nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-    if(@available(macOS 27.0,*)){configure.preferredImageVisibility=NSMenuItemImageVisibilityVisible;apps.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
+    if(@available(macOS 27.0,*)){configure.preferredImageVisibility=NSMenuItemImageVisibilityVisible;snapshots.preferredImageVisibility=NSMenuItemImageVisibilityVisible;apps.preferredImageVisibility=NSMenuItemImageVisibilityVisible;}
 #endif
     for(NSString *name in @[@"Network",@"Sound Output",@"Microphone",@"Camera",@"CD/DVD",@"USB",@"Sharing",@"Keyboard"]) {
         NSMenuItem *item=[devices addItemWithTitle:VIMLocalizedLabel(name) action:nil keyEquivalent:@""];

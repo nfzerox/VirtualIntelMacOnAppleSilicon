@@ -373,9 +373,6 @@ GLI_EXPORT CGLError gliQueryRendererInfo(struct GLIRenderer **out,unsigned mask)
 #else
     r->data[17]=(uint32_t)properties.video_mb;r->data[19]=(uint32_t)properties.texture_mb;
 #endif
-#if VIM_GLI_DISPATCH_COUNT == 757 && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ != 1040
-    r->data[11]=(uint32_t)properties.video_mb;r->data[12]=(uint32_t)properties.texture_mb;
-#endif
     if(software){
         struct GLIRenderer *sw=hardware?calloc(1,sizeof(*sw)):r;if(!sw){free(r);return kCGLBadAlloc;}
         *sw=*r;sw->data[0]=VIM_SOFTWARE_RENDERER_ID;sw->data[1]=__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__==1040?0x65d:0x000626dd;
@@ -447,9 +444,7 @@ GLI_EXPORT CGLError gliCreateContext(GLIContext *out,const struct GLIPixelFormat
     v->native_renderer_screens=p->next?2:1;
     v->native_renderer_kinds=software?1:p->next?2:0;
     if(software){
-#if VIM_GLI_DISPATCH_COUNT == 975
         VIMRequireFrontPublication(ctx->rend);
-#endif
         struct VIMSavedBinding previous=VIMSaveGLI(ctx->rend);struct DGNativeRendererInfo info={0};
         int selected=VIMBindGLI(ctx->rend)&&DGSelectNativeRenderer(1,&info)==1;
         if(selected)v->native_renderer_kind=1;
@@ -520,11 +515,34 @@ GLI_EXPORT CGLError gliGetInteger(GLIContext c,unsigned key,GLint *value)
     case kCGLCESwapRectangle:*value=v->swap_rectangle_enabled;break;
 #endif
     /* Native 14F27 CGLGetShareGroup asks the engine for a gfxSharedState*
-     * with selector0x3a2, then returns the output without checking CGLError.
-     * Our process-local GL object group is NOT a native OpenCL share group.
-     * Publish no such group rather than leave a stack pointer uninitialized
-     * or expose a VIMShareGroup to libGFXShared's incompatible lock layout. */
-    case 0x3a2: { uintptr_t no_native_group=0;memcpy(value,&no_native_group,sizeof(no_native_group));break; }
+     * with selector 0x3a2, then returns the output without checking CGLError.
+     * When PassthroughOpenCL is loaded in this process, publish a VIM CL
+     * share-group handle backed by the real host CGLShareGroupObj token so
+     * cl_APPLE_gl_sharing operates zero-copy on host GPU surfaces. When
+     * PassthroughOpenCL is absent, return NULL so stock libGFXShared never
+     * touches an incompatible layout. */
+    case 0x3a2: {
+        uintptr_t group_ptr=0;
+        if(!getenv("VIM_GL_DISABLE_CL_SHARING") && v->group && v->backend) {
+            void (*reg_cl_sg)(void *,uint64_t)=(void (*)(void *,uint64_t))dlsym(RTLD_DEFAULT,"VIMOpenCLRegisterGLShareGroup");
+            if(reg_cl_sg) {
+                pthread_mutex_lock(&v->group->lock);
+                if(!v->group->cl_sg_handle.host_token) {
+                    uint64_t tok=DGQueryCLShareGroupToken(v->backend);
+                    if(tok) {
+                        v->group->cl_sg_handle.magic=VIM_CL_SG_MAGIC;
+                        v->group->cl_sg_handle.host_token=tok;
+                        reg_cl_sg(&v->group->cl_sg_handle,tok);
+                    }
+                }
+                if(v->group->cl_sg_handle.host_token)
+                    group_ptr=(uintptr_t)&v->group->cl_sg_handle;
+                pthread_mutex_unlock(&v->group->lock);
+            }
+        }
+        memcpy(value,&group_ptr,sizeof(group_ptr));
+        break;
+    }
     case 0x7aa:memcpy(value,&v->client_storage,sizeof(uintptr_t));break;
     case 0x2bd:*value=v->plugin_policy;break;
     case kCGLCPSwapInterval:*value=v->swap_interval;break;
@@ -637,9 +655,7 @@ GLI_EXPORT CGLError gliAttachDrawableWithOptions(GLIContext c,unsigned type,cons
      * screen zero; do not assume the driver's original linked-list order. */
     unsigned kind=(v->native_renderer_kinds>>screen)&1;
     if(kind!=v->native_renderer_kind){
-#if VIM_GLI_DISPATCH_COUNT == 975
         VIMRequireFrontPublication(c);
-#endif
         struct VIMSavedBinding previous=VIMSaveGLI(c);struct DGNativeRendererInfo info={0};
         int selected=VIMBindGLI(c)&&DGSelectNativeRenderer(kind,&info)==1;
         if(selected){v->native_renderer_kind=kind;VIMInvalidateImportedDrawables(v);VIMInvalidateFramebufferAttachments(c);}

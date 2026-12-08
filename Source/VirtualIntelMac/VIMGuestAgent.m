@@ -173,7 +173,7 @@ static NSString *Output(NSDictionary *result) {
     // A physical 16550 FIFO is not a VirtIO bulk queue. Keep UART packets
     // bounded and acknowledged, rather than feeding half-megabyte JSON lines
     // through the period serial driver's receive watermarks in one burst.
-    NSUInteger count=MIN((NSUInteger)((self.preMetalGuest||self.recoveryTransport)?256:384*1024),data.length-offset);
+    NSUInteger count=MIN((NSUInteger)((self.preMetalGuest||self.recoveryTransport)?512:384*1024),data.length-offset);
     NSData *slice=[NSData dataWithBytesNoCopy:(void *)((const uint8_t *)data.bytes+offset)
                                      length:count freeWhenDone:NO];
     NSString *chunk=[slice base64EncodedStringWithOptions:0];

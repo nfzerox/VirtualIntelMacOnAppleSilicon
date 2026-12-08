@@ -359,24 +359,6 @@ NSData *VIMReadIntelAPFSJumpstart(NSURL *rawRecovery,NSError **error) {
     return nil;
 }
 
-BOOL VIMPublishConvertedAPFSPartition(NSURL *url,NSData *driver,NSError **error) {
-    BandImage image=OpenBundle(url);PartitionTable main,backup;
-    BOOL ok=ReadStagingGPT(&image,&main,&backup);
-    if(ok) {
-        uint8_t *entry=main.entries+128;
-        uint64_t start,end;
-        ok=APFSPartitionSectors(&main,&start,&end)&&[ReadAPFSDriver(&image,start,end) isEqualToData:driver];
-        if(ok) {
-            memcpy(entry,GPTTypeAPFS,sizeof(GPTTypeAPFS));
-            ok=WriteGPT(&image,&backup,main.entries)&&WriteGPT(&image,&main,main.entries);
-        }
-    }
-    if(image.fd>=0)close(image.fd);
-    if(!ok&&error)*error=[NSError errorWithDomain:@"VirtualIntelMac.APFSGPT" code:1 userInfo:@{
-        NSLocalizedDescriptionKey:@"The converted disk does not have the expected APFS partition and installer EFI driver."}];
-    return ok;
-}
-
 static BOOL CopyBandToRaw(int band,int raw,uint64_t start,uint64_t end,uint64_t bandStart,uint64_t origin,
                           uint8_t *buffer,size_t capacity) {
     while(start<end) {

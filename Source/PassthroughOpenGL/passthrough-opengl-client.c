@@ -125,6 +125,10 @@ struct DGContext {
     struct DGClientSurface *surfaces;
     struct DGCommonState common_state;
     int common_state_valid,common_state_blocked,error_observed_empty;
+    /* Tiger WindowServer only: glGetError is answered from the last synchronous
+     * native observation (see DGDeferredErrorProcess). host_error_unknown is
+     * set whenever a synchronous reply did not prove the native flags empty. */
+    int defer_error_queries,host_error_unknown;
     struct VIMSurfaceBackingLoan backing_loan;
     int backing_deferred,backing_future,backing_writer;
 };
@@ -148,6 +152,29 @@ static volatile int dg_packet_borrow_override=-1;
 // Same-boot transport comparison only; a debugger writes this integer without
 // invoking guest allocation or modifying the persisted launch environment.
 static volatile int dg_exchange_override=-1;
+/* Tiger's CGXGLAccelCompositeLayer_ checks glGetError after every layer. On
+ * Apple's engines that is a local read: validation runs in the guest CPU's GL
+ * engine. Here every native flag lives on the host, so each check was a full
+ * synchronous trap, ~3 ms of each Dock-magnification frame. For that one
+ * process, answer from the most recent synchronous reply's native
+ * observation instead. Any reply that did not prove the flags empty makes the
+ * next query a real round trip, so an error is reported once that observation
+ * happens (at the latest, the frame's own flush), never dropped. Every other
+ * process, and every other OS, keeps exact per-call queries. Debugger-only
+ * A/B: 0 disables. */
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 1040
+static volatile int dg_deferred_error_queries=1;
+#endif
+static int DGDeferredErrorProcess(void)
+{
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 1040
+    static int cached=-1;
+    if(cached<0){const char *name=getprogname();cached=name && !strcmp(name,"WindowServer");}
+    return cached && dg_deferred_error_queries;
+#else
+    return 0;
+#endif
+}
 // Same-boot diagnostic comparison; negotiation, not failure/replay, selects
 // the path. Both paths preserve the exact same ordered native exchange.
 static volatile int dg_exchange_trap_override=1;
@@ -584,7 +611,7 @@ static struct DGReply DGSubmit(struct DGContext *context,struct DGPacket *p,int 
             if(!failed){
                 memcpy(&reply,c->exchange_receive,sizeof(reply));
                 if(observe_errors && (reply.error&DG_REPLY_ERROR_EMPTY)){
-                    context->error_observed_empty=1;reply.error&=~DG_REPLY_ERROR_EMPTY;
+                    context->error_observed_empty=1;context->host_error_unknown=0;reply.error&=~DG_REPLY_ERROR_EMPTY;
                 }
                 failed=reply.bytes!=receiveBytes-sizeof(reply);
                 if(!failed && !(reply.error && (p->message.flags&DG_OUTPUT_ONLY)) && reply.bytes)
@@ -611,7 +638,7 @@ static struct DGReply DGSubmit(struct DGContext *context,struct DGPacket *p,int 
     if(!failed && sync && !exchange) {
         failed=DGConnectionTransfer(c,&reply,sizeof(reply),0) || reply.bytes!=((p->message.flags&DG_INPUT_ONLY)?0:p->message.bytes);
         if(!failed && observe_errors && (reply.error&DG_REPLY_ERROR_EMPTY)){
-            context->error_observed_empty=1;reply.error&=~DG_REPLY_ERROR_EMPTY;
+            context->error_observed_empty=1;context->host_error_unknown=0;reply.error&=~DG_REPLY_ERROR_EMPTY;
         }
         if(!failed && reply.error && (p->message.flags&DG_OUTPUT_ONLY)) {
             // Consume the failed response, but do not overwrite borrowed
@@ -620,6 +647,8 @@ static struct DGReply DGSubmit(struct DGContext *context,struct DGPacket *p,int 
         } else if(!failed)failed=DGConnectionTransfer(c,p->data,reply.bytes,0);
         if(!failed && !reply.error) p->valid_reply=1;
     }
+    // A synchronous reply without the empty witness leaves the native flags unknown.
+    if(sync && context && !context->error_observed_empty)context->host_error_unknown=1;
     if(failed) { c->dead=1;context->error=GL_INVALID_OPERATION;context->error_observed_empty=0; }
     else if(reply.error) context->error=reply.error;
     if(!failed && p->valid_reply && location_operation==DG_LOCATION_CREATE)
@@ -1245,6 +1274,7 @@ GLenum glGetError(void)
     /* Valid only until the next packet/queued operation. The host observed
      * its native error flags after the preceding synchronous command. */
     if(c->error_observed_empty && !c->connection->dead)return GL_NO_ERROR;
+    if(c->defer_error_queries && !c->host_error_unknown && !c->connection->dead)return GL_NO_ERROR;
     if(dg_error_state_prefetch && dg_common_state_reuse && dg_common_neutral_reuse &&
        (c->profile==0x1000 || (c->connection->features&DG_FEATURE_CORE_COMMON_STATE)) && !c->common_state_blocked &&
        c->common_state_valid!=(c->profile==0x1000?DG_COMMON_ALL:DG_COMMON_CORE) &&
@@ -1416,6 +1446,7 @@ void *DGCreateContext(const int *attrs,void *shared)
 {
     struct DGContext *share=shared,*c=calloc(1,sizeof(*c));if(!c) return NULL;
     c->alignment[0]=c->alignment[1]=4;c->profile=0x1000;
+    c->defer_error_queries=DGDeferredErrorProcess();c->host_error_unknown=1;
     if(share) { c->connection=share->connection;__sync_add_and_fetch(&c->connection->refs,1); }
     else {
         c->connection=calloc(1,sizeof(*c->connection));if(!c->connection) { free(c);return NULL; }
@@ -2157,13 +2188,16 @@ int DGImportIOSurfaceTextureFormat(unsigned internal,unsigned format,unsigned ty
     }
     if(!(c->connection->capabilities&DG_CAP_IOSURFACE_TEXTURE))return -1;
     unsigned element_bytes=DGIOSurfaceTransferBytes(internal,format,type);
-    // Older executors know single-channel luminance but not red sampling.
-    // Keep their ordinary GL upload fallback instead of sending a new format.
-    if(internal==0x8229 && !(c->connection->features&DG_FEATURE_IOSURFACE_RED8))return -1;
-    if(internal!=0x8229 && element_bytes==1 && !(c->connection->capabilities&DG_CAP_IOSURFACE_LUMINANCE8)){
+    // Older executors know single-channel luminance but not red/rg/16-bit/unsized aliases.
+    // Keep their ordinary GL upload fallback instead of sending a newer format.
+    if((internal==0x1903||internal==0x8229) && !(c->connection->features&DG_FEATURE_IOSURFACE_RED8))return -1;
+    if((internal==GL_LUMINANCE||internal==GL_LUMINANCE_ALPHA||internal==0x1903||
+        internal==0x8227||internal==0x822b||internal==0x822a||internal==0x822c) &&
+       !(c->connection->features3&DG_FEATURE3_VIDEO_IOSURFACE))return -1;
+    if(internal!=0x8229 && internal!=0x1903 && element_bytes==1 && !(c->connection->capabilities&DG_CAP_IOSURFACE_LUMINANCE8)){
         c->error=GL_INVALID_OPERATION;return 0;
     }
-    if(!packed && element_bytes==2 && !(c->connection->capabilities&DG_CAP_IOSURFACE_LUMINANCE_ALPHA8)){
+    if(!packed && internal!=0x8227 && internal!=0x822b && internal!=0x822a && element_bytes==2 && !(c->connection->capabilities&DG_CAP_IOSURFACE_LUMINANCE_ALPHA8)){
         c->error=GL_INVALID_OPERATION;return 0;
     }
     if(element_bytes>4 && !(c->connection->capabilities&DG_CAP_IOSURFACE_FLOAT))return -1;
@@ -2191,7 +2225,33 @@ int DGImportIOSurfaceTextureFormat(unsigned internal,unsigned format,unsigned ty
 int DGImportIOSurfaceTexture(unsigned internal,int width,int height,const void *pixels,size_t stride)
 {
     return DGImportIOSurfaceTextureFormat(internal,DGIOSurfaceInternalGLFormat(internal),
-        DGIOSurfaceGLType(DGIOSurfaceElementBytes(internal)),width,height,pixels,stride);
+        DGIOSurfaceInternalGLType(internal),width,height,pixels,stride);
+}
+uint64_t DGQueryCLShareGroupToken(void *opaque_context)
+{
+    struct DGContext *c=(struct DGContext *)opaque_context;
+    if(!c || !(c->connection->features3&DG_FEATURE3_CL_SHAREGROUP))return 0;
+    struct DGPacket p=DGPacketNew(c,DG_CL_SHAREGROUP_TOKEN);
+    struct DGReply r=DGSubmit(c,&p,1);
+    uint64_t tok=(p.valid_reply && !r.error)?r.result:0;
+    DGPacketFree(&p);
+    return tok;
+}
+int DGImportVideoIOSurface(uint64_t token,GLenum target,GLenum internal,GLsizei width,GLsizei height,
+    GLenum format,GLenum type,GLuint plane)
+{
+    struct DGContext *c=dg_current;
+    if(!c || !(c->connection->features3&DG_FEATURE3_VIDEO_IOSURFACE) || !token ||
+       target!=GL_TEXTURE_RECTANGLE_ARB || width<1 || height<1 || width>8192 || height>8192 || plane>3)
+        return 0;
+    struct DGPacket p=DGPacketNew(c,DG_IMPORT_VIDEO_IOSURFACE);
+    p.message.args[0]=token;p.message.args[1]=target;p.message.args[2]=internal;
+    p.message.args[3]=(uint64_t)width;p.message.args[4]=(uint64_t)height;
+    p.message.args[5]=format;p.message.args[6]=type;p.message.args[7]=plane;
+    struct DGReply r=DGSubmit(c,&p,1);
+    int ok=p.valid_reply && !r.error && r.result==1;
+    DGPacketFree(&p);
+    return ok;
 }
 int DGImportDrawable(const void *pixels,int width,int height,size_t stride,int top_down)
 {

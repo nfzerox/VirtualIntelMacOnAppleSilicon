@@ -31,6 +31,7 @@
 #include "PVGCompletionSite.h"
 #include "PVGShaderCache.h"
 #include "../PVGTextureViewSwizzle.h"
+#include "../PVGOpenGLProbe/PVGTiledBackingCompat.h"
 
 #ifndef PVG_FORCE_DISPLAY_SURFACE_SYNC
 #define PVG_FORCE_DISPLAY_SURFACE_SYNC 0
@@ -1726,11 +1727,43 @@ static id pvgMojaveResourceInit(id self, SEL selector, id device,
 }
 #endif
 
+static void pvgLoadHardwareVideoPlugin(void) {
+    const char *disable = getenv("VIM_PASSTHROUGH_VIDEO_DISABLE");
+    if (disable && strcmp(disable, "1") == 0) return;
+    const char *prog = getprogname();
+    if (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "loginwindow") == 0)) return;
+    if (dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo") == NULL) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Dl_info info;
+        if (dladdr((const void *)&pvgLoadHardwareVideoPlugin, &info) && info.dli_fname) {
+            char sibling[PATH_MAX];
+            strlcpy(sibling, info.dli_fname, sizeof(sibling));
+            char *slash = strrchr(sibling, '/');
+            if (slash) {
+                strlcpy(slash + 1, "VIMHardwareVideo.dylib",
+                        sizeof(sibling) - (size_t)(slash + 1 - sibling));
+                if (dlopen(sibling, RTLD_LAZY | RTLD_LOCAL)) return;
+            }
+        }
+        (void)dlopen("/Library/Video/Plug-Ins/VIMHardwareVideo.bundle/Contents/MacOS/VIMHardwareVideo",
+                     RTLD_LAZY | RTLD_LOCAL);
+    });
+}
+
 __attribute__((constructor)) static void installPVGResourceABIAdapter(void) {
+    pvgEnableSkyLightClientStorage();
     (void)pvgInstallIOAccelDisplayCompletionABIRepair();
     pvgInstallIOAccelCreateTrace();
     pvgCompilerTrace("constructor");
     PVGInstallMetalCompatPipelineHooks();
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 101500
+    // Catalina lacks the VideoToolbox framework shim, so MetalSerializer loads
+    // VIMHardwareVideo.dylib on Metal init. Mojave already loads the bundle via
+    // VideoToolbox; loading a second copy from MetalSerializer recurses into
+    // VideoToolboS's pthread_once and aborts with _os_once_gate_recursive_abort.
+    pvgLoadHardwareVideoPlugin();
+#endif
 
     // MetalSerializer can be preloaded before the first resource object is
     // constructed.  Resource translation is then simply unavailable for that

@@ -9,6 +9,34 @@ int DGSupportsRAMScatterReads(void)
 { return DGSupportsScatterReads() && dg_current->connection->ram_scatter_supported; }
 int DGSupportsMaskedScatterReads(void)
 { return DGSupportsRAMScatterReads() && dg_current->connection->masked_scatter_supported; }
+static int DGSubmitReadCommandLocked(struct DGConnection *connection,const struct DGMessage *command,struct DGReply *reply)
+{
+    if(connection->dead)return 1;
+    size_t exchange_limit=connection->large_exchange_supported && dg_large_exchange_override && dg_exchange_trap_override ?
+        VIM_GL_LARGE_EXCHANGE_LIMIT:VIM_GL_EXCHANGE_LIMIT;
+    if(connection->device && connection->exchange_supported && dg_exchange_override!=0 &&
+       sizeof(*command)<=exchange_limit-sizeof(struct VIMGLExchange) && sizeof(*reply)<=VIM_GL_EXCHANGE_LIMIT){
+        size_t limit=exchange_limit-sizeof(struct VIMGLExchange);
+        if(connection->used>limit-sizeof(*command) && DGDrain(connection))return 1;
+        struct VIMGLExchange header={1,(uint32_t)(connection->used+sizeof(*command)),(uint32_t)sizeof(*reply),0};
+        memcpy(connection->exchange_send,&header,sizeof(header));
+        unsigned char *data=connection->exchange_send+sizeof(header);
+        if(connection->used)memcpy(data,connection->batch,connection->used);
+        memcpy(data+connection->used,command,sizeof(*command));
+        connection->used=0;connection->scalar_start=0;connection->scalar_compact=0;
+        size_t received=sizeof(*reply);
+        IOReturn error=connection->exchange_trap_supported && dg_exchange_trap_override ?
+            IOConnectTrap4(connection->device,VIM_GL_EXCHANGE_TRAP,(uintptr_t)connection->exchange_send,
+                sizeof(header)+header.send_bytes,(uintptr_t)connection->exchange_receive,received) :
+            IOConnectCallStructMethod(connection->device,kIOVM2DDirectGLExchange,connection->exchange_send,
+                sizeof(header)+header.send_bytes,connection->exchange_receive,&received);
+        if(error || received!=sizeof(*reply))return 1;
+        memcpy(reply,connection->exchange_receive,sizeof(*reply));
+        return 0;
+    }
+    return DGDrain(connection) || DGConnectionTransfer(connection,(void *)command,sizeof(*command),1) ||
+        DGConnectionTransfer(connection,reply,sizeof(*reply),0);
+}
 static int DGReadMessagePrepared(const void *prepare,size_t size,const struct DGMessage *command,int require_result)
 {
     struct DGContext *c=dg_current;
@@ -37,8 +65,7 @@ static int DGReadMessagePrepared(const void *prepare,size_t size,const struct DG
     }
     uint32_t token=result.token;
     struct DGReply reply={0};
-    int failed=connection->dead || DGDrain(connection) || DGConnectionTransfer(connection,(void *)command,sizeof(*command),1) ||
-        DGConnectionTransfer(connection,&reply,sizeof(reply),0) || reply.bytes!=bytes;
+    int failed=DGSubmitReadCommandLocked(connection,command,&reply) || reply.bytes!=bytes;
     if(timing)submitted=mach_absolute_time();
     if(!failed && (reply.error || (require_result && reply.result!=1)))
         failed=DGDiscardReply(connection,reply.bytes);
@@ -66,6 +93,77 @@ static int DGReadMessagePrepared(const void *prepare,size_t size,const struct DG
     if(failed) { connection->dead=1;c->error=GL_INVALID_OPERATION; }
     else if(reply.error)c->error=reply.error;
     pthread_mutex_unlock(&connection->lock);return !failed && !reply.error && (!require_result || reply.result==1);
+}
+/* Persistent prepared scatter handle for retained IOSurface backing buffers
+ * on the multi-slot headless Mojave transport. Eliminates per-frame XNU page
+ * wiring/walking/unwiring on swapchain IOSurfaces while remaining 100% bounded
+ * and automatically reclaimed on texture release or client close. */
+uint32_t DGPreparePersistentReadRows(void *pixels,size_t stride,unsigned width,unsigned height,unsigned element_bytes)
+{
+    struct DGContext *c=dg_current;
+    if(!c || !pixels || !width || !height || !element_bytes || !c->connection->device ||
+       !c->connection->headless || !c->connection->ram_scatter_supported ||
+       !(c->connection->capabilities&DG_CAP_IOSURFACE_ROWS))return 0;
+    uint64_t row=(uint64_t)width*element_bytes,bytes=row*height;
+    if(height>VIM_GL_RAM_SCATTER_MAX_ROWS || bytes>DG_MAX_BYTES ||
+       (height>1 && stride>(SIZE_MAX-row)/(height-1)))return 0;
+    size_t span=(height-1)*stride+(size_t)row;
+    if(span>VIM_GL_SCATTER_MAX_BYTES || (uintptr_t)pixels>UINTPTR_MAX-span)return 0;
+    struct { struct VIMGLScatterRequest header;struct VIMGLScatterRows rows; } prepare={
+        {0,height,0,(uint32_t)bytes},{(uintptr_t)pixels,stride,(uint32_t)row,0}};
+    struct DGConnection *connection=c->connection;
+    pthread_mutex_lock(&connection->lock);
+    uint32_t token=0;
+    if(!connection->dead){
+        struct VIMGLScatterResult result={0};size_t outsize=sizeof(result);
+        IOReturn error=IOConnectCallStructMethod(connection->device,kIOVM2DDirectGLScatter,&prepare,sizeof(prepare),&result,&outsize);
+        if(!error && outsize==sizeof(result) && !result.count && result.token)token=result.token;
+    }
+    pthread_mutex_unlock(&connection->lock);
+    return token;
+}
+void DGReleasePersistentReadToken(void *opaque_context,uint32_t token)
+{
+    struct DGContext *c=(struct DGContext *)opaque_context;
+    if(!c || !token)return;
+    struct DGConnection *connection=c->connection;
+    if(!connection || !connection->device)return;
+    pthread_mutex_lock(&connection->lock);
+    if(!connection->dead){
+        struct VIMGLScatterRequest release={2,0,token,0};
+        struct VIMGLScatterResult result={0};size_t outsize=sizeof(result);
+        IOConnectCallStructMethod(connection->device,kIOVM2DDirectGLScatter,&release,sizeof(release),&result,&outsize);
+    }
+    pthread_mutex_unlock(&connection->lock);
+}
+int DGReadIOSurfaceRowsWithToken(GLuint texture,uint64_t serial,unsigned width,unsigned height,
+    unsigned element_bytes,uint32_t token)
+{
+    struct DGContext *c=dg_current;
+    if(!c || !token || !width || !height || !element_bytes)return -1;
+    uint64_t row=(uint64_t)width*element_bytes,bytes=row*height;
+    if(bytes>DG_MAX_BYTES)return -1;
+    struct DGMessage command={0};command.op=DG_READ_IOSURFACE_TEXTURE;command.context=c->id;
+    command.flags=DG_REPLY|DG_OUTPUT_ONLY;command.bytes=(uint32_t)bytes;
+    command.args[0]=texture;command.args[1]=serial;command.args[2]=width;command.args[3]=height;
+    command.args[4]=row;command.args[5]=1;command.args[6]=element_bytes==4?0:element_bytes;
+    struct DGConnection *connection=c->connection;
+    pthread_mutex_lock(&connection->lock);
+    struct DGReply reply={0};
+    int failed=DGSubmitReadCommandLocked(connection,&command,&reply) || reply.bytes!=bytes;
+    if(!failed && (reply.error || reply.result!=1))
+        failed=DGDiscardReply(connection,reply.bytes);
+    else if(!failed){
+        struct VIMGLScatterRequest receive={1,0,token,(uint32_t)bytes};
+        struct VIMGLScatterResult result={0};size_t outsize=sizeof(result);
+        IOReturn error=IOConnectCallStructMethod(connection->device,kIOVM2DDirectGLScatter,&receive,sizeof(receive),&result,&outsize);
+        failed=error || outsize!=sizeof(result) || result.count!=(int32_t)bytes || result.token!=token;
+        if(!failed)connection->direct_read_bytes+=bytes;
+    }
+    if(failed){connection->dead=1;c->error=GL_INVALID_OPERATION;}
+    else if(reply.error)c->error=reply.error;
+    pthread_mutex_unlock(&connection->lock);
+    return !failed && !reply.error && reply.result==1;
 }
 static int DGReadDrawableRectPrepared(const void *prepare,size_t size,int x,int y,int width,int height)
 {

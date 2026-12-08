@@ -2,6 +2,7 @@
 // operation with one unmasked, or one pending, goes to TCG before it starts (see x87_op), since only TCG raises #MF. So
 // each response below is the SDM's masked one, and all state is in EngineCtx.
 #include "x87_helper_profile.h"
+#include "x87_trig.h"
 typedef unsigned __int128 u128;
 typedef int32_t i32;
 
@@ -977,7 +978,9 @@ static void bcd_store(F a, u64 *lo, u64 *hi) {
 }
 
 // One operation. The literal after the svc gives the opcode and rip; EL0 has moved any memory operand.
-static void x87_op(void) {
+// One operation at c->elr. True when it was a register form whose emitted code is the svc alone, so a following
+// x87 svc may run in this same exception (see x87_op).
+static bool x87_one(void) {
     u32 lit0 = *(u32 *)c->elr, op = lit0 & 0xFFFF;
     u64 rip = *(u64 *)(c->elr + 4);
     engine_profile_x87_helper(c,op);
@@ -985,17 +988,17 @@ static void x87_op(void) {
         if ((c->cr0 & 0xA) == 0xA) {
             c->stat_nm++;
             deliver(7, 0, false, rip, false);
-            return;
+            return false;
         }
         if (c->fsw & FE_ES)
             fp_cannot(rip, op, FB_X87, 16);
         c->elr += 12;
-        return;
+        return false;
     }
     if (c->cr0 & 0xC) { // TS or EM
         c->stat_nm++;
         deliver(7, 0, false, rip, false);
-        return;
+        return false;
     }
     u32 esc = op >> 8 & 7, m = op & 0xFF, reg = m >> 3 & 7, rm = m & 7;
     bool mem = m < 0xC0;
@@ -1283,6 +1286,18 @@ static void x87_op(void) {
                         st_set(s, 0, f_indef());
                     } else
                         st_set(s, 0, f_scale(a, st_get(s, 1)));
+                } else if (m == 0xFE || m == 0xFF) { // fsin, fcos
+                    // Ordinary arguments only (see x87_trig.h); the rest, an empty ST0 among them, are TCG's as before.
+                    // The result is rounded to 64 bits under RC: PC does not apply to transcendentals.
+                    trig_u128 mag;
+                    bool neg;
+                    if (e0 || f_isdenorm(a) || f_unsupported(a) || f_exp(a) == EXPMAX || f_iszero(a) ||
+                        !x87_trig_q127(a.m, (i32)f_exp(a) - BIAS, m == 0xFF, &mag, &neg))
+                        fp_cannot(rip, op, FB_X87, 20);
+                    if (m == 0xFE && f_sign(a)) // sin is odd, cos even
+                        neg = !neg;
+                    st.fsw &= ~(u32)FC2; // in range
+                    st_set(s, 0, norm_round(neg, BIAS, mag, 64));
                 }
                 break;
             case 2:
@@ -1383,6 +1398,20 @@ static void x87_op(void) {
         c->fp_tags = (u8)st.tags;
         c->fsw = (u16)st.fsw;
     }
+    return !mem && op != 0xDFE0;
+}
+
+// Back-to-back x87 register forms are emitted as consecutive svc + literal groups with nothing between them. Run
+// them in one exception: libm's floor is eight in a row, each otherwise a full EL0 -> EL1 round trip. Each keeps its
+// own rip literal and commits before the next, so a fault or a fallback is exactly where it would have been. Memory
+// forms (EL0 moves the operand) and fnstsw ax (EL0 writes ax after) end the run.
+static void x87_op(void) {
+    while (x87_one()) {
+        const u32 *next = (const u32 *)c->elr;
+        if (next[0] != (0xD4000001u | (u32)SVC_X87 << 5) || (next[1] & 0xFF) < 0xC0 || (next[1] & 0xFFFF) == 0xFFFF)
+            break;
+        c->elr += 4;
+    }
 }
 
 // fxsave and fxrstor, in 64-bit (REX.W, x22 set) or 32-bit format. Leaves bytes 416 up alone, as the CPU does: software
@@ -1434,8 +1463,8 @@ static void do_fx(bool save) {
         x86_gp0();
         return;
     }
-    if ((mx & 0x1F80) != 0x1F80) // unmasked SSE exceptions cannot trap here
-        stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 14, mx, 0);
+    if (!c->hybrid && (mx & 0x1F80) != 0x1F80) // unmasked SSE exceptions cannot trap here
+        stop(STOP_UNSUPPORTED, here, 14, mx, 0);
     u32 sw = get16(area + 2);
     c->fcw = (u16)get16(area);
     c->fsw = (u16)(sw & ~0x3800u);
@@ -1459,4 +1488,185 @@ static void do_fx(bool save) {
     }
     mon_fp_restore(area + 160);
     mxcsr_apply(mx);
+}
+
+static inline void put64(u8 *p, u64 v) { put32(p, (u32)v); put32(p + 4, (u32)(v >> 32)); }
+static inline u64 get64(const u8 *p) { return (u64)get32(p) | (u64)get32(p + 4) << 32; }
+
+// xsave / xsaveopt / xrstor for x87 (bit 0), SSE (bit 1), and AVX YMM_Hi128 (bit 2).
+static void do_xsave(bool save) {
+    u8 *area = me->fx_area;
+    u64 va = c->x[R_S0];
+    bool wide = c->x[R_S2];
+    if (c->cr0 & 0xC) {
+        c->stat_nm++;
+        deliver(7, 0, false, rip_here(c->elr - 4), false);
+        return;
+    }
+    if (!(c->cr4 & (1ULL << 18))) { // CR4.OSXSAVE required
+        deliver(6, 0, false, rip_here(c->elr - 4), false);
+        return;
+    }
+    if (c->hybrid && (!(c->cr4 & 0x200) || (c->efer & (1ULL << 14))))
+        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, 0, 0);
+    u64 mask = (u64)(u32)c->x[2] << 32 | (u32)c->x[0];
+    u64 rfbm = mask & c->xcr0;
+    if (rfbm & ~7ULL)
+        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, rfbm, 0);
+    u32 uflag = c->cpl == 3 ? 4 : 0;
+    // Fast single-page path: 832-byte XSAVE/XRSTOR buffer fits within one 4 KB page -> 1 walk instead of up to 10.
+    u8 *direct = 0;
+    if ((va & 0xfff) + 832 <= 4096) {
+        Walk w = x86_walk(c->cr3, va, uflag | (save ? 2u : 0u), true);
+        if (w.ok && is_ram(w.gpa) && (!save || !c->hybrid || !(page_info[w.gpa >> 12] & (PI_CODE | PI_PT))))
+            direct = (u8 *)RAM(w.gpa);
+    }
+    if (save) {
+        u8 hdr[64];
+        if (direct) {
+            memcpy(hdr, direct + 512, 8);
+        } else if (!guest_read(va + 512, hdr, 8, uflag))
+            stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 512, 0);
+        u64 xstate_bv = (get64(hdr) & ~rfbm) | (rfbm & 7ULL);
+        if (rfbm & 7ULL) {
+            u8 *dst = direct ? direct : area;
+            if ((rfbm & 3ULL) != 3ULL) {
+                if (!direct && !guest_read(va, area, 416, uflag))
+                    stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
+            }
+            if (rfbm & 1ULL) {
+                put16(dst, c->fcw);
+                put16(dst + 2, c->fsw | (u32)(c->fp_top & 7) << 11);
+                dst[4] = c->fp_tags;
+                dst[5] = 0;
+                put16(dst + 6, c->fop);
+                put32(dst + 8, (u32)c->fip);
+                put32(dst + 16, (u32)c->fdp);
+                if (wide) {
+                    put32(dst + 12, (u32)(c->fip >> 32));
+                    put32(dst + 20, (u32)(c->fdp >> 32));
+                } else {
+                    put16(dst + 12, c->fcs);
+                    put16(dst + 14, 0);
+                    put16(dst + 20, c->fds);
+                    put16(dst + 22, 0);
+                }
+                for (u32 i = 0; i < 8; i++) {
+                    u32 p = (c->fp_top + i) & 7;
+                    u8 *r = dst + 32 + i * 16;
+                    put32(r, (u32)c->mm[p]);
+                    put32(r + 4, (u32)(c->mm[p] >> 32));
+                    put16(r + 8, c->fp_exp[p]);
+                    memset(r + 10, 0, 6);
+                }
+            }
+            if (rfbm & 6ULL) {
+                put32(dst + 24, mxcsr_read());
+                put32(dst + 28, 0xFFFF);
+            }
+            if (rfbm & 2ULL)
+                mon_fp_save(dst + 160);
+            if (!direct && !fp_area_write(va, area, 416))
+                stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
+        }
+        if (direct) {
+            memset(direct + 512, 0, 64);
+            put64(direct + 512, xstate_bv);
+            if (rfbm & 4ULL)
+                memcpy(direct + 576, c->ymm_hi, 256);
+        } else {
+            memset(hdr, 0, 64);
+            put64(hdr, xstate_bv);
+            if (!fp_area_write(va + 512, hdr, 64))
+                stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 512, 0);
+            if (rfbm & 4ULL) {
+                if (!fp_area_write(va + 576, c->ymm_hi, 256))
+                    stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 576, 0);
+            }
+        }
+        return;
+    }
+    // XRSTOR
+    u8 *src = direct ? direct : area;
+    if (!direct && !guest_read(va + 512, area + 512, 64, uflag))
+        stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 512, 0);
+    u64 xstate_bv = get64(src + 512);
+    u64 xcomp_bv = get64(src + 520);
+    if (xcomp_bv != 0 || (xstate_bv & ~c->xcr0) != 0)
+        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, xstate_bv, 0);
+    const u64 *rsv = (const u64 *)(src + 528);
+    if ((rsv[0] | rsv[1] | rsv[2] | rsv[3] | rsv[4] | rsv[5]) != 0) {
+        for (u32 i = 528; i < 576; i++)
+            if (src[i] != 0)
+                stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_FX, i, 0);
+    }
+    u64 to_restore = rfbm & xstate_bv;
+    u64 to_init = rfbm & ~xstate_bv;
+    u32 mx = 0x1F80;
+    if ((to_restore & 3ULL) || (rfbm & 6ULL)) {
+        if (!direct && !guest_read(va, area, 416, uflag))
+            stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
+        if (rfbm & 6ULL) {
+            mx = get32(src + 24);
+            if (mx & 0xFFFF0000u) {
+                x86_gp0();
+                return;
+            }
+            if (!c->hybrid && (mx & 0x1F80) != 0x1F80)
+                stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 14, mx, 0);
+        }
+    }
+    if (to_restore & 4ULL) {
+        if (!direct && !guest_read(va + 576, area + 576, 256, uflag))
+            stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va + 576, 0);
+    }
+    // Commit all state now that every guest read has succeeded.
+    if (to_restore & 1ULL) {
+        u32 sw = get16(src + 2);
+        c->fcw = (u16)get16(src);
+        c->fsw = (u16)(sw & ~0x3800u);
+        c->fp_top = sw >> 11 & 7;
+        c->fp_tags = src[4];
+        c->fop = get16(src + 6) & 0x7FF;
+        c->fip = get32(src + 8);
+        c->fdp = get32(src + 16);
+        if (wide) {
+            c->fip |= (u64)get32(src + 12) << 32;
+            c->fdp |= (u64)get32(src + 20) << 32;
+        } else {
+            c->fcs = (u16)get16(src + 12);
+            c->fds = (u16)get16(src + 20);
+        }
+        for (u32 i = 0; i < 8; i++) {
+            u32 p = (c->fp_top + i) & 7;
+            const u8 *r = src + 32 + i * 16;
+            c->mm[p] = get32(r) | (u64)get32(r + 4) << 32;
+            c->fp_exp[p] = (u16)get16(r + 8);
+        }
+    } else if (to_init & 1ULL) {
+        c->fcw = 0x037F;
+        c->fsw = 0;
+        c->fp_top = 0;
+        c->fp_tags = 0;
+        c->fop = 0;
+        c->fip = 0;
+        c->fdp = 0;
+        c->fcs = 0;
+        c->fds = 0;
+        memset(c->mm, 0, sizeof(c->mm));
+        memset(c->fp_exp, 0, sizeof(c->fp_exp));
+    }
+    if (to_restore & 2ULL) {
+        mon_fp_restore(src + 160);
+    } else if (to_init & 2ULL) {
+        memset(area + 160, 0, 256);
+        mon_fp_restore(area + 160);
+    }
+    if (rfbm & 6ULL)
+        mxcsr_apply(mx);
+    if (to_restore & 4ULL) {
+        memcpy(c->ymm_hi, src + 576, 256);
+    } else if (to_init & 4ULL) {
+        memset(c->ymm_hi, 0, 256);
+    }
 }

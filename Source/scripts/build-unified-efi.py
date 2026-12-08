@@ -159,6 +159,20 @@ def build(firmware, selector, output):
     for guest in EARLY_XHCI_PROFILES:
         profiles[guest]['config.plist'] = early_xhci_config(profiles[guest]['config.plist'])
     profiles['lion']['config.plist'] = lion_namecache_config(profiles['lion']['config.plist'])
+    # Ensure every OS profile loads VIMBootPolicy.efi so custom boot arguments
+    # work uniformly across Tiger through Tahoe (pre-Metal profiles have no
+    # boot-policy fw_cfg item and only apply user-supplied boot-args).
+    boot_policy_efi = profiles['mojave'].get('Drivers/VIMBootPolicy.efi')
+    if boot_policy_efi:
+        for guest, entries in profiles.items():
+            if 'Drivers/VIMBootPolicy.efi' not in entries:
+                entries['Drivers/VIMBootPolicy.efi'] = boot_policy_efi
+                cfg = plistlib.loads(entries['config.plist'])
+                drivers = cfg['UEFI']['Drivers']
+                if not any((d.get('Path') if isinstance(d, dict) else d) == 'VIMBootPolicy.efi' for d in drivers):
+                    drivers.append({'Arguments': '', 'Comment': 'Virtual Intel Mac runtime boot policy',
+                                    'Enabled': True, 'LoadEarly': False, 'Path': 'VIMBootPolicy.efi'})
+                    entries['config.plist'] = plistlib.dumps(cfg, sort_keys=False)
     # Retain the already-qualified BPB, geometry, boot sector and backup boot
     # sector. Empty its ordinary FAT/data allocation; never alias file chains.
     data = volume(firmware/'bigsur/EFI.img')

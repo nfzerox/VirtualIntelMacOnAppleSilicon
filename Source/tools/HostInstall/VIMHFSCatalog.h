@@ -11,11 +11,6 @@ enum { VIMHFSRecoverySectors = 1269536 };
 // Add a detached, blessed HFS+ Recovery volume in the reserved GPT gap.
 BOOL VIMAddHFSRecovery(NSURL *image, NSURL *recovery, NSError **error);
 
-// Publish the APFS type in both GPT copies after Apple's period converter
-// has converted the staging volume. The supplied EFI driver is from the
-// original install media. The scratch image must be detached.
-BOOL VIMPublishConvertedAPFSPartition(NSURL *image, NSData *efiDriver, NSError **error);
-
 // Locate the APFS partition in a detached bundle or raw disk with agreeing GPT copies.
 BOOL VIMGetAPFSPartition(NSURL *image,uint64_t *offset,uint64_t *length,NSError **error);
 

@@ -1,6 +1,6 @@
 /*
  * Local AArch64 packed-SSE experiment, not an upstream contribution.
- * SPDX-License-Identifier: LGPL-2.1-or-later
+ * SPDX-License-Identifier: MIT
  */
 #ifndef I386_SSE_NATIVE_H
 #define I386_SSE_NATIVE_H

@@ -114,7 +114,7 @@ static BOOL UsableEntry(id entry) {
         }
     }
     SortByGuest(supported);
-    if(!valid || !supported.count) { if(error)*error=CatalogError(@"The installer catalog is invalid or incompatible.");return nil; }
+    if(!valid || !supported.count) { if(error)*error=CatalogError(VIMLocalized(@"installercatalog.the-installer-catalog-is-invalid-or-incompatible", @"The installer catalog is invalid or incompatible."));return nil; }
     NSURL *update=nil;
     if(object[@"UpdateURL"]&&!(update=CatalogServiceURL(object[@"UpdateURL"],@"raw.githubusercontent.com"))) {
         if(error)*error=CatalogError(VIMLocalized(@"installercatalog.the-installer-catalog-is-invalid-or-incompatible", @"The installer catalog is invalid or incompatible."));return nil;
@@ -261,7 +261,7 @@ static NSData *FetchCatalogData(NSURLSession *session,NSURL *URL,NSUInteger limi
     NSURL *catalogURL=[source isKindOfClass:NSDictionary.class]?[NSURL URLWithString:source[@"CatalogURL"]]:nil;
     NSString *major=VIMMajorVersionForGuest(guest);
     if(!SoftwareUpdateCatalogURL(catalogURL)){
-        completion(nil,CatalogError(@"This installer isn’t available from Apple’s software update catalog."));return;
+        completion(nil,CatalogError(VIMLocalized(@"installercatalog.not-in-software-update-catalog", @"This installer isn’t available from Apple’s software update catalog.")));return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         NSURLSessionConfiguration *config=[self softwareUpdateSessionConfiguration];
@@ -328,7 +328,7 @@ static NSData *FetchCatalogData(NSURLSession *session,NSURL *URL,NSUInteger limi
     }
     if(!extension||![steps isKindOfClass:NSArray.class]||
        steps.count!=roles.count||![products isKindOfClass:NSDictionary.class]) {
-        if(error)*error=CatalogError(@"The optional system-update recipe is unavailable. The original installer can still be used.");return nil;
+        if(error)*error=CatalogError(VIMLocalized(@"installercatalog.optional-update-recipe-unavailable", @"The optional system-update recipe is unavailable. The original installer can still be used."));return nil;
     }
     NSMutableArray *files=[NSMutableArray array];
     for(NSUInteger index=0;index<steps.count;index++) {
@@ -359,7 +359,7 @@ static NSData *FetchCatalogData(NSURLSession *session,NSURL *URL,NSUInteger limi
                 @"HostUpdateRole":roles[index],@"Product":product,@"URL":URL.URL.absoluteString,@"Size":size,@"Optional":@YES};
         }
         if(!selected) {
-            if(error)*error=CatalogError(@"An optional system update is no longer listed by Apple. The original installer can still be used.");return nil;
+            if(error)*error=CatalogError(VIMLocalized(@"installercatalog.optional-update-no-longer-listed", @"An optional system update is no longer listed by Apple. The original installer can still be used."));return nil;
         }
         [files addObject:selected];
     }
@@ -371,7 +371,7 @@ static NSData *FetchCatalogData(NSURLSession *session,NSURL *URL,NSUInteger limi
     NSURL *URL=[recipe isKindOfClass:NSDictionary.class]&&[recipe[@"CatalogURL"] isKindOfClass:NSString.class]?
         [NSURL URLWithString:recipe[@"CatalogURL"]]:nil;
     if(![@[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina"] containsObject:guest]||!SoftwareUpdateCatalogURL(URL)) {
-        completion(nil,CatalogError(@"The optional system-update catalog is unavailable. The original installer can still be used."));return;
+        completion(nil,CatalogError(VIMLocalized(@"installercatalog.optional-update-catalog-unavailable", @"The optional system-update catalog is unavailable. The original installer can still be used.")));return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         NSURLSessionConfiguration *config=[self softwareUpdateSessionConfiguration];

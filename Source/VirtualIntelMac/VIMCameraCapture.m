@@ -198,8 +198,8 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
 
 - (void)deliverFrame:(NSData *)frame slot:(unsigned)slot {
     dispatch_async(self.queue,^{
-        if(self.stopped||fd<0||self.pending.length)return;
-        int function=vim_camera_function_for_slot(slot,preferred,functions);
+        if(self.stopped||self->fd<0||self.pending.length)return;
+        int function=vim_camera_function_for_slot(slot,self->preferred,self->functions);
         if(function<0)return;
         uint8_t header[VIM_CAMERA_FRAME_HEADER_BYTES];
         vim_camera_frame_header(header,(uint8_t)function);

@@ -185,13 +185,42 @@ BOOL VIMBigSurRepairCompression(NSURL *zip,NSURL *system,NSURL *paths,BOOL (^can
     return RestoreCompression(zip,system,paths,cancelled,nil,error);
 }
 
-BOOL VIMBigSurTrimCompressedFork(NSURL *file,NSError **error) {
+// APFS can leave a block past EOF on a stream written under host load.
+// Truncating to the existing size is a no-op. Remove and restore the last
+// byte to release the tail through the native allocator without rewriting
+// the stream or its metadata. Returns 0 or an errno.
+static int TrimStreamTail(const char *path) {
+    struct stat stream;
+    int fd=open(path,O_RDWR|O_NOFOLLOW|O_CLOEXEC),problem=0;
+    if(fd<0)return errno;
+    if(fstat(fd,&stream))problem=errno;
+    else {
+        uint64_t length=stream.st_size,allocated=(uint64_t)stream.st_blocks*512;
+        uint64_t expected=(length+4095)&~UINT64_C(4095);
+        if(allocated>expected) {
+            off_t last=stream.st_size-1;uint8_t byte=0;
+            if(!length) {
+                if(ftruncate(fd,1)||ftruncate(fd,0))problem=errno;
+            }
+            else if(pread(fd,&byte,1,last)!=1)problem=errno?:EIO;
+            else if(ftruncate(fd,last))problem=errno;
+            else if(pwrite(fd,&byte,1,last)!=1)problem=errno?:EIO;
+            if(!problem&&(fsync(fd)||fstat(fd,&stream)))problem=errno;
+            if(!problem&&((uint64_t)stream.st_size!=length||(uint64_t)stream.st_blocks*512!=expected))problem=EBADMSG;
+        }
+    }
+    close(fd);
+    return problem;
+}
+
+BOOL VIMBigSurTrimAllocation(NSURL *file,NSError **error) {
     const char *path=file.fileSystemRepresentation;
     struct stat status;
-    int problem=0,fd=-1,forkFD=-1;
-    BOOL widened=NO,unhidden=NO;
+    int problem=0,fd=-1;
+    BOOL widened=NO,unhidden=NO,compressed=NO;
     if(lstat(path,&status))problem=errno;
-    else if(!S_ISREG(status.st_mode)||!(status.st_flags&UF_COMPRESSED))problem=EBADMSG;
+    else if(!S_ISREG(status.st_mode)||(status.st_flags&(UF_IMMUTABLE|SF_IMMUTABLE|UF_APPEND|SF_APPEND)))problem=EBADMSG;
+    compressed=!problem&&(status.st_flags&UF_COMPRESSED);
     mode_t mode=problem?0:status.st_mode&07777;
     if(!problem) {
         mode_t access=S_IRUSR|S_IWUSR;
@@ -202,38 +231,25 @@ BOOL VIMBigSurTrimCompressedFork(NSURL *file,NSError **error) {
     }
     if(!problem) {
         fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-        if(fd<0||fchflags(fd,status.st_flags&~UF_COMPRESSED))problem=errno;
-        else unhidden=YES;
+        if(fd<0)problem=errno;
+        // Hide compression while touching the fork that holds its stream.
+        else if(compressed&&fchflags(fd,status.st_flags&~UF_COMPRESSED))problem=errno;
+        else unhidden=compressed;
     }
+    // Each stream is left alone unless it holds blocks past EOF; the
+    // caller audits the catalog again afterwards.
+    if(!problem)problem=TrimStreamTail(path);
     if(!problem) {
         NSString *fork=[file.path stringByAppendingString:@"/..namedfork/rsrc"];
         struct stat resource;
-        forkFD=open(fork.fileSystemRepresentation,O_RDWR|O_NOFOLLOW|O_CLOEXEC);
-        if(forkFD<0||fstat(forkFD,&resource))problem=errno;
-        else if(resource.st_size<=0)problem=EBADMSG;
-        else {
-            uint64_t length=resource.st_size,allocated=(uint64_t)resource.st_blocks*512;
-            uint64_t expected=(length+4095)&~UINT64_C(4095);
-            if(allocated>expected) {
-                // APFS's compressor can leave a block past EOF. Truncating
-                // to the existing size is a no-op. Remove and restore the
-                // last byte to release the tail through the native allocator
-                // without rewriting the compressed stream or its metadata.
-                off_t last=resource.st_size-1;uint8_t byte;
-                if(pread(forkFD,&byte,1,last)!=1)problem=errno?:EIO;
-                else if(ftruncate(forkFD,last))problem=errno;
-                else if(pwrite(forkFD,&byte,1,last)!=1)problem=errno?:EIO;
-                else if(fsync(forkFD)||fstat(forkFD,&resource))problem=errno;
-                else if((uint64_t)resource.st_size!=length||(uint64_t)resource.st_blocks*512!=expected)problem=EBADMSG;
-            }
-        }
+        if(!lstat(fork.fileSystemRepresentation,&resource)&&resource.st_size>0)
+            problem=TrimStreamTail(fork.fileSystemRepresentation);
     }
-    if(forkFD>=0)close(forkFD);
     if(unhidden&&fchflags(fd,status.st_flags)&&!problem)problem=errno;
     if(widened&&(fd>=0?fchmod(fd,mode):chmod(path,mode))&&!problem)problem=errno;
     if(fd>=0)close(fd);
     if(problem&&error)*error=ExtractionError(problem,[NSString stringWithFormat:
-        @"Could not trim the extra allocation for Big Sur’s compressed %@ resource.",file.lastPathComponent]);
+        @"Could not trim the extra allocation for Big Sur’s %@.",file.lastPathComponent]);
     return !problem;
 }
 

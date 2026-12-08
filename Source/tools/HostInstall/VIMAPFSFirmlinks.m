@@ -202,6 +202,12 @@ static BOOL Finalize(Container c,NSUUID *system,uint16_t role,NSDictionary<NSNum
                                 oid.unsignedLongLongValue,role,previous,flags,expected!=nil);return NO;
                         }
                         if(previous!=flags){Set32(value+68,flags);dirty=YES;}
+                    } else if(identity.count>3) {
+                        // Data items copied from System's template keep its
+                        // BSD flags (e.g. the hidden, restricted Safari link).
+                        // The host cannot set privileged flags on a live mount.
+                        uint32_t previous=U32(value+68),flags=previous|(identity[3].unsignedIntValue&~(uint32_t)(UF_COMPRESSED|FirmlinkFlag));
+                        if(previous!=flags){Set32(value+68,flags);dirty=YES;}
                     }
                     if(U32(value+72)!=uid||U32(value+76)!=gid||U16(value+80)!=mode) {
                         Set32(value+72,uid);Set32(value+76,gid);value[80]=(uint8_t)mode;value[81]=(uint8_t)(mode>>8);
@@ -262,7 +268,7 @@ static BOOL FinalizeAPFSVolume(NSURL *raw,uint64_t offset,uint64_t size,NSUUID *
         if(![data isKindOfClass:NSData.class]||!data.length||data.length>UINT16_MAX||
             ((const uint8_t *)data.bytes)[data.length-1]){ok=NO;break;}
     }
-    if(ok)for(NSArray *values in permissions.allValues)if(values.count!=(signedFlags?4:3)){ok=NO;break;}
+    if(ok)for(NSArray *values in permissions.allValues)if(signedFlags?values.count!=4:(values.count<3||values.count>4)){ok=NO;break;}
     if(ok)ok=Finalize((Container){image,offset,size/Block},volume,role,destinations,permissions,signedFlags);
     if(!ok&&error)*error=[NSError errorWithDomain:@"VirtualIntelMac.APFSVolume" code:1 userInfo:@{
         NSLocalizedDescriptionKey:@"Could not finalize the guest’s APFS volume metadata."}];
@@ -399,6 +405,25 @@ static NSDictionary *BigSurCatalog(Container c,NSUUID *identity,BOOL canonical) 
                 if(v<16)return NO;
                 uint64_t oid=tag&OIDMask;
                 if(U64(value+8)!=oid)[separate addObject:@(oid)];
+            } else if(type==Inode) {
+                // The sealed inode record carries the data stream's allocated
+                // size. A busy host can leave a speculative block past EOF;
+                // Apple's tree never has one, so the root hash won't match.
+                if(v<92||v==93||v==94||v==95)return NO;
+                if(v==92)return YES;
+                size_t fields=U16(value+92),payload=96+4*fields;
+                if(payload>v)return NO;
+                for(size_t i=0;i<fields;i++) {
+                    const uint8_t *field=value+96+4*i;
+                    size_t length=U16(field+2),aligned=(length+7)&~(size_t)7;
+                    if(aligned>v-payload)return NO;
+                    if(field[0]==8) {
+                        if(length!=40)return NO;
+                        uint64_t bytes=U64(value+payload),blocks=bytes/Block+(bytes%Block!=0);
+                        if(U64(value+payload+8)/Block>blocks)[overallocatedForks addObject:@(tag&OIDMask)];
+                    }
+                    payload+=aligned;
+                }
             } else if(type==Xattr) {
                 if(k<=10||v<4||U16(key+8)!=k-10)return NO;
                 uint16_t form;size_t length;
@@ -484,6 +509,7 @@ NSDictionary *VIMAuditBigSurSystemMetadata(NSURL *raw,uint64_t offset,uint64_t s
     NSMutableArray<NSString *> *compressionPaths=[NSMutableArray array],*allocationPaths=[NSMutableArray array];
     NSDictionary *types=catalog[@"CompressionTypes"],*forks=catalog[@"ResourceForkLengths"];
     NSSet *overallocated=catalog[@"OverallocatedForks"];
+    NSMutableSet *trimmed=[NSMutableSet set];
     __block NSUInteger entries=0,compressed=0;
     __block NSString *unmatched=nil;
     BOOL matched=VIMBigSurVisitFixups(zip,^BOOL(NSString *path,VIMBigSurFixup expected,__unused NSString *owner){
@@ -503,8 +529,9 @@ NSDictionary *VIMAuditBigSurSystemMetadata(NSURL *raw,uint64_t offset,uint64_t s
                 [NSString stringWithFormat:@"%u->%u",observed,expected.compressionType];
             differences[kind]=@([differences[kind] unsignedIntegerValue]+1);
             [compressionPaths addObject:path];
-        } else if(expected.compressed&&expected.resourceLength&&[overallocated containsObject:oid])
-            [allocationPaths addObject:path];
+        } else if([overallocated containsObject:oid]&&![trimmed containsObject:oid]) {
+            [trimmed addObject:oid];[allocationPaths addObject:path];
+        }
         return YES;
     },NULL,NULL,error);
     if(!matched||entries!=paths.count) {
@@ -536,7 +563,7 @@ BOOL VIMFinalizeBigSurSystemMetadata(NSURL *raw,uint64_t offset,uint64_t size,NS
     }
     if([audit[@"OverallocatedResourcePaths"] count]) {
         if(error)*error=[NSError errorWithDomain:@"VirtualIntelMac.BigSurCatalog" code:EBADMSG userInfo:@{
-            NSLocalizedDescriptionKey:@"The Big Sur resource forks still contain unused allocation blocks."}];
+            NSLocalizedDescriptionKey:@"The Big Sur System files still contain unused allocation blocks."}];
         return NO;
     }
     return FinalizeAPFSVolume(raw,offset,size,system,VIMAPFSSystemRole,firmlinks,audit[@"Permissions"],YES,error);

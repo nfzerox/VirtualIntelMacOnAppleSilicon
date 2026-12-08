@@ -70,7 +70,24 @@ system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
 
 system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
 
-system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
+if host_os == 'darwin' and host_arch == 'aarch64' and pvg.found()
+  apple_gfx_arm64_bridge_lib = static_library(
+    'apple_gfx_arm64_bridge',
+    files('apple-gfx-arm64-bridge.mm'),
+    implicit_include_directories: false,
+    include_directories: include_directories('.'),
+    objcpp_args: ['-Wno-deprecated-declarations'],
+    dependencies: [pvg],
+  )
+  system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],
+                if_true: [files('apple-gfx.m', 'apple-gfx-pci.m',
+                                'apple-gfx-legacy-shadow.m',
+                                'apple-gfx-host-air-repair.m'),
+                          declare_dependency(link_with: apple_gfx_arm64_bridge_lib,
+                                             link_args: ['-lc++'])])
+else
+  system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
+endif
 system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_MMIO'],    if_true: [files('apple-gfx.m', 'apple-gfx-mmio.m')])
 
 if config_all_devices.has_key('CONFIG_VIRTIO_GPU')

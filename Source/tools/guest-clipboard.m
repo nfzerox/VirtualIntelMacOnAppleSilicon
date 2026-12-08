@@ -2,7 +2,9 @@
 // Protocol: newline-delimited JSON, protocol 2; authenticate before any text.
 #import <AppKit/AppKit.h>
 #ifdef VIM_OPENGL_GUEST
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1050
 #import "opengl-system-version.h"
+#endif
 #else
 #import "guest-system-version.h"
 #endif
@@ -18,15 +20,16 @@
 #include <termios.h>
 #include <sys/ioctl.h>
 #include <pwd.h>
+#include <grp.h>
 #include <sys/select.h>
 #import "guest-console-state.h"
 #import "guest-clipboard-publication.h"
 #if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1060
 #include <mach/mach_time.h>
 #define NSPasteboardTypeString NSStringPboardType
-#ifndef CFBridgingRelease
-#define CFBridgingRelease(value) ([(id)(value) autorelease])
 #endif
+#if !__has_feature(objc_arc) && !defined(CFBridgingRelease)
+#define CFBridgingRelease(value) ([(id)(value) autorelease])
 #endif
 static NSTimeInterval ClipboardUptime(void){
 #if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1060
@@ -583,12 +586,190 @@ static BOOL ActiveConsoleUser(void) {
 }}
 @end
 
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1070
+@interface VIMDropView : NSView <NSDraggingSource> {
+#else
+@interface VIMDropView : NSView {
+#endif
+    NSArray *_filePaths;
+    BOOL _started;
+}
+- (void)setFilePaths:(NSArray *)paths;
+@end
+
+@implementation VIMDropView
+- (void)setFilePaths:(NSArray *)paths {
+#if __has_feature(objc_arc)
+    _filePaths=paths;
+#else
+    if(_filePaths==paths)return;
+    [_filePaths release];
+    _filePaths=[paths retain];
+#endif
+}
+#if !__has_feature(objc_arc)
+- (void)dealloc { [_filePaths release]; [super dealloc]; }
+#endif
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)timeoutAbort {
+    if(!_started) {
+        fprintf(stdout,"VIM_DROP_TIMEOUT=1\nVIM_DROP_OP=0\n");fflush(stdout);
+        [NSApp terminate:nil];
+        _exit(0);
+    }
+}
+- (void)forceAbort {
+    fprintf(stdout,"VIM_DROP_FORCE_ABORT=1\nVIM_DROP_OP=0\n");fflush(stdout);
+    [NSApp terminate:nil];
+    _exit(0);
+}
+- (void)mouseDown:(NSEvent *)event {
+    if(_started)return;
+    _started=YES;
+    fprintf(stderr,"VIM_DROP_STAGE=mousedown\n");fflush(stderr);
+    NSWindow *w=[self window];
+    [w setIgnoresMouseEvents:YES];
+    [w setAlphaValue:0.0];
+    NSImage *icon=[[NSImage alloc] initWithSize:NSMakeSize(16,16)];
+    [icon lockFocus];
+    [[NSColor clearColor] set];
+    NSRectFill(NSMakeRect(0,0,16,16));
+    [icon unlockFocus];
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1070
+    NSMutableArray *items=[NSMutableArray arrayWithCapacity:[_filePaths count]];
+    for(NSString *p in _filePaths) {
+        NSURL *u=[NSURL fileURLWithPath:p];
+        if(!u)continue;
+        NSDraggingItem *item=[[NSDraggingItem alloc] initWithPasteboardWriter:u];
+        [item setDraggingFrame:NSMakeRect(0,0,16,16) contents:icon];
+        [items addObject:item];
+    }
+    if(![items count]){fprintf(stdout,"VIM_DROP_OP=0\n");fflush(stdout);[NSApp terminate:nil];return;}
+    NSDraggingSession *session=[self beginDraggingSessionWithItems:items event:event source:self];
+    session.animatesToStartingPositionsOnCancelOrFail=NO;
+#else
+    NSPasteboard *pb=[NSPasteboard pasteboardWithName:NSDragPboard];
+    [pb declareTypes:[NSArray arrayWithObject:NSFilenamesPboardType] owner:nil];
+    [pb setPropertyList:_filePaths forType:NSFilenamesPboardType];
+    [self dragImage:icon at:NSMakePoint(0,0) offset:NSZeroSize event:event pasteboard:pb source:self slideBack:NO];
+#if !__has_feature(objc_arc)
+    [icon release];
+#endif
+    [self performSelector:@selector(forceAbort) withObject:nil afterDelay:0.4];
+#endif
+}
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1070
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;(void)context;
+    return NSDragOperationCopy;
+}
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)screenPoint operation:(NSDragOperation)operation {
+    (void)session;(void)screenPoint;
+    fprintf(stdout,"VIM_DROP_OP=%lu\n",(unsigned long)operation);fflush(stdout);
+    [NSApp terminate:nil];
+}
+#else
+- (NSDragOperation)draggingSourceOperationMaskForLocal:(BOOL)isLocal {
+    (void)isLocal;
+    return NSDragOperationCopy;
+}
+- (void)draggedImage:(NSImage *)image endedAt:(NSPoint)screenPoint operation:(NSDragOperation)operation {
+    (void)image;(void)screenPoint;
+    fprintf(stdout,"VIM_DROP_OP=%lu\n",(unsigned long)operation);fflush(stdout);
+    [NSApp terminate:nil];
+}
+#endif
+@end
+
+static int RunNativeDrop(int argc,const char **argv) {
+    // Usage: guest-clipboard --drop <u_norm> <v_norm> <path1> [path2 ...]
+    if(argc<5)return 64;
+    // When launched as root via launchctl asuser / bsexec, drop privileges
+    // directly to the console user before connecting to WindowServer so no
+    // intermediate sudo/su process can reset the Aqua Mach bootstrap port.
+    if(geteuid()==0) {
+        struct stat cst;
+        if(stat("/dev/console",&cst)==0 && cst.st_uid>=501) {
+            struct passwd *pw=getpwuid(cst.st_uid);
+            if(pw && pw->pw_name && pw->pw_dir) {
+                if(initgroups(pw->pw_name,pw->pw_gid)!=0 || setgid(pw->pw_gid)!=0 || setuid(cst.st_uid)!=0) {
+                    fprintf(stderr,"drop setuid failed\n");return 77;
+                }
+                setenv("HOME",pw->pw_dir,1);
+                setenv("USER",pw->pw_name,1);
+                setenv("LOGNAME",pw->pw_name,1);
+                // Re-exec self as the console user to clear XNU's P_SUGID
+                // (issetugid) flag while preserving the Aqua bootstrap port;
+                // AppKit rejects any process where issetugid() != 0.
+                execvp(argv[0],(char *const *)argv);
+                fprintf(stderr,"drop execvp failed\n");return 74;
+            }
+        }
+    }
+    alarm(10);
+    double u=strtod(argv[2],NULL),v=strtod(argv[3],NULL);
+    if(!(u>=0.0&&u<=1.0))u=0.5;
+    if(!(v>=0.0&&v<=1.0))v=0.5;
+    NSMutableArray *paths=[NSMutableArray array];
+    for(int i=4;i<argc;i++) {
+        NSString *p=[NSString stringWithUTF8String:argv[i]];
+        if(p.length&&[[NSFileManager defaultManager] fileExistsAtPath:p])[paths addObject:p];
+    }
+    if(!paths.count)return 66;
+    [NSApplication sharedApplication];
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1060
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+#endif
+    CGDirectDisplayID displays[8];uint32_t count=0;
+    CGRect unionRect=CGDisplayBounds(CGMainDisplayID());
+    if(CGGetActiveDisplayList(8,displays,&count)==kCGErrorSuccess&&count>0) {
+        unionRect=CGDisplayBounds(displays[0]);
+        for(uint32_t i=1;i<count;i++)unionRect=CGRectUnion(unionRect,CGDisplayBounds(displays[i]));
+    }
+    double primaryH=CGDisplayBounds(CGMainDisplayID()).size.height;
+    double qx=unionRect.origin.x+u*unionRect.size.width;
+    double qy=unionRect.origin.y+v*unionRect.size.height;
+    double cx=qx,cy=primaryH-qy;
+    NSRect frame=NSMakeRect(cx-14.0,cy-14.0,28.0,28.0);
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 101200
+    NSWindowStyleMask mask=(NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel);
+#else
+    NSUInteger mask=(NSBorderlessWindowMask|NSNonactivatingPanelMask);
+#endif
+    NSPanel *panel=[[NSPanel alloc] initWithContentRect:frame
+        styleMask:mask
+        backing:NSBackingStoreBuffered defer:NO];
+    [panel setOpaque:NO];
+    [panel setHasShadow:NO];
+    [panel setBackgroundColor:[NSColor colorWithCalibratedWhite:0.0 alpha:0.01]];
+    [panel setLevel:CGShieldingWindowLevel()];
+    [panel setIgnoresMouseEvents:NO];
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1070
+    if([panel respondsToSelector:@selector(setCollectionBehavior:)])
+        [panel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces|(1<<8))];
+#elif __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1050
+    if([panel respondsToSelector:@selector(setCollectionBehavior:)])
+        [panel setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces];
+#endif
+    VIMDropView *view=[[VIMDropView alloc] initWithFrame:NSMakeRect(0,0,28.0,28.0)];
+    [view setFilePaths:paths];
+    [panel setContentView:view];
+    [panel orderFrontRegardless];
+    fprintf(stderr,"VIM_DROP_STAGE=ready\n");fflush(stderr);
+    NSArray *modes=[NSArray arrayWithObjects:NSDefaultRunLoopMode,NSEventTrackingRunLoopMode,NSRunLoopCommonModes,nil];
+    [view performSelector:@selector(timeoutAbort) withObject:nil afterDelay:4.5 inModes:modes];
+    [view performSelector:@selector(forceAbort) withObject:nil afterDelay:8.5 inModes:modes];
+    [NSApp run];
+    return 0;
+}
+
 static void DisplayInterest(void *context,io_service_t service,natural_t type,void *argument) {
     (void)service;(void)type;(void)argument;
     [(__bridge ClipboardAgent *)context emitDisplayPower];
 }
 
 int main(int argc,const char **argv){@autoreleasepool {
+    if(argc>=5&&!strcmp(argv[1],"--drop"))return RunNativeDrop(argc,argv);
 #ifdef VIM_OPENGL_GUEST
     if(argc==2&&!strcmp(argv[1],"--provision-stdin")){
         if(geteuid()!=0)return 77;

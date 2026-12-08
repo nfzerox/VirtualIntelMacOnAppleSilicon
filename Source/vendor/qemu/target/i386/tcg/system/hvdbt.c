@@ -10,7 +10,7 @@
  * The APIC stays QEMU's, for both halves: the engine's in-VM one is off. So APIC accesses go through the host here, which DESIGN.md's rates don't assume.
  * Device models, timers and vCPU stop and start remain QEMU's. SMP uses the engine's bounded vCPU set.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
@@ -30,6 +30,7 @@
 #include "system/reset.h"
 #include "hw/i386/apic.h"
 #include "hw/i386/apic_internal.h"
+#include "hw/intc/ioapic.h"
 #include "hw/i386/x86.h"
 #include "system/address-spaces.h"
 #include "system/cpu-timers.h"
@@ -43,11 +44,12 @@
 #include "engine_api.h"
 #include "compat_segments.h"
 #include "hvdbt-write-span.h"
+#include "vim-video-hc.h"
 
 #define HIGH_RAM (1ULL << 32)
 /* What the monitor's CR4_OK allows. */
 #define ENGINE_CR4 (CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
-                    CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
+                    CR4_OSXMMEXCPT_MASK | CR4_FSGSBASE_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
 #define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE)
 
 static struct {
@@ -60,11 +62,12 @@ static struct {
 } hv;
 
 /* As the engine's MAX_VCPUS. */
-#define HVDBT_MAX_CPUS 8
+#define HVDBT_MAX_CPUS 64
 
 typedef struct {
     EngineHandle *engine;
     bool in_engine;
+    bool in_engine_apic;
     bool until_kernel; /* after a reset: firmware and boot loaders stay on TCG, as on a first boot */
     bool tcg_ran; /* normal TBs have been generated: engine writes may have made them stale, and nothing tells TCG */
     bool fallback_quantum;
@@ -207,13 +210,12 @@ static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
  */
 static void hvdbt_watch_power_ports(CPUState *cs, uint16_t port, unsigned size, uint32_t value)
 {
-    const char *kernel = getenv("LC_HVDBT_KERNEL");
-    bool off = (port == 0x604 && size >= 2 && (value & 0x2000)) || (port == 0x605 && (value & 0x20));
-    bool reset = port == 0xcf9 && (value & 4);
-
     if (port != 0x604 && port != 0x605 && port != 0xcf9) {
         return;
     }
+    const char *kernel = getenv("LC_HVDBT_KERNEL");
+    bool off = (port == 0x604 && size >= 2 && (value & 0x2000)) || (port == 0x605 && (value & 0x20));
+    bool reset = port == 0xcf9 && (value & 4);
     engine_tally_port_write(HV(cs)->engine, port, size, value, hv.kernel_slide);
     if ((off || reset) && getenv("LC_HVDBT_RAM") && !hv.shutdown_dumped && !fork()) { /* in an orphan, as whoever is watching may end this process and its children as soon as the guest goes quiet */
         setsid();
@@ -265,24 +267,231 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
     bql_unlock();
 }
 
-/* The monitor keeps the syscall MSRs and sends the rest back as fallbacks, so these never run in hybrid mode. */
+/* Forward x2APIC and QEMU CPU-state MSRs directly to avoid stop-the-world TCG fallbacks. */
 static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 {
-    return false;
+    CPUState *cs = opaque;
+    X86CPU *x86_cpu = X86_CPU(cs);
+    CPUX86State *env = cpu_env(cs);
+    if (msr >= MSR_APIC_START && msr <= MSR_APIC_END) {
+        int ret;
+        bql_lock();
+        ret = apic_msr_read(x86_cpu->apic_state, msr - MSR_APIC_START, value);
+        bql_unlock();
+        return ret >= 0;
+    }
+    switch (msr) {
+    case MSR_IA32_APICBASE:
+        bql_lock();
+        *value = cpu_get_apic_base(x86_cpu->apic_state);
+        bql_unlock();
+        return true;
+    case MSR_PAT:
+        *value = env->pat;
+        return true;
+    case MSR_IA32_PERF_STATUS:
+        *value = 1000ULL | (((uint64_t)4ULL) << 40);
+        return true;
+    case MSR_SMI_COUNT:
+        *value = env->msr_smi_count;
+        return true;
+    case MSR_MTRRphysBase(0):
+    case MSR_MTRRphysBase(1):
+    case MSR_MTRRphysBase(2):
+    case MSR_MTRRphysBase(3):
+    case MSR_MTRRphysBase(4):
+    case MSR_MTRRphysBase(5):
+    case MSR_MTRRphysBase(6):
+    case MSR_MTRRphysBase(7):
+        *value = env->mtrr_var[(msr - MSR_MTRRphysBase(0)) / 2].base;
+        return true;
+    case MSR_MTRRphysMask(0):
+    case MSR_MTRRphysMask(1):
+    case MSR_MTRRphysMask(2):
+    case MSR_MTRRphysMask(3):
+    case MSR_MTRRphysMask(4):
+    case MSR_MTRRphysMask(5):
+    case MSR_MTRRphysMask(6):
+    case MSR_MTRRphysMask(7):
+        *value = env->mtrr_var[(msr - MSR_MTRRphysMask(0)) / 2].mask;
+        return true;
+    case MSR_MTRRfix64K_00000:
+        *value = env->mtrr_fixed[0];
+        return true;
+    case MSR_MTRRfix16K_80000:
+    case MSR_MTRRfix16K_A0000:
+        *value = env->mtrr_fixed[msr - MSR_MTRRfix16K_80000 + 1];
+        return true;
+    case MSR_MTRRfix4K_C0000:
+    case MSR_MTRRfix4K_C8000:
+    case MSR_MTRRfix4K_D0000:
+    case MSR_MTRRfix4K_D8000:
+    case MSR_MTRRfix4K_E0000:
+    case MSR_MTRRfix4K_E8000:
+    case MSR_MTRRfix4K_F0000:
+    case MSR_MTRRfix4K_F8000:
+        *value = env->mtrr_fixed[msr - MSR_MTRRfix4K_C0000 + 3];
+        return true;
+    case MSR_MTRRdefType:
+        *value = env->mtrr_deftype;
+        return true;
+    case MSR_MTRRcap:
+        *value = (env->features[FEAT_1_EDX] & CPUID_MTRR)
+            ? (MSR_MTRRcap_VCNT | MSR_MTRRcap_FIXRANGE_SUPPORT | MSR_MTRRcap_WC_SUPPORTED)
+            : 0;
+        return true;
+    case MSR_MCG_CAP:
+        *value = env->mcg_cap;
+        return true;
+    case MSR_MCG_CTL:
+        *value = (env->mcg_cap & MCG_CTL_P) ? env->mcg_ctl : 0;
+        return true;
+    case MSR_MCG_STATUS:
+        *value = env->mcg_status;
+        return true;
+    case MSR_IA32_MISC_ENABLE:
+        *value = env->msr_ia32_misc_enable;
+        return true;
+    case MSR_IA32_UCODE_REV:
+        *value = x86_cpu->ucode_rev;
+        return true;
+    case MSR_CORE_THREAD_COUNT:
+        *value = cpu_x86_get_msr_core_thread_count(x86_cpu);
+        return true;
+    case 0x17:  /* IA32_PLATFORM_ID */
+    case 0xE7:  /* IA32_MPERF */
+    case 0xE8:  /* IA32_APERF */
+    case 0x199: /* IA32_PERF_CTL */
+    case 0x1D9: /* IA32_DEBUGCTL */
+    case 0x3F8: /* PKG_C3_RESIDENCY */
+    case 0x3F9: /* PKG_C6_RESIDENCY */
+    case 0x3FA: /* PKG_C7_RESIDENCY */
+    case 0x3FC: /* CORE_C3_RESIDENCY */
+    case 0x3FD: /* CORE_C6_RESIDENCY */
+    case 0x3FE: /* CORE_C7_RESIDENCY */
+    case 0x606: /* MSR_RAPL_POWER_UNIT */
+    case 0x60D: /* PKG_C2_RESIDENCY */
+    case 0x611: /* MSR_PKG_ENERGY_STATUS */
+    case 0x619: /* MSR_DRAM_ENERGY_STATUS */
+    case 0x61D: /* MSR_DRAM_POWER_INFO */
+    case 0x621: /* MSR_PKG_CST_CONFIG_CONTROL / RAPL */
+    case 0x630: /* PKG_C8_RESIDENCY */
+    case 0x631: /* PKG_C9_RESIDENCY */
+    case 0x632: /* PKG_C10_RESIDENCY */
+    case 0x639: /* MSR_PP0_ENERGY_STATUS */
+    case 0x641: /* MSR_PP1_ENERGY_STATUS */
+    case 0x690: /* MSR_CORE_PERF_LIMIT_REASONS */
+    case 0x6B0: /* MSR_RING_PERF_LIMIT_REASONS */
+        *value = 0;
+        return true;
+    default:
+        if (msr >= MSR_MC0_CTL && msr < MSR_MC0_CTL + (4 * env->mcg_cap & 0xff)) {
+            *value = env->mce_banks[msr - MSR_MC0_CTL];
+            return true;
+        }
+        return false;
+    }
 }
 
-/* What helper_wrmsr does for the only MSR the monitor brings here. False: TCG takes the instruction, and its #GP if the CPU has no such timer. */
 static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
 {
-    /* Keep the product's current APIC/timer model. The fork's deadline-timer
-     * extension is separate from the CPU handoff and is not advertised here.
-     * TCG handles both the MSR and any architectural fault. */
-    return false;
+    CPUState *cs = opaque;
+    X86CPU *x86_cpu = X86_CPU(cs);
+    CPUX86State *env = cpu_env(cs);
+    if (msr >= MSR_APIC_START && msr <= MSR_APIC_END) {
+        int ret;
+        bql_lock();
+        ret = apic_msr_write(x86_cpu->apic_state, msr - MSR_APIC_START, value);
+        if (ret >= 0) {
+            hvdbt_after_device(opaque);
+        }
+        bql_unlock();
+        return ret >= 0;
+    }
+    switch (msr) {
+    case MSR_PAT:
+        env->pat = value;
+        return true;
+    case MSR_MTRRphysBase(0):
+    case MSR_MTRRphysBase(1):
+    case MSR_MTRRphysBase(2):
+    case MSR_MTRRphysBase(3):
+    case MSR_MTRRphysBase(4):
+    case MSR_MTRRphysBase(5):
+    case MSR_MTRRphysBase(6):
+    case MSR_MTRRphysBase(7):
+        env->mtrr_var[(msr - MSR_MTRRphysBase(0)) / 2].base = value;
+        return true;
+    case MSR_MTRRphysMask(0):
+    case MSR_MTRRphysMask(1):
+    case MSR_MTRRphysMask(2):
+    case MSR_MTRRphysMask(3):
+    case MSR_MTRRphysMask(4):
+    case MSR_MTRRphysMask(5):
+    case MSR_MTRRphysMask(6):
+    case MSR_MTRRphysMask(7):
+        env->mtrr_var[(msr - MSR_MTRRphysMask(0)) / 2].mask = value;
+        return true;
+    case MSR_MTRRfix64K_00000:
+        env->mtrr_fixed[0] = value;
+        return true;
+    case MSR_MTRRfix16K_80000:
+    case MSR_MTRRfix16K_A0000:
+        env->mtrr_fixed[msr - MSR_MTRRfix16K_80000 + 1] = value;
+        return true;
+    case MSR_MTRRfix4K_C0000:
+    case MSR_MTRRfix4K_C8000:
+    case MSR_MTRRfix4K_D0000:
+    case MSR_MTRRfix4K_D8000:
+    case MSR_MTRRfix4K_E0000:
+    case MSR_MTRRfix4K_E8000:
+    case MSR_MTRRfix4K_F0000:
+    case MSR_MTRRfix4K_F8000:
+        env->mtrr_fixed[msr - MSR_MTRRfix4K_C0000 + 3] = value;
+        return true;
+    case MSR_MTRRdefType:
+        env->mtrr_deftype = value;
+        return true;
+    case MSR_MCG_STATUS:
+        env->mcg_status = value;
+        return true;
+    case MSR_MCG_CTL:
+        if ((env->mcg_cap & MCG_CTL_P) && (value == 0 || value == ~(uint64_t)0)) {
+            env->mcg_ctl = value;
+        }
+        return true;
+    case MSR_IA32_MISC_ENABLE:
+        env->msr_ia32_misc_enable = value;
+        return true;
+    case MSR_IA32_UCODE_REV: /* 0x8b: ignored by QEMU TCG */
+    case 0x1D9:              /* IA32_DEBUGCTL: ignored by QEMU TCG */
+        return true;
+    default:
+        if (msr >= MSR_MC0_CTL && msr < MSR_MC0_CTL + (4 * env->mcg_cap & 0xff)) {
+            uint32_t offset = msr - MSR_MC0_CTL;
+            if ((offset & 0x3) != 0 || value == 0 || value == ~(uint64_t)0) {
+                env->mce_banks[offset] = value;
+            }
+            return true;
+        }
+        return false;
+    }
 }
 
 static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
+    cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+}
+
+static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
+                           uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer,
+                           uint32_t cpl, uint32_t out[4])
+{
+    CPUState *cs = opaque;
+    if (vim_video_hc_cpuid(cs, leaf, subleaf, args_va, cr3, cr0, cr4, efer, cpl, out)) {
+        return;
+    }
     cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
 }
 
@@ -319,14 +528,64 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
     return vector;
 }
 
+static int hvdbt_poll_and_ack_interrupt(void *opaque, bool can_ack, bool *still_waiting)
+{
+    CPUState *cs = opaque;
+    int vector = -1;
+    *still_waiting = false;
+
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_HARD | OTHER_INTERRUPTS)) {
+        return -1;
+    }
+    bql_lock();
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+        apic_poll_irq(X86_CPU(cs)->apic_state);
+    }
+    if (cpu_test_interrupt(cs, OTHER_INTERRUPTS)) {
+        engine_request_boundary(HV(cs)->engine);
+    }
+    bool hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    if (hard && can_ack) {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+        vector = cpu_get_pic_interrupt(cpu_env(cs));
+        if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+            cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+            apic_poll_irq(X86_CPU(cs)->apic_state);
+        }
+        *still_waiting = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    } else {
+        *still_waiting = hard;
+    }
+    bql_unlock();
+    return vector;
+}
+
 /* hlt comes back as a fallback, and the APIC's EOI and ICR are MMIO to QEMU's model. */
 static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
 {
     return false;
 }
 
+static bool hvdbt_apic_try_inject(CPUState *cs, int vector, int trigger_mode)
+{
+    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+        return false;
+    }
+    HvCpu *cpu = HV(cs);
+    EngineHandle *engine = cpu->engine;
+    if (!engine) {
+        return false;
+    }
+    return engine_try_post_vector(engine, (uint8_t)vector, trigger_mode != 0);
+}
+
 static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
 {
+    bql_lock();
+    ioapic_eoi_broadcast(vector);
+    hvdbt_after_device(opaque);
+    bql_unlock();
 }
 
 /* The write to the low word, with the high word from the monitor's copy: see hybrid_icr_hi. */
@@ -336,10 +595,14 @@ static void hvdbt_apic_icr(void *opaque, uint64_t icr)
     APICCommonState *apic = X86_CPU(cs)->apic_state;
 
     bql_lock();
-    apic->icr[1] = icr >> 32;
-    hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
-    uint32_t low = icr;
-    address_space_write(&address_space_memory, (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x300, MEMTXATTRS_UNSPECIFIED, &low, 4);
+    if (apic->apicbase & MSR_IA32_APICBASE_EXTD) {
+        apic_msr_write(apic, 0x30, icr);
+    } else {
+        apic->icr[1] = icr >> 32;
+        hvdbt_name_device(apic->apicbase & MSR_IA32_APICBASE_BASE);
+        uint32_t low = icr;
+        address_space_write(&address_space_memory, (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x300, MEMTXATTRS_UNSPECIFIED, &low, 4);
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
 }
@@ -458,7 +721,10 @@ static void hvdbt_put_state(CPUState *cs)
     for (int i = 0; i < 16; i++) {
         s.xmm[i][0] = env->xmm_regs[i].ZMM_Q(0);
         s.xmm[i][1] = env->xmm_regs[i].ZMM_Q(1);
+        s.ymm_hi[i][0] = env->xmm_regs[i].ZMM_Q(2);
+        s.ymm_hi[i][1] = env->xmm_regs[i].ZMM_Q(3);
     }
+    s.xcr0 = env->xcr0;
     s.fp_tags = 0;
     for (int i = 0; i < 8; i++) {
         s.mm[i] = env->fpregs[i].mmx.MMX_Q(0);
@@ -473,7 +739,61 @@ static void hvdbt_put_state(CPUState *cs)
     s.fds = env->fpds;
     s.fip = env->fpip;
     s.fdp = env->fpdp;
+    s.irq_shadow = (env->hflags & HF_INHIBIT_IRQ_MASK) ? 1 : 0;
     engine_set_state(HV(cs)->engine, &s);
+
+    /* Sync QEMU's local APIC into the engine's in-VM APIC so x2APIC/xAPIC
+     * timer, EOI, TPR, Fixed IPI, and HLT run without BQL contention. */
+    {
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
+        EngineApicState as = { 0 };
+        if (apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) && !apic->vapic_paddr) {
+            if (cpu_test_interrupt(cs, CPU_INTERRUPT_POLL)) {
+                cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL);
+                apic_poll_irq(apic);
+            }
+            bool x2 = (apic->apicbase & MSR_IA32_APICBASE_EXTD) != 0;
+            as.apic_base = apic->apicbase & MSR_IA32_APICBASE_BASE;
+            as.enabled = 1;
+            as.x2apic = x2 ? 1 : 0;
+            as.id = (uint32_t)apic->id << 24;
+            as.id_x2 = apic->initial_apic_id;
+            as.tpr = apic->tpr;
+            as.ldr = x2 ? apic->extended_log_dest : ((uint32_t)apic->log_dest << 24);
+            as.dfr = ((uint32_t)apic->dest_mode << 28) | 0xfffffffu;
+            as.svr = apic->spurious_vec;
+            as.icr_lo = apic->icr[0];
+            as.icr_hi = apic->icr[1];
+            as.lvt_timer = apic->lvt[APIC_LVT_TIMER];
+            as.tmict = apic->initial_count;
+            as.tdcr = apic->divide_conf;
+            for (int i = 0; i < 5; i++) {
+                as.lvt[i] = apic->lvt[i + 1];
+            }
+            for (int i = 0; i < 8; i++) {
+                as.isr[i] = apic->isr[i];
+                as.tmr[i] = apic->tmr[i];
+                as.irr[i] = apic->irr[i];
+                apic->irr[i] = 0;
+            }
+            if (timer_pending(apic->timer)) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                int64_t rem = apic->next_time - now;
+                as.remaining_ns = rem > 0 ? (uint64_t)rem : 1;
+                timer_del(apic->timer);
+                apic->timer_expiry = -1;
+            } else if (apic->initial_count && (apic->lvt[APIC_LVT_TIMER] & APIC_LVT_MASKED)) {
+                uint32_t cur = apic_get_current_count(apic);
+                as.remaining_ns = cur ? ((uint64_t)cur << apic->count_shift) : 0;
+            }
+            /* Clear CPU_INTERRUPT_HARD if no legacy 8259 PIC ExtINT is pending. */
+            apic_poll_irq(apic);
+            HV(cs)->in_engine_apic = true;
+        } else {
+            HV(cs)->in_engine_apic = false;
+        }
+        engine_apic_sync_from_host(HV(cs)->engine, &as);
+    }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
     uint32_t khz = env->user_tsc_khz;
@@ -496,11 +816,59 @@ static void hvdbt_get_state(CPUState *cs)
     EngineX86State s;
 
     engine_get_state(HV(cs)->engine, &s);
-    memcpy(env->regs, s.gpr, sizeof s.gpr);
-    if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
+    if (HV(cs)->in_engine_apic) {
+        APICCommonState *apic = X86_CPU(cs)->apic_state;
+        EngineApicState as;
+        HV(cs)->in_engine_apic = false;
+        engine_apic_sync_to_host(HV(cs)->engine, &as);
+        if (apic) {
+            bool x2 = (apic->apicbase & MSR_IA32_APICBASE_EXTD) != 0;
+            if (!x2) {
+                apic->id = (uint8_t)(as.id >> 24);
+                apic->log_dest = (uint8_t)(as.ldr >> 24);
+                apic->dest_mode = (uint8_t)(as.dfr >> 28);
+            }
+            apic->tpr = (uint8_t)as.tpr;
+            apic->spurious_vec = as.svr;
+            apic->icr[0] = as.icr_lo;
+            apic->icr[1] = as.icr_hi;
+            apic->lvt[APIC_LVT_TIMER] = as.lvt_timer;
+            apic->initial_count = as.tmict;
+            apic->divide_conf = as.tdcr & 0xb;
+            int div_v = (apic->divide_conf & 3) | ((apic->divide_conf >> 1) & 4);
+            apic->count_shift = (div_v + 1) & 7;
+            for (int i = 0; i < 5; i++) {
+                apic->lvt[i + 1] = as.lvt[i];
+            }
+            for (int i = 0; i < 8; i++) {
+                apic->isr[i] = as.isr[i];
+                apic->tmr[i] = as.tmr[i];
+                apic->irr[i] |= as.irr[i];
+            }
+            if (as.remaining_ns > 0 && apic->initial_count) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                uint64_t total_ns = ((uint64_t)apic->initial_count + 1) << apic->count_shift;
+                int64_t elapsed_ns = as.remaining_ns < total_ns ? (int64_t)(total_ns - as.remaining_ns) : 0;
+                apic->initial_count_load_time = now - elapsed_ns;
+                apic->next_time = now + (int64_t)as.remaining_ns;
+                if (!(apic->lvt[APIC_LVT_TIMER] & APIC_LVT_MASKED)) {
+                    apic->timer_expiry = apic->next_time;
+                    timer_mod(apic->timer, apic->next_time);
+                } else {
+                    apic->timer_expiry = -1;
+                    timer_del(apic->timer);
+                }
+            } else {
+                apic->timer_expiry = -1;
+                timer_del(apic->timer);
+            }
+            apic_poll_irq(apic);
+        }
+    } else if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
         X86_CPU(cs)->apic_state->icr[0] = s.hybrid_icr_lo;
         X86_CPU(cs)->apic_state->icr[1] = s.hybrid_icr_hi;
     }
+    memcpy(env->regs, s.gpr, sizeof s.gpr);
     env->eip = s.rip;
     env->eflags = s.rflags; /* cpu_exec_enter splits it again */
     env->cr[0] = s.cr0;
@@ -547,14 +915,21 @@ static void hvdbt_get_state(CPUState *cs)
     }
     env->segs[R_FS].base = s.fs_base;
     env->segs[R_GS].base = s.gs_base;
+    env->xcr0 = s.xcr0;
     x86_update_hflags(env);
-    env->hflags = (env->hflags & ~HF_INHIBIT_IRQ_MASK) |
-        (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0);
+    env->hflags = (env->hflags & ~(HF_INHIBIT_IRQ_MASK | HF_SMAP_MASK | HF_UMIP_MASK)) |
+        (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0) |
+        (((s.cr4 & CR4_SMAP_MASK) && (env->features[FEAT_7_0_EBX] & CPUID_7_0_EBX_SMAP)) ? HF_SMAP_MASK : 0) |
+        (((s.cr4 & CR4_UMIP_MASK) && (env->features[FEAT_7_0_ECX] & CPUID_7_0_ECX_UMIP)) ? HF_UMIP_MASK : 0);
+    cpu_sync_bndcs_hflags(env);
+    cpu_sync_avx_hflag(env);
 
     cpu_set_mxcsr(env, s.mxcsr);
     for (int i = 0; i < 16; i++) {
         env->xmm_regs[i].ZMM_Q(0) = s.xmm[i][0];
         env->xmm_regs[i].ZMM_Q(1) = s.xmm[i][1];
+        env->xmm_regs[i].ZMM_Q(2) = s.ymm_hi[i][0];
+        env->xmm_regs[i].ZMM_Q(3) = s.ymm_hi[i][1];
     }
     for (int i = 0; i < 8; i++) {
         env->fpregs[i].mmx.MMX_Q(0) = s.mm[i];
@@ -575,12 +950,15 @@ static void hvdbt_get_state(CPUState *cs)
 
 /* ---- The other direction: TCG and DMA writing what the engine translated or shadows ---- */
 
-static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
+/* Returns whether the engine tracks any page in the range (code it translated,
+ * a page table it shadows). Before the engine exists, and outside RAM, it does not. */
+static bool hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
 {
     EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    bool tracked = false;
 
     if (!engine || !len || addr < hv.ram_base || addr >= hv.ram_base + hv.ram_bytes) {
-        return;
+        return false;
     }
     if (by_tcg) {
         HvCpu *cpu = HV(current_cpu);
@@ -592,13 +970,14 @@ static void hvdbt_note_write(uint64_t addr, uint64_t len, bool by_tcg)
     uint64_t off = addr - hv.ram_base;
     if (off < hv.below_4g) {
         uint64_t n = MIN(len, hv.below_4g - off);
-        engine_note_write(engine, off, n);
+        tracked |= engine_note_write(engine, off, n);
         off += n;
         len -= n;
     }
     if (len) {
-        engine_note_write(engine, HIGH_RAM + off - hv.below_4g, len);
+        tracked |= engine_note_write(engine, HIGH_RAM + off - hv.below_4g, len);
     }
+    return tracked;
 }
 
 /* Every TCG write to RAM must hit notdirty_write, or the engine won't hear of it. That is what a clean page does; it stays dirty once written. */
@@ -653,11 +1032,13 @@ static void hvdbt_set_ops(EngineMachineOps *ops, CPUState *cs)
         .read_msr = hvdbt_read_msr,
         .write_msr = hvdbt_write_msr,
         .cpuid = hvdbt_cpuid,
+        .cpuid_ex = hvdbt_cpuid_ex,
         .acknowledge_interrupt = hvdbt_acknowledge_interrupt,
         .has_interrupt_waiting = hvdbt_has_interrupt,
         .wait_for_interrupt = hvdbt_wait,
         .apic_eoi = hvdbt_apic_eoi,
         .apic_icr = hvdbt_apic_icr,
+        .poll_and_ack_interrupt = hvdbt_poll_and_ack_interrupt,
     };
 }
 
@@ -667,8 +1048,10 @@ static void hvdbt_find_kernel(CPUState *cs);
 /* A reset, which a snapshot load also starts with: RAM is about to change with nothing telling the engine. vCPUs are paused. */
 static void hvdbt_reset(void *opaque)
 {
+    vim_video_hc_reset();
     engine_forget_all(hv.engine);
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
+        hv_cpus[i].in_engine_apic = false;
         hv_cpus[i].until_kernel = true;
         hv_cpus[i].protect_all = true;
         hv_cpus[i].fallback_quantum = false;
@@ -800,13 +1183,7 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     char why[sizeof cpu->refused];
     bool guarded_transition = false;
     why[0] = 0;
-    if (flags & HF_INHIBIT_IRQ_MASK) {
-        /* The input ABI contains RFLAGS but not TCG's one-instruction
-         * interrupt shadow. Finish the protected instruction in TCG
-         * rather than admitting IRQs early on return to the engine. */
-        snprintf(why, sizeof why, "refused: interrupt shadow");
-        guarded_transition = true;
-    } else if (!(flags & HF_CS64_MASK)) {
+    if (!(flags & HF_CS64_MASK)) {
         const SegmentCache *cseg = &env->segs[R_CS], *sseg = &env->segs[R_SS];
         if (!(flags & HF_LMA_MASK)) {
             snprintf(why, sizeof why, "refused: not in long mode");
@@ -827,12 +1204,8 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         snprintf(why, sizeof why, "refused: SMM");
     } else if (flags & TF_MASK) {
         snprintf(why, sizeof why, "refused: TF set");
-    } else if (!(env->cr[0] & CR0_WP_MASK)) {
-        snprintf(why, sizeof why, "refused: CR0.WP clear");
     } else if (env->cr[4] & ~ENGINE_CR4) {
         snprintf(why, sizeof why, "refused: CR4 bits 0x%" PRIx64, (uint64_t)env->cr[4] & ~ENGINE_CR4);
-    } else if ((env->mxcsr & 0x1F80) != 0x1F80) {
-        snprintf(why, sizeof why, "refused: unmasked SSE exceptions");
     } else if (!QTAILQ_EMPTY(&cs->breakpoints) || cpu_single_stepping(cs)) {
         snprintf(why, sizeof why, "refused: debugger attached");
     }
@@ -1237,6 +1610,7 @@ static const TcgHandoffOps hvdbt_ops = {
     .run = hvdbt_run,
     .kick = hvdbt_kick,
     .note_write = hvdbt_note_write,
+    .apic_set_irq = hvdbt_apic_try_inject,
 };
 
 static void __attribute__((constructor)) hvdbt_init(void)

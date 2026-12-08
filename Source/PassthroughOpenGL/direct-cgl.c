@@ -12,6 +12,7 @@
 #define VIM_HAS_IOSURFACE 0
 #endif
 #include <pthread.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,8 +34,13 @@ extern int DGImportDrawable(const void *,int,int,size_t,int);
 extern int DGSnapshotDrawableTexture(GLenum,GLint,int,int,int);
 extern int DGImportIOSurfaceTexture(unsigned,int,int,const void *,size_t);
 extern int DGImportIOSurfaceTextureFormat(unsigned,unsigned,unsigned,int,int,const void *,size_t);
+extern uint64_t DGQueryCLShareGroupToken(void *);
+extern int DGImportVideoIOSurface(uint64_t,GLenum,GLenum,GLsizei,GLsizei,GLenum,GLenum,GLuint);
 extern int DGFlushIOSurfaceState(int,uint32_t *,struct DGIosurfaceWrite *,unsigned,unsigned *);
 extern int DGReadIOSurfaceTextureElements(GLuint,uint64_t,unsigned,unsigned,void *,size_t,unsigned);
+extern uint32_t DGPreparePersistentReadRows(void *,size_t,unsigned,unsigned,unsigned);
+extern void DGReleasePersistentReadToken(void *,uint32_t);
+extern int DGReadIOSurfaceRowsWithToken(GLuint,uint64_t,unsigned,unsigned,unsigned,uint32_t);
 typedef void *DGContextHandle;
 extern DGContextHandle DGCreateContext(const int *,DGContextHandle);
 extern GLboolean DGMakeCurrent(DGContextHandle,void *,GLenum,GLsizei,GLsizei);
@@ -67,11 +73,20 @@ struct VIMSurface {
     void *surface; // retained CF object; never populated before IOSurface exists
     uint32_t seed;
     uint64_t gpu_serial;
+    uint32_t read_scatter_token;
+    void *read_scatter_base;
+    size_t read_scatter_stride;
+    void *read_scatter_backend;
+    uint32_t pvg_gpu_lease;
+    void *pvg_lease_backend;
+    uint64_t pvg_object,pvg_incarnation;
     struct VIMSurface *next;
 };
 struct VIMAppleObject;
 struct VIMCGSTexture;
-struct VIMShareGroup { unsigned refs,surface_count,cgs_count; struct VIMSurface *surfaces; struct VIMCGSTexture *cgs_textures; struct VIMAppleObject *objects; pthread_mutex_t lock; uint64_t framebuffer_epoch __attribute__((aligned(8))); unsigned front_publication_required; };
+#define VIM_CL_SG_MAGIC UINT64_C(0x56494D434C534731)
+struct VIMCLShareGroupHandle { uint64_t magic; uint64_t host_token; };
+struct VIMShareGroup { unsigned refs,surface_count,cgs_count; struct VIMSurface *surfaces; struct VIMCGSTexture *cgs_textures; struct VIMAppleObject *objects; pthread_mutex_t lock; uint64_t framebuffer_epoch __attribute__((aligned(8))); unsigned front_publication_required; struct VIMCLShareGroupHandle cl_sg_handle; };
 struct VIMFramebufferAttachment { GLuint framebuffer,texture;uint64_t epoch;int valid; };
 struct VIMPixelTransfer { GLint length,alignment;int pack,changed; };
 struct VIMCGSDrawable;
@@ -100,6 +115,7 @@ struct VIMContext {
     mach_port_t idle_drawable_connections[2]; /* Unbound 2D clients, GLI-owned. */
     unsigned idle_drawable_connection_count;
     struct VIMDeferRejections defer_rejections;
+    int gpu_present_pending; /* Tiger: a framebuffer copy sealed a version the flush must present */
     unsigned debug_initialized,debug_messages;
     GLuint next_fence;
     struct VIMAppleFence *fences;
@@ -470,6 +486,43 @@ CGLError CGLSetCurrentContext(CGLContextObj ctx)
 }
 CGLContextObj CGLRetainContext(CGLContextObj c) { if(c) __sync_add_and_fetch(&VIM(c)->refs,1); return c; }
 GLuint CGLGetContextRetainCount(CGLContextObj c) { return c ? VIM(c)->refs : 0; }
+#if defined(VIM_PASSTHROUGH_OPENGL_BACKEND) && defined(VIM_GLI_PLUGIN) && VIM_GLI_DISPATCH_COUNT == 975
+extern uint32_t DGAcquireSurface(uint64_t,uint64_t,int,int);
+extern int DGBindSurface(uint32_t,unsigned);
+extern int DGReleaseSurfaceInContext(void *,uint32_t);
+static int VIMLookupPVGHostSurface(IOSurfaceRef,int,int,uint64_t *,uint64_t *);
+static void VIMMarkPVGHostSurfaceConsumed(uint64_t,uint64_t);
+#endif
+static void VIMFreeSurface(struct VIMSurface *s)
+{
+    if(!s)return;
+    if(s->read_scatter_token && s->read_scatter_backend)
+        DGReleasePersistentReadToken(s->read_scatter_backend,s->read_scatter_token);
+#if defined(VIM_PASSTHROUGH_OPENGL_BACKEND) && defined(VIM_GLI_PLUGIN) && VIM_GLI_DISPATCH_COUNT == 975
+    if(s->pvg_gpu_lease && s->pvg_lease_backend)
+        DGReleaseSurfaceInContext(s->pvg_lease_backend,s->pvg_gpu_lease);
+#endif
+    if(s->surface)CFRelease(s->surface);
+    free(s);
+}
+static void VIMDetachSurfaceBackend(struct VIMShareGroup *group,void *backend)
+{
+    if(!group || !backend)return;
+    pthread_mutex_lock(&group->lock);
+    for(struct VIMSurface *s=group->surfaces;s;s=s->next){
+        if(s->read_scatter_backend==backend){
+            if(s->read_scatter_token)DGReleasePersistentReadToken(backend,s->read_scatter_token);
+            s->read_scatter_token=0;s->read_scatter_backend=NULL;s->read_scatter_base=NULL;s->read_scatter_stride=0;
+        }
+#if defined(VIM_PASSTHROUGH_OPENGL_BACKEND) && defined(VIM_GLI_PLUGIN) && VIM_GLI_DISPATCH_COUNT == 975
+        if(s->pvg_lease_backend==backend){
+            if(s->pvg_gpu_lease)DGReleaseSurfaceInContext(backend,s->pvg_gpu_lease);
+            s->pvg_gpu_lease=0;s->pvg_lease_backend=NULL;
+        }
+#endif
+    }
+    pthread_mutex_unlock(&group->lock);
+}
 void CGLReleaseContext(CGLContextObj ctx)
 {
     if(!ctx || __sync_sub_and_fetch(&VIM(ctx)->refs,1)) return;
@@ -489,14 +542,19 @@ void CGLReleaseContext(CGLContextObj ctx)
     VIMDestroyCGSContext(c);
 #endif
     VIMDestroyAppleFences(c);
+    VIMDetachSurfaceBackend(c->group,c->backend);
     if(current==ctx) CGLSetCurrentContext(NULL);
     if(bound==ctx->rend)VIMCacheBinding(NULL);
     if(backend_current==c->backend) backend_current=NULL;
     DGDestroyContext(c->backend);
     VIMForgetAppleOwner(c);
     if(!__sync_sub_and_fetch(&c->group->refs,1)) {
+        if(c->group->cl_sg_handle.host_token) {
+            void (*unreg_cl_sg)(void *)=(void (*)(void *))dlsym(RTLD_DEFAULT,"VIMOpenCLUnregisterGLShareGroup");
+            if(unreg_cl_sg)unreg_cl_sg(&c->group->cl_sg_handle);
+        }
         struct VIMSurface *s=c->group->surfaces;
-        while(s) { struct VIMSurface *next=s->next; CFRelease(s->surface); free(s); s=next; }
+        while(s) { struct VIMSurface *next=s->next; VIMFreeSurface(s); s=next; }
         VIMDestroyAppleObjects(c->group);
         pthread_mutex_destroy(&c->group->lock); free(c->group);
     }
@@ -578,6 +636,27 @@ const char *CGLErrorString(CGLError error)
  * completion back at Finish. This is explicitly NOT the final shared-backing
  * implementation; it establishes the CGL surface contract before a kext. */
 #if VIM_HAS_IOSURFACE
+static int VIMTryImportHostVideoIOSurface(IOSurfaceRef surface,GLenum target,GLenum internal,
+    GLsizei width,GLsizei height,GLenum format,GLenum type,GLuint plane)
+{
+    if(!surface || target!=GL_TEXTURE_RECTANGLE_ARB)return 0;
+    CFTypeRef v_tok=IOSurfaceCopyValue(surface,CFSTR("VIMHostVideoSurfaceToken"));
+    if(!v_tok)return 0;
+    int64_t tok=0;
+    int tok_ok=(CFGetTypeID(v_tok)==CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)v_tok,kCFNumberSInt64Type,&tok) && tok!=0);
+    CFRelease(v_tok);
+    if(!tok_ok)return 0;
+    CFTypeRef v_seed=IOSurfaceCopyValue(surface,CFSTR("VIMHostVideoSurfaceSeed"));
+    if(!v_seed)return 0;
+    int32_t stamped_seed=0;
+    int seed_ok=(CFGetTypeID(v_seed)==CFNumberGetTypeID() &&
+                 CFNumberGetValue((CFNumberRef)v_seed,kCFNumberSInt32Type,&stamped_seed) &&
+                 stamped_seed==(int32_t)IOSurfaceGetSeed(surface));
+    CFRelease(v_seed);
+    if(!seed_ok)return 0;
+    return DGImportVideoIOSurface((uint64_t)tok,target,internal,width,height,format,type,plane);
+}
 CGLError CGLTexImageIOSurface2D(CGLContextObj ctx,GLenum target,GLenum internal,
     GLsizei width,GLsizei height,GLenum format,GLenum type,IOSurfaceRef surface,GLuint plane)
 {
@@ -607,6 +686,62 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx,GLenum target,GLenum internal,
     VIMFlushBeforeTextureDelete(ctx->rend,1,&replacing_texture);
     struct VIMSurface *s=calloc(1,sizeof(*s));
     if(!s) { VIMRestoreGLI(previous,ctx->rend); return kCGLBadAlloc; }
+#if defined(VIM_PASSTHROUGH_OPENGL_BACKEND) && defined(VIM_GLI_PLUGIN) && VIM_GLI_DISPATCH_COUNT == 975
+    uint64_t pvg_obj=0,pvg_inc=0;
+    if(target==GL_TEXTURE_RECTANGLE_ARB && plane==0 &&
+       format==GL_BGRA && type==GL_UNSIGNED_INT_8_8_8_8_REV &&
+       VIMLookupPVGHostSurface(surface,width,height,&pvg_obj,&pvg_inc)) {
+        uint32_t lease=DGAcquireSurface(pvg_obj,pvg_inc,width,height);
+        if(lease && DGBindSurface(lease,internal)) {
+            s->pvg_gpu_lease=lease;s->pvg_lease_backend=VIM(ctx)->backend;
+            s->pvg_object=pvg_obj;s->pvg_incarnation=pvg_inc;
+            s->seed=IOSurfaceGetSeed(surface);
+            s->texture=(GLuint)texture;s->target=target;s->internal=internal;s->width=width;s->height=height;
+            s->format=format;s->type=type;s->element_bytes=element_bytes;s->plane=plane;
+            s->surface=(IOSurfaceRef)CFRetain(surface);
+            VIMMarkPVGHostSurfaceConsumed(pvg_obj,pvg_inc);
+            struct VIMShareGroup *group=VIM(ctx)->group;
+            pthread_mutex_lock(&group->lock);
+            int replacing=0;
+            struct VIMSurface **cursor=&group->surfaces;
+            while(*cursor) {
+                if((*cursor)->texture==s->texture) {
+                    struct VIMSurface *old=*cursor; *cursor=old->next;
+                    VIMFreeSurface(old); replacing=1;break;
+                }
+                cursor=&(*cursor)->next;
+            }
+            s->next=group->surfaces; group->surfaces=s;
+            if(!replacing) __atomic_add_fetch(&group->surface_count,1,__ATOMIC_RELEASE);
+            pthread_mutex_unlock(&group->lock);
+            VIMRestoreGLI(previous,ctx->rend);
+            return kCGLNoError;
+        }
+        if(lease)DGReleaseSurfaceInContext(VIM(ctx)->backend,lease);
+    }
+#endif
+    if(VIMTryImportHostVideoIOSurface(surface,target,internal,width,height,format,type,plane)) {
+        s->seed=IOSurfaceGetSeed(surface);
+        s->texture=(GLuint)texture;s->target=target;s->internal=internal;s->width=width;s->height=height;
+        s->format=format;s->type=type;s->element_bytes=element_bytes;s->plane=plane;
+        s->surface=(IOSurfaceRef)CFRetain(surface);
+        struct VIMShareGroup *group=VIM(ctx)->group;
+        pthread_mutex_lock(&group->lock);
+        int replacing=0;
+        struct VIMSurface **cursor=&group->surfaces;
+        while(*cursor) {
+            if((*cursor)->texture==s->texture) {
+                struct VIMSurface *old=*cursor; *cursor=old->next;
+                VIMFreeSurface(old); replacing=1;break;
+            }
+            cursor=&(*cursor)->next;
+        }
+        s->next=group->surfaces; group->surfaces=s;
+        if(!replacing) __atomic_add_fetch(&group->surface_count,1,__ATOMIC_RELEASE);
+        pthread_mutex_unlock(&group->lock);
+        VIMRestoreGLI(previous,ctx->rend);
+        return kCGLNoError;
+    }
     if(IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL)) {
         free(s); VIMRestoreGLI(previous,ctx->rend); return kCGLBadDrawable;
     }
@@ -641,7 +776,7 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx,GLenum target,GLenum internal,
     while(*cursor) {
         if((*cursor)->texture==s->texture) {
             struct VIMSurface *old=*cursor; *cursor=old->next;
-            CFRelease(old->surface); free(old); replacing=1;break;
+            VIMFreeSurface(old); replacing=1;break;
         }
         cursor=&(*cursor)->next;
     }
@@ -657,7 +792,44 @@ CGLError CGLTexImageIOSurface2D(CGLContextObj ctx,GLenum target,GLenum internal,
  * share-group lock and has bound this renderer context. */
 static void VIMRefreshSurface(struct VIMSurface *s)
 {
+#if defined(VIM_PASSTHROUGH_OPENGL_BACKEND) && defined(VIM_GLI_PLUGIN) && VIM_GLI_DISPATCH_COUNT == 975
+    if(s->pvg_gpu_lease) {
+        uint64_t cur_obj=0,cur_inc=0;
+        if(VIMLookupPVGHostSurface(s->surface,s->width,s->height,&cur_obj,&cur_inc)) {
+            if(cur_obj==s->pvg_object && cur_inc==s->pvg_incarnation) {
+                VIMMarkPVGHostSurfaceConsumed(cur_obj,cur_inc);
+                s->seed=IOSurfaceGetSeed(s->surface);
+                return;
+            }
+            uint32_t lease=DGAcquireSurface(cur_obj,cur_inc,s->width,s->height);
+            if(lease) {
+                GLint texture=0;
+                glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB,&texture);
+                glBindTexture(GL_TEXTURE_RECTANGLE_ARB,s->texture);
+                int ok=DGBindSurface(lease,s->internal);
+                glBindTexture(GL_TEXTURE_RECTANGLE_ARB,(GLuint)texture);
+                if(ok) {
+                    if(s->pvg_lease_backend)DGReleaseSurfaceInContext(s->pvg_lease_backend,s->pvg_gpu_lease);
+                    s->pvg_gpu_lease=lease;s->pvg_lease_backend=((struct VIMContext *)bound)->backend;
+                    s->pvg_object=cur_obj;s->pvg_incarnation=cur_inc;
+                    VIMMarkPVGHostSurfaceConsumed(cur_obj,cur_inc);
+                    s->seed=IOSurfaceGetSeed(s->surface);
+                    return;
+                }
+                DGReleaseSurfaceInContext(((struct VIMContext *)bound)->backend,lease);
+            }
+        }
+    }
+#endif
     if(s->seed==IOSurfaceGetSeed(s->surface)) return;
+    {
+        GLint texture=0;
+        glGetIntegerv(s->target==GL_TEXTURE_2D ? GL_TEXTURE_BINDING_2D : GL_TEXTURE_BINDING_RECTANGLE_ARB,&texture);
+        glBindTexture(s->target,s->texture);
+        int video_ok=VIMTryImportHostVideoIOSurface(s->surface,s->target,s->internal,s->width,s->height,s->format,s->type,s->plane);
+        glBindTexture(s->target,(GLuint)texture);
+        if(video_ok){s->seed=IOSurfaceGetSeed(s->surface);return;}
+    }
     uint32_t seed=0;
     if(IOSurfaceLock(s->surface,kIOSurfaceLockReadOnly,&seed)) return;
     if(s->seed!=seed) {
@@ -765,14 +937,36 @@ static struct DGIosurfaceWrite *VIMSurfaceWriteBuffer(unsigned capacity,struct D
 }
 static void VIMPublishIOSurfaceWritesLocked(GLIContext opaque,const struct DGIosurfaceWrite *writes,unsigned count)
 {
-    struct VIMShareGroup *group=((struct VIMContext *)opaque)->group;
+    struct VIMContext *vc=(struct VIMContext *)opaque;
+    struct VIMShareGroup *group=vc->group;
     for(unsigned i=0;i<count;++i)for(struct VIMSurface *s=group->surfaces;s;s=s->next){
         if(s->texture!=writes[i].texture||s->gpu_serial==writes[i].serial)continue;
         uint32_t seed=0;
         if(IOSurfaceLock(s->surface,0,&seed))break;
-        if(DGReadIOSurfaceTextureElements(s->texture,writes[i].serial,s->width,s->height,
-                   IOSurfaceGetBaseAddressOfPlane(s->surface,s->plane),IOSurfaceGetBytesPerRowOfPlane(s->surface,s->plane),s->element_bytes))
-            s->gpu_serial=writes[i].serial;
+        void *base=IOSurfaceGetBaseAddressOfPlane(s->surface,s->plane);
+        size_t stride=IOSurfaceGetBytesPerRowOfPlane(s->surface,s->plane);
+        int read_ok=0;
+        if(base) {
+            if(s->read_scatter_token && (s->read_scatter_base!=base || s->read_scatter_stride!=stride ||
+                                         s->read_scatter_backend!=vc->backend)) {
+                DGReleasePersistentReadToken(s->read_scatter_backend,s->read_scatter_token);
+                s->read_scatter_token=0;s->read_scatter_backend=NULL;s->read_scatter_base=NULL;s->read_scatter_stride=0;
+            }
+            if(!s->read_scatter_token) {
+                uint32_t tok=DGPreparePersistentReadRows(base,stride,(unsigned)s->width,(unsigned)s->height,s->element_bytes);
+                if(tok) {
+                    s->read_scatter_token=tok;s->read_scatter_base=base;
+                    s->read_scatter_stride=stride;s->read_scatter_backend=vc->backend;
+                }
+            }
+            if(s->read_scatter_token)
+                read_ok=DGReadIOSurfaceRowsWithToken(s->texture,writes[i].serial,(unsigned)s->width,(unsigned)s->height,
+                    s->element_bytes,s->read_scatter_token)==1;
+            else
+                read_ok=DGReadIOSurfaceTextureElements(s->texture,writes[i].serial,(unsigned)s->width,(unsigned)s->height,
+                    base,stride,s->element_bytes);
+        }
+        if(read_ok)s->gpu_serial=writes[i].serial;
         IOSurfaceUnlock(s->surface,0,NULL);
         s->seed=IOSurfaceGetSeed(s->surface);
         break;
@@ -873,7 +1067,7 @@ static void VIMForgetIOSurfaces(GLIContext opaque,GLsizei count,const GLuint *te
         int remove=0;
         for(GLsizei i=0;i<count;++i) if((*p)->texture==textures[i]) { remove=1; break; }
         if(remove) {
-            struct VIMSurface *old=*p; *p=old->next; CFRelease(old->surface); free(old);
+            struct VIMSurface *old=*p; *p=old->next; VIMFreeSurface(old);
             __atomic_sub_fetch(&group->surface_count,1,__ATOMIC_RELEASE);
         } else p=&(*p)->next;
     }

@@ -67,6 +67,7 @@
 #include "emulate/x86_emu.h"
 #include "x86_task.h"
 #include "x86hvf.h"
+#include "../tcg/system/vim-video-hc.h"
 
 #include <Hypervisor/hv.h>
 #include <Hypervisor/hv_vmx.h>
@@ -974,7 +975,33 @@ static int hvf_handle_vmexit(CPUState *cpu)
             /* CPUID1.ecx.OSXSAVE needs to know CR4 */
             env->cr[4] = rvmcs(cpu->accel->fd, VMCS_GUEST_CR4);
         }
-        hvf_cpu_x86_cpuid(env, rax, rcx, &rax, &rbx, &rcx, &rdx);
+        uint32_t hc_out[4] = { 0, 0, 0, 0 };
+        bool hc_handled = false;
+        if (rax == 0x40000560u) {
+            /* Direct hardware-video hypercall, as in the TCG CPUID helper.
+             * Without it Intel guests fall back to the virtio-serial relay,
+             * which stalls on frames over a few MiB. The handler walks the
+             * guest page tables itself and may wait on VideoToolbox, so it
+             * runs without the BQL, as it does under TCG. */
+            uint64_t args_va = ((uint64_t)rdx << 32) | rbx;
+            uint64_t cr0 = rvmcs(cpu->accel->fd, VMCS_GUEST_CR0);
+            uint64_t cr3 = rvmcs(cpu->accel->fd, VMCS_GUEST_CR3);
+            uint64_t cr4 = rvmcs(cpu->accel->fd, VMCS_GUEST_CR4);
+            uint64_t efer = rvmcs(cpu->accel->fd, VMCS_GUEST_IA32_EFER);
+            uint32_t cpl = (rvmcs(cpu->accel->fd, VMCS_GUEST_SS_ACCESS_RIGHTS) >> 5) & 3;
+            bql_unlock();
+            hc_handled = vim_video_hc_cpuid(cpu, rax, rcx, args_va, cr3, cr0,
+                                            cr4, efer, cpl, hc_out);
+            bql_lock();
+        }
+        if (hc_handled) {
+            rax = hc_out[0];
+            rbx = hc_out[1];
+            rcx = hc_out[2];
+            rdx = hc_out[3];
+        } else {
+            hvf_cpu_x86_cpuid(env, rax, rcx, &rax, &rbx, &rcx, &rdx);
+        }
 
         wreg(cpu->accel->fd, HV_X86_RAX, rax);
         wreg(cpu->accel->fd, HV_X86_RBX, rbx);

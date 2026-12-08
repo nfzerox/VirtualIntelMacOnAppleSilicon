@@ -128,11 +128,25 @@ static BOOL JobLoaded(CFStringRef label){return VIMOpenGLSystemJobLoaded(label);
 static NSString *First(VIMAccountRecord *record,NSString *attribute) {
     NSArray *values=[record valuesForAttribute:attribute error:NULL];return [values count]?[values objectAtIndex:0]:nil;
 }
+/*
+ * The shell a new account gets on this release: Catalina and later create
+ * accounts with zsh; with bash, Terminal shows "The default interactive shell
+ * is now zsh" on every launch, which a real Mac never does.
+ */
+static NSString *VIMDefaultUserShell(void)
+{
+#if defined(VIM_MODERN_ACCOUNT_SETUP)
+    NSOperatingSystemVersion v=[[NSProcessInfo processInfo] operatingSystemVersion];
+    if(v.majorVersion>10||(v.majorVersion==10&&v.minorVersion>=15))return @"/bin/zsh";
+#endif
+    return @"/bin/bash";
+}
 /* Setup Assistant names the computer after its first account; automatic
  * setup skips Setup Assistant, which otherwise leaves 10.4–10.12 with no
  * Sharing name or Finder sidebar device. Apply the same convention natively
  * ("name's Mac", Bonjour "names-Mac"), never replacing an existing name. */
 #import <SystemConfiguration/SCPreferencesSetSpecific.h> /* not in 10.4's umbrella header */
+
 static BOOL NameComputer(NSString *name){
     SCPreferencesRef prefs=SCPreferencesCreate(NULL,CFSTR("com.virtualintelmac.account"),NULL);
     if(!prefs)return NO;
@@ -388,7 +402,7 @@ int main(int argc,char **argv) {@autoreleasepool {
             [NSArray arrayWithObject:guid],kODAttributeTypeGUID,[NSArray arrayWithObject:uid],kODAttributeTypeUniqueID,
             [NSArray arrayWithObject:@"20"],kODAttributeTypePrimaryGroupID,[NSArray arrayWithObject:name],kODAttributeTypeFullName,
             [NSArray arrayWithObject:[@"/Users/" stringByAppendingString:name]],kODAttributeTypeNFSHomeDirectory,
-            [NSArray arrayWithObject:@"/bin/bash"],kODAttributeTypeUserShell,
+            [NSArray arrayWithObject:VIMDefaultUserShell()],kODAttributeTypeUserShell,
             [NSArray arrayWithObject:@"********"],kODAttributeTypePassword,nil];
         record=[node createRecordWithRecordType:kODRecordTypeUsers name:name attributes:attributes error:NULL];
         if(!record)return Failure("creating the authorized local account");

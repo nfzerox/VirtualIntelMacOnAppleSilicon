@@ -26,16 +26,6 @@ NS_INLINE BOOL VIMIsPostBigSurGuest(NSString *guest) {
     return [@[@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
 }
 
-// Keep newer guest bring-up available without advertising it in the release
-// wizard. This is a creation policy, not a restriction on existing VM boots.
-NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
-    if(experimental)return VIMSupportedGuests();
-    NSMutableArray<NSString *> *guests=[NSMutableArray array];
-    for(NSString *guest in VIMSupportedGuests())
-        if(!VIMIsPostBigSurGuest(guest))[guests addObject:guest];
-    return guests;
-}
-
 // Budget populated System/Data bytes, their sparse QCOW2 export and working
 // headroom, not the virtual disk's capacity. Downloads are counted separately.
 // Includes room for the original System extraction before compression/sealing.
@@ -48,10 +38,6 @@ NS_INLINE uint64_t VIMAssistantHostScratchGiB(NSString *guest) {
 NS_INLINE BOOL VIMIsPreLionGuest(NSString *guest) {
     return [@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest];
 }
-
-NS_INLINE BOOL VIMOpenGLRendererMemoryInBytes(NSString *guest) {return [guest isEqual:@"leopard"];}
-
-NS_INLINE BOOL VIMOpenGLFlushPublishesBack(NSString *guest) {return !VIMIsPreLionGuest(guest);}
 
 NS_INLINE NSString *VIMCameraDeviceSuffix(NSString *guest) {return VIMIsPreLionGuest(guest)?@",isight=on":@"";}
 
@@ -71,21 +57,37 @@ NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configur
     return VIMUsesVirtIONetwork(guest)?@"virtio-net-pci":@"e1000-82545em";
 }
 
-/// Ventura and later ship only the Haswell-subtype Intel Cryptex cache.
-/// Penryn selects x86_64 instead of x86_64h, leaving even launchd without
-/// libSystem. Present a real emulated Haswell feature set, not just a label
-/// or a forced dyld subtype. Older guests retain their qualified CPU model.
-/// QEMU's noTSX alias defaults to stepping 1, which XNU rejects as pre-C0.
+/// Catalina and later ship or commonly carry Haswell-subtype (x86_64h) dyld
+/// shared caches (Ventura+ ship only x86_64h). Penryn selects x86_64 instead of
+/// x86_64h, leaving Ventura+ without libSystem and forcing x86_64h-only
+/// Catalina/Big Sur/Monterey VMs to load every framework privately (5-10x slower).
+/// On Haswell, macOS 10.15-12 dyld automatically falls back to x86_64 if x86_64h
+/// is absent. QEMU's noTSX alias defaults to stepping 1, which XNU rejects as pre-C0.
+/// Mavericks through Mojave know Haswell, but ship with Penryn (no AVX/AVX2/
+/// FMA/BMI) until the wider CPU is qualified on them: opt in with
+/// `defaults write com.mac.virtualintelmac VIMEnableHaswellForOlderGuests -bool YES`.
+NS_INLINE BOOL VIMOlderGuestUsesHaswell(NSString *guest) {
+    return [@[@"mavericks",@"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"] containsObject:guest?:@""]&&
+        [NSUserDefaults.standardUserDefaults boolForKey:@"VIMEnableHaswellForOlderGuests"];
+}
 NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
-    BOOL cryptex=[@[@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
-    NSString *model=cryptex?
+    BOOL modern=[@[@"catalina",@"bigsur",@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];
+    BOOL haswell=modern||VIMOlderGuestUsesHaswell(guest);
+    NSString *model=haswell?
         @"Haswell-noTSX,stepping=4,vendor=GenuineIntel,+pcid,-tsc-deadline,-invpcid":
         @"Penryn,vendor=GenuineIntel,+sse4.2,+popcnt,+aes,+pclmulqdq,+pcid";
     // ARM TCG has an explicit virtual timestamp rate. Preserve older guests'
     // clock-discovery path only there; Intel HVF must retain its existing
     // frequency leaves and hardware counter.
-    if(appleSilicon)model=[model stringByAppendingString:cryptex?
+    if(appleSilicon)model=[model stringByAppendingString:modern?
         @",tsc-frequency=1200000000":@",tsc-frequency=1200000000,vmware-cpuid-freq=off"];
+    // Mojave and later name the processor from SMBIOS type 131, which
+    // OpenCore derives from the brand string. QEMU's model names ("Penryn
+    // Class Core 2", "Core Processor (Haswell...)") parse as no known family,
+    // so About This Mac showed "Unknown". Use Intel's own brand format,
+    // without a clock that would disagree with the reported speed.
+    if(haswell)model=[model stringByAppendingString:@",model-id=Intel(R) Core(TM) i7 CPU"];
+    else if([guest isEqual:@"mojave"])model=[model stringByAppendingString:@",model-id=Intel(R) Core(TM)2 Duo CPU"];
     return model;
 }
 
@@ -143,4 +145,49 @@ NS_INLINE NSString *VIMInstallAssistantAppName(NSString *guest) {
     NSString *release=VIMReleaseNameForGuest(guest);
     return release&&(VIMIsAssistantGuest(guest)||[@[@"highsierra",@"mojave",@"catalina"] containsObject:guest])?
         [NSString stringWithFormat:@"Install macOS %@.app",release]:nil;
+}
+
+/// Minimum virtual disk size (in GB) appropriate for each guest OS.
+NS_INLINE NSUInteger VIMMinimumDiskGiBForGuest(NSString *guest) {
+    if([guest isEqual:@"tiger"])return 16;
+    if([@[@"leopard",@"snowleopard"] containsObject:guest?:@""])return 20;
+    if([@[@"lion",@"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra"] containsObject:guest?:@""])return 24;
+    return 40;
+}
+
+/// Realistic host free space (in GiB) needed to prepare/install a guest on the
+/// target library volume. Sparse QCOW2 disks only consume populated bytes, so
+/// classic OS X releases do not require modern macOS installer headroom.
+NS_INLINE uint64_t VIMRequiredFreeSpaceGiBForGuest(NSString *guest,BOOL hostInstall,BOOL downloadOnly,BOOL cachedDownload,BOOL hasMedia,BOOL isAssistantApp) {
+    NSString *key=guest?:@"";
+    if(downloadOnly) {
+        NSNumber *dl=@{@"tiger":@5,@"leopard":@8,@"snowleopard":@8,
+                       @"lion":@7,@"mountainlion":@7,@"mavericks":@7,@"yosemite":@7,@"elcapitan":@7,@"sierra":@7,
+                       @"highsierra":@8,@"mojave":@8,@"catalina":@10,
+                       @"bigsur":@14,@"monterey":@14,@"ventura":@15,@"sonoma":@16,@"sequoia":@18,@"tahoe":@20}[key];
+        return dl?dl.unsignedLongLongValue:10;
+    }
+    if(hostInstall) {
+        if([key isEqual:@"tiger"])return cachedDownload?8:12;
+        if([@[@"leopard",@"snowleopard"] containsObject:key])return cachedDownload?14:20;
+        if([@[@"lion",@"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra"] containsObject:key])return cachedDownload?14:20;
+        if([@[@"highsierra",@"mojave"] containsObject:key])return cachedDownload?18:24;
+        if([key isEqual:@"catalina"])return cachedDownload?28:36;
+        if(VIMIsAssistantGuest(key)) {
+            uint64_t downloadGiB=[@{@"bigsur":@12,@"monterey":@12,@"ventura":@13,@"sonoma":@14,
+                @"sequoia":@16,@"tahoe":@18}[key] unsignedLongLongValue];
+            return VIMAssistantHostScratchGiB(key)+((cachedDownload||isAssistantApp)?0:downloadGiB);
+        }
+        return cachedDownload?18:24;
+    }
+    NSDictionary *budgets=@{
+        @"tiger":@[@8,@12],@"leopard":@[@12,@18],@"snowleopard":@[@12,@18],
+        @"lion":@[@14,@20],@"mountainlion":@[@14,@20],@"mavericks":@[@14,@20],
+        @"yosemite":@[@14,@20],@"elcapitan":@[@14,@20],@"sierra":@[@14,@20],
+        @"highsierra":@[@18,@24],@"mojave":@[@18,@24],@"catalina":@[@22,@30],
+        @"bigsur":@[@28,@64],@"monterey":@[@30,@66],@"ventura":@[@32,@68],
+        @"sonoma":@[@34,@74],@"sequoia":@[@38,@80],@"tahoe":@[@42,@90]
+    };
+    NSArray *budget=budgets[key]?:@[@18,@24];
+    return [budget[hasMedia?0:1] unsignedLongLongValue];
 }

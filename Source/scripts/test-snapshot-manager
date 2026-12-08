@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+source_dir="$(cd "$(dirname "$0")/.." && pwd)"
+qemu_image="${1:-$(command -v qemu-img || true)}"
+[[ -x "$qemu_image" ]] || { echo 'Pass qemu-img as the first argument.' >&2; exit 64; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/vim-snapshot-manager.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+xcrun clang -fobjc-arc -fmodules -Wall -Wextra -Wno-unused-parameter \
+    -mmacosx-version-min=11.0 -arch arm64 -arch x86_64 \
+    -fmodules-cache-path="$work/Modules" -I "$source_dir/VirtualIntelMac" \
+    "$source_dir/probes/snapshot-manager-tests.m" "$source_dir/VirtualIntelMac/VIMSnapshotManager.m" \
+    -framework Cocoa -o "$work/snapshot-manager-tests"
+"$work/snapshot-manager-tests" "$qemu_image"

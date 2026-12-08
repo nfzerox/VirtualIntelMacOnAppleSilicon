@@ -9,7 +9,7 @@
 #include <string.h>
 #include <limits.h>
 #include <errno.h>
-#define DG_MEMORY_RING_BYTES (64u*1024u)
+#define DG_MEMORY_RING_BYTES (256u*1024u)
 #define DG_MEMORY_STREAM_LIMIT 128u /* Same bound as the research device. */
 struct DGMemoryRing {
     size_t first,used;
@@ -48,6 +48,7 @@ static void DGMemoryWake(struct DGMemoryStream *s)
 }
 static void *DGMemoryRun(void *opaque)
 {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
     struct DGMemoryStream *s=opaque;s->worker(s);
     pthread_mutex_lock(&s->lock);s->closed=s->worker_finished=1;DGMemoryWake(s);
     unsigned destroy=!--s->refs;pthread_mutex_unlock(&s->lock);
@@ -133,9 +134,9 @@ static ssize_t DGMemoryVectorIO(struct DGMemoryStream *s,int server,int writing,
                 destination+=n;left-=n;done+=n;r->borrowed_offset+=n;r->borrowed_remaining-=n;
             }
         }
-        /* Wake the borrowing owner even if another writer is also waiting
-         * behind it. A signal could choose that writer and strand the owner. */
-        pthread_cond_broadcast(&s->writable[direction]);
+        /* Wake the borrowing owner only once its entire borrowed transfer has
+         * been consumed, avoiding spurious lock contention on partial chunks. */
+        if(!r->borrowed_remaining)pthread_cond_broadcast(&s->writable[direction]);
         pthread_mutex_unlock(&s->lock);return (ssize_t)done;
     }
     size_t available=writing?DG_MEMORY_RING_BYTES-r->used:r->used;

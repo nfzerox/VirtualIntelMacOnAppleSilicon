@@ -8,21 +8,6 @@ static inline BOOL VIMCPUUsesEmulation(NSDictionary *configuration,BOOL appleSil
     if(!appleSilicon)return NO; // Intel hosts use native HVF, even for an ARM-created Mac.
     return [VIMCPUBackend(configuration) isEqual:@"tcg"];
 }
-// 2.2.1 Hybrid Hypervisor enforces MAX_VCPUS = 8 and GPA ramTop <= 32 GiB
-// (with Q35 placing 2 GiB below 4 GiB, ramBytes <= 30 GiB = 30720 MiB).
-static const NSUInteger VIMHybridMaximumVCPUs=8;
-static const NSUInteger VIMHybridMaximumMemoryMiB=30*1024;
-static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BOOL appleSilicon) {
-    NSUInteger host=MAX((NSUInteger)1,NSProcessInfo.processInfo.processorCount);
-    NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?VIMHybridMaximumVCPUs:64;
-    return MIN(cap,host);
-}
-static inline NSUInteger VIMMaximumMemoryMiB(NSDictionary *configuration,BOOL appleSilicon) {
-    NSUInteger hostMiB=(NSUInteger)MAX(1024ULL,NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL));
-    if(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))
-        return MIN(VIMHybridMaximumMemoryMiB,hostMiB);
-    return MIN((NSUInteger)(1024ULL*1024ULL),hostMiB);
-}
 
 // Runtime-only regression comparisons stay in the normally signed app, with
 // its existing privacy identity and document handling. Scope the override to
@@ -59,12 +44,12 @@ static inline BOOL VIMApplyTCGReferenceEnvironment(NSMutableDictionary *environm
     return YES;
 }
 
-// Exclude unqualified research presets from ordinary launches. Qualified engine
-// optimizations are defaults, not another set of user-facing switches.
+// Keep qualified engine optimizations enabled while keeping diagnostic/profiling
+// modes and opt-in experiments disabled in ordinary launches.
 static inline NSDictionary<NSString *,NSString *> *VIMHybridBaselineEnvironment(void) {
-    return @{@"LC_HVDBT_KEEP_KPTI":@"0",@"LC_HVDBT_INLINE_SHR8":@"0",
-        @"LC_HVDBT_PTE_SAME64":@"0",@"LC_HVDBT_RETAIN_SHARED_DEAD":@"0",
-        @"LC_HVDBT_KEEPER_INACTIVE_GUARD":@"0",
+    return @{@"LC_HVDBT_KEEP_KPTI":@"0",@"LC_HVDBT_INLINE_SHR8":@"1",
+        @"LC_HVDBT_PTE_SAME64":@"1",@"LC_HVDBT_RETAIN_SHARED_DEAD":@"1",
+        @"LC_HVDBT_KEEPER_INACTIVE_GUARD":@"1",
         @"LC_HVDBT_PAGE_REP":@"0",@"LC_HVDBT_PROFILE_SHIFT_HELPERS":@"0",
         @"LC_HVDBT_PROFILE_INVALIDATION":@"0",@"LC_HVDBT_PROFILE_COMPILE_INPUTS":@"0",
         @"LC_HVDBT_MMU_OBSERVATIONS":@"0",@"ENGINE_TRACE":@"0"};

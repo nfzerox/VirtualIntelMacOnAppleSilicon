@@ -1210,7 +1210,7 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
  */
-void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+bool tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
                                    unsigned len, uintptr_t ra)
 {
     PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
@@ -1223,6 +1223,7 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
                                               start, last, ra);
         page_collection_unlock(pages);
     }
+    return !p;
 }
 
 #endif /* CONFIG_USER_ONLY */

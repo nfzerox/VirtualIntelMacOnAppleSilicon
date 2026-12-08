@@ -17,27 +17,38 @@
 class PassthroughOpenGLTransport;
 class PassthroughOpenGLTransportClient : public IOUserClient {
     OSDeclareDefaultStructors(PassthroughOpenGLTransportClient)
+    static constexpr unsigned kMaxScatterSlots = 8;
+    struct ScatterSlot {
+        uint32_t token = 0;
+        uint32_t count = 0;
+        uint32_t bytes = 0;
+        bool upload = false;
+        IOMemoryDescriptor *memory = nullptr;
+        VIMGLScatterMemorySegment *segments = nullptr;
+    };
     PassthroughOpenGLTransport *provider_ = nullptr;
     task_t owner_ = nullptr;
     IOLock *lock_ = nullptr;
     unsigned slot_ = VIM_GL_HEADLESS_SLOTS;
     uint32_t token_ = 0;
-    uint32_t capabilities_ = 0, scatter_token_ = 0, scatter_serial_ = 0;
-    uint32_t scatter_count_ = 0, scatter_bytes_ = 0;
-    bool scatter_upload_ = false;
-    IOMemoryDescriptor *scatter_memory_ = nullptr;
-    VIMGLScatterMemorySegment *scatter_segments_ = nullptr;
-    void clearScatter();
+    uint32_t capabilities_ = 0, scatter_serial_ = 0;
+    ScatterSlot scatter_slots_[kMaxScatterSlots];
+    addr64_t *page_cache_ = nullptr;
+    uint32_t page_cache_cap_ = 0;
+    void clearScatterSlot(ScatterSlot &s, bool free_segments);
+    void clearAllScatters(bool free_segments);
     void closeEndpoint();
     static IOReturn transfer(OSObject *,void *,IOExternalMethodArguments *);
     static IOReturn exchange(OSObject *,void *,IOExternalMethodArguments *);
     static IOReturn scatter(OSObject *,void *,IOExternalMethodArguments *);
+    IOReturn exchangeTrap(void *,void *,void *,void *,void *,void *);
     IOReturn scatterLocked(IOExternalMethodArguments *);
 public:
     bool initWithTask(task_t,void *,UInt32,OSDictionary *) override;
     bool start(IOService *) override;
     IOReturn clientClose() override;
     void free() override;
+    IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP,UInt32 index) override;
     IOReturn externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,
                            OSObject *,void *) override;
 };
@@ -131,7 +142,11 @@ void PassthroughOpenGLTransportClient::closeEndpoint()
             p->token=token_;p->result=-1;provider_->submit(slot_);token_=0;
         }
         // The synchronous close has drained accepted I/O before releasing pins.
-        clearScatter();capabilities_=0;
+        clearAllScatters(true);capabilities_=0;
+        if (page_cache_) {
+            IOFree(page_cache_,page_cache_cap_*sizeof(*page_cache_));
+            page_cache_=nullptr;page_cache_cap_=0;
+        }
         provider_->releaseSlot(slot_);slot_=VIM_GL_HEADLESS_SLOTS;
     }
     if (lock_) IOLockUnlock(lock_);
@@ -143,9 +158,55 @@ IOReturn PassthroughOpenGLTransportClient::clientClose()
 void PassthroughOpenGLTransportClient::free()
 {
     if (provider_ && slot_<VIM_GL_HEADLESS_SLOTS) closeEndpoint();
+    clearAllScatters(true);
+    if (page_cache_) {
+        IOFree(page_cache_,page_cache_cap_*sizeof(*page_cache_));
+        page_cache_=nullptr;page_cache_cap_=0;
+    }
     OSSafeReleaseNULL(provider_);
     if (lock_) IOLockFree(lock_);
     IOUserClient::free();
+}
+IOExternalTrap *PassthroughOpenGLTransportClient::getTargetAndTrapForIndex(IOService **targetP,UInt32 index)
+{
+    static const IOExternalTrap trap={nullptr,reinterpret_cast<IOTrap>(&PassthroughOpenGLTransportClient::exchangeTrap)};
+    if (!targetP || index!=VIM_GL_EXCHANGE_TRAP) return nullptr;
+    *targetP=this;
+    return const_cast<IOExternalTrap *>(&trap);
+}
+IOReturn PassthroughOpenGLTransportClient::exchangeTrap(void *input,void *input_size_arg,void *output,
+    void *output_size_arg,void *reserved0,void *reserved1)
+{
+    size_t input_size=reinterpret_cast<uintptr_t>(input_size_arg);
+    size_t output_size=reinterpret_cast<uintptr_t>(output_size_arg);
+    user_addr_t input_address=reinterpret_cast<user_addr_t>(input);
+    user_addr_t output_address=reinterpret_cast<user_addr_t>(output);
+    if (!input || !output || reserved0 || reserved1 || input_size<sizeof(VIMGLExchange) ||
+        input_size>VIM_GL_LARGE_EXCHANGE_LIMIT || !output_size || output_size>VIM_GL_EXCHANGE_LIMIT ||
+        input_address+input_size<input_address || output_address+output_size<output_address || !lock_)
+        return kIOReturnBadArgument;
+    IOLockLock(lock_);IOReturn result=kIOReturnSuccess;
+    VIMGLExchange request;
+    if (!provider_ || slot_>=VIM_GL_HEADLESS_SLOTS || !token_) result=kIOReturnNotOpen;
+    else if (current_task()!=owner_) result=kIOReturnNotPermitted;
+    else if (input_size>((capabilities_&VIM_GL_RESULT_CAP_LARGE_EXCHANGE)?VIM_GL_LARGE_EXCHANGE_LIMIT:VIM_GL_EXCHANGE_LIMIT))
+        result=kIOReturnBadArgument;
+    else if (copyin(input_address,&request,sizeof(request))) result=kIOReturnVMError;
+    else if (request.version!=1 || request.reserved || !request.send_bytes ||
+             request.send_bytes!=input_size-sizeof(request) || request.receive_bytes!=output_size)
+        result=kIOReturnBadArgument;
+    else {
+        VIMGLDevicePacket *p=provider_->packet(slot_);
+        bzero(p,sizeof(*p));p->magic=VIM_GL_MAGIC;p->action=13;p->token=token_;
+        p->bytes=request.send_bytes;p->reserved=request.receive_bytes;p->result=-1;
+        if (copyin(input_address+sizeof(request),p+1,request.send_bytes)) result=kIOReturnVMError;
+        else {
+            provider_->submit(slot_);
+            if (p->result!=static_cast<int32_t>(request.receive_bytes)) result=kIOReturnIOError;
+            else if (copyout(p+1,output_address,request.receive_bytes)) result=kIOReturnVMError;
+        }
+    }
+    IOLockUnlock(lock_);return result;
 }
 IOReturn PassthroughOpenGLTransportClient::transfer(OSObject *object,void *,IOExternalMethodArguments *args)
 {
@@ -179,8 +240,12 @@ IOReturn PassthroughOpenGLTransportClient::transfer(OSObject *object,void *,IOEx
             else if (request.action==3 && destination->writeBytes(0,p+1,p->result)!=
                      static_cast<unsigned>(p->result)) result=kIOReturnVMError;
             if (!result) {
-                if (request.action==1) { self->token_=p->token;self->capabilities_=p->reserved; }
-                VIMGLResult response={p->result,request.action==1?p->reserved:0};
+                uint32_t caps=p->reserved;
+                if (request.action==1) {
+                    if (caps&VIM_GL_RESULT_CAP_EXCHANGE) caps|=VIM_GL_RESULT_CAP_EXCHANGE_TRAP;
+                    self->token_=p->token;self->capabilities_=caps;
+                }
+                VIMGLResult response={p->result,request.action==1?caps:0};
                 *static_cast<VIMGLResult *>(args->structureOutput)=response;
             }
         }
@@ -229,14 +294,18 @@ IOReturn PassthroughOpenGLTransportClient::externalMethod(uint32_t selector,IOEx
     return kIOReturnUnsupported;
 }
 
-void PassthroughOpenGLTransportClient::clearScatter()
+void PassthroughOpenGLTransportClient::clearScatterSlot(ScatterSlot &s, bool free_segments)
 {
-    if (scatter_memory_) { scatter_memory_->complete();scatter_memory_->release();scatter_memory_=nullptr; }
-    if (scatter_segments_) {
-        IOFree(scatter_segments_,VIM_GL_RAM_SCATTER_MAX_RANGES*sizeof(*scatter_segments_));
-        scatter_segments_=nullptr;
+    if (s.memory) { s.memory->complete();s.memory->release();s.memory=nullptr; }
+    if (free_segments && s.segments) {
+        IOFree(s.segments,VIM_GL_RAM_SCATTER_MAX_RANGES*sizeof(*s.segments));
+        s.segments=nullptr;
     }
-    scatter_count_=scatter_bytes_=scatter_token_=0;scatter_upload_=false;
+    s.count=s.bytes=s.token=0;s.upload=false;
+}
+void PassthroughOpenGLTransportClient::clearAllScatters(bool free_segments)
+{
+    for (unsigned i=0;i<kMaxScatterSlots;++i) clearScatterSlot(scatter_slots_[i],free_segments);
 }
 IOReturn PassthroughOpenGLTransportClient::scatter(OSObject *object,void *,IOExternalMethodArguments *args)
 {
@@ -258,7 +327,11 @@ IOReturn PassthroughOpenGLTransportClient::scatterLocked(IOExternalMethodArgumen
         request.count>VIM_GL_RAM_SCATTER_MAX_ROWS || (!preparing && request.count)) return kIOReturnBadArgument;
     VIMGLScatterResult response={0,0};
     if (preparing) {
-        if (scatter_memory_) return kIOReturnExclusiveAccess;
+        ScatterSlot *slot=nullptr;
+        for (unsigned i=0;i<kMaxScatterSlots;++i) {
+            if (!scatter_slots_[i].memory) { slot=&scatter_slots_[i];break; }
+        }
+        if (!slot) return kIOReturnExclusiveAccess;
         if (request.action==4 && !(capabilities_&VIM_GL_RESULT_CAP_ROW_UPLOAD)) return kIOReturnUnsupported;
         if (!request.count || request.token || !request.bytes ||
             request.bytes>VIM_GL_SCATTER_MAX_BYTES) return kIOReturnBadArgument;
@@ -273,16 +346,18 @@ IOReturn PassthroughOpenGLTransportClient::scatterLocked(IOExternalMethodArgumen
             request.action==4?kIODirectionOut:kIODirectionIn,owner_);
         if (!memory) return kIOReturnNoMemory;
         IOReturn error=memory->prepare();bool prepared=!error;
-        VIMGLScatterMemorySegment *segments=!error?static_cast<VIMGLScatterMemorySegment *>(
-            IOMalloc(VIM_GL_RAM_SCATTER_MAX_RANGES*sizeof(*segments))):nullptr;
-        if (!error && !segments) error=kIOReturnNoMemory;
+        if (!error && !slot->segments) {
+            slot->segments=static_cast<VIMGLScatterMemorySegment *>(
+                IOMalloc(VIM_GL_RAM_SCATTER_MAX_RANGES*sizeof(*slot->segments)));
+            if (!slot->segments) error=kIOReturnNoMemory;
+        }
+        VIMGLScatterMemorySegment *segments=slot->segments;
         uint32_t count=0;
-        for (uint32_t row=0;!error && row<request.count;++row) {
-            uint64_t position=(rows.reverse?request.count-1-row:row)*rows.stride;
-            uint32_t remaining=rows.row_bytes;
-            while (remaining) {
+        if (!error && !rows.reverse && rows.stride==rows.row_bytes) {
+            uint64_t position=0;
+            while (position<span) {
                 IOByteCount length=0;addr64_t address=VIMPhysicalSegment(memory,position,&length);
-                if (length>remaining) length=remaining;
+                if (length>span-position) length=span-position;
                 if (!length || address>UINT64_MAX-length) { error=kIOReturnUnsupported;break; }
                 if (count && segments[count-1].address+segments[count-1].bytes==address)
                     segments[count-1].bytes+=static_cast<uint32_t>(length);
@@ -290,33 +365,83 @@ IOReturn PassthroughOpenGLTransportClient::scatterLocked(IOExternalMethodArgumen
                     segments[count].address=address;segments[count].bytes=static_cast<uint32_t>(length);
                     segments[count++].kind=1;
                 } else { error=kIOReturnUnsupported;break; }
-                position+=length;remaining-=static_cast<uint32_t>(length);
+                position+=length;
+            }
+        } else if (!error) {
+            uint64_t page_base_off=rows.address & 0xfffULL;
+            uint32_t page_count=static_cast<uint32_t>((page_base_off+span+0xfffULL)>>12);
+            if (page_count>page_cache_cap_) {
+                addr64_t *nc=static_cast<addr64_t *>(IOMalloc(page_count*sizeof(*nc)));
+                if (!nc) error=kIOReturnNoMemory;
+                else {
+                    if (page_cache_) IOFree(page_cache_,page_cache_cap_*sizeof(*page_cache_));
+                    page_cache_=nc;page_cache_cap_=page_count;
+                }
+            }
+            for (uint64_t pos=0;!error && pos<span;) {
+                IOByteCount len=0;addr64_t phys=VIMPhysicalSegment(memory,pos,&len);
+                if (!len || phys>UINT64_MAX-len) { error=kIOReturnUnsupported;break; }
+                if (len>span-pos) len=span-pos;
+                for (uint64_t done=0;done<len;) {
+                    uint64_t cur=pos+done;
+                    uint32_t pg=static_cast<uint32_t>((page_base_off+cur)>>12);
+                    uint32_t in_pg=static_cast<uint32_t>((page_base_off+cur)&0xfffULL);
+                    uint64_t step=4096ULL-in_pg;
+                    if (step>len-done) step=len-done;
+                    page_cache_[pg]=(phys+done)-in_pg;
+                    done+=step;
+                }
+                pos+=len;
+            }
+            for (uint32_t row=0;!error && row<request.count;++row) {
+                uint64_t position=(rows.reverse?request.count-1-row:row)*rows.stride;
+                uint32_t remaining=rows.row_bytes;
+                while (remaining) {
+                    uint32_t pg=static_cast<uint32_t>((page_base_off+position)>>12);
+                    uint32_t in_pg=static_cast<uint32_t>((page_base_off+position)&0xfffULL);
+                    uint32_t chunk=4096u-in_pg;
+                    if (chunk>remaining) chunk=remaining;
+                    addr64_t address=page_cache_[pg]+in_pg;
+                    if (count && segments[count-1].address+segments[count-1].bytes==address)
+                        segments[count-1].bytes+=chunk;
+                    else if (count<VIM_GL_RAM_SCATTER_MAX_RANGES) {
+                        segments[count].address=address;segments[count].bytes=chunk;
+                        segments[count++].kind=1;
+                    } else { error=kIOReturnUnsupported;break; }
+                    position+=chunk;remaining-=chunk;
+                }
             }
         }
         if (error) {
             if (prepared) memory->complete();memory->release();
-            if (segments) IOFree(segments,VIM_GL_RAM_SCATTER_MAX_RANGES*sizeof(*segments));
             return error;
         }
-        scatter_memory_=memory;scatter_segments_=segments;scatter_count_=count;
-        scatter_bytes_=request.bytes;scatter_upload_=request.action==4;
+        slot->memory=memory;slot->count=count;
+        slot->bytes=request.bytes;slot->upload=request.action==4;
         if (!++scatter_serial_) ++scatter_serial_;
-        response.token=scatter_token_=scatter_serial_;
+        response.token=slot->token=scatter_serial_;
     } else {
-        if (!scatter_memory_ || !request.token || request.token!=scatter_token_ ||
-            request.bytes!=(request.action==2?0:scatter_bytes_) ||
-            (request.action==1 && scatter_upload_) || (request.action==5 && !scatter_upload_)) return kIOReturnBadArgument;
-        if (request.action==2) clearScatter();
+        ScatterSlot *slot=nullptr;
+        if (request.token) {
+            for (unsigned i=0;i<kMaxScatterSlots;++i) {
+                if (scatter_slots_[i].memory && scatter_slots_[i].token==request.token) {
+                    slot=&scatter_slots_[i];break;
+                }
+            }
+        }
+        if (!slot || request.bytes!=(request.action==2?0:slot->bytes) ||
+            (request.action==1 && slot->upload) || (request.action==5 && !slot->upload)) return kIOReturnBadArgument;
+        if (request.action==2) clearScatterSlot(*slot,false);
         else {
             VIMGLDevicePacket *p=provider_->packet(slot_);
-            bzero(p,sizeof(*p));p->magic=VIM_GL_MAGIC;p->action=scatter_upload_?10:8;
-            p->token=token_;p->bytes=scatter_bytes_;p->reserved=scatter_count_;p->result=-1;
+            bzero(p,sizeof(*p));p->magic=VIM_GL_MAGIC;p->action=slot->upload?10:8;
+            p->token=token_;p->bytes=slot->bytes;p->reserved=slot->count;p->result=-1;
             // Only the immutable physical descriptor table uses the mailbox.
             // The complete owning-task allocation stays pinned until release.
-            memcpy(p+1,scatter_segments_,scatter_count_*sizeof(*scatter_segments_));
+            memcpy(p+1,slot->segments,slot->count*sizeof(*slot->segments));
             provider_->submit(slot_);
-            if (p->result!=static_cast<int32_t>(scatter_bytes_)) return kIOReturnIOError;
-            response.count=p->result;response.token=scatter_token_;
+            if (p->result!=static_cast<int32_t>(slot->bytes)) return kIOReturnIOError;
+            response.count=p->result;response.token=slot->token;
         }
     }
     memcpy(args->structureOutput,&response,sizeof(response));return kIOReturnSuccess;

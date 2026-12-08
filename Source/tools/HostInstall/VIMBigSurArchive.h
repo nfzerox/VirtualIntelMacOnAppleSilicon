@@ -35,7 +35,7 @@ BOOL VIMBigSurRestoreCompression(NSURL *zip,NSURL *system,BOOL (^cancelled)(void
 BOOL VIMBigSurRepairCompression(NSURL *zip,NSURL *system,NSURL *paths,BOOL (^cancelled)(void),NSError **error);
 // Release APFS allocation past the end of a compressed resource on the
 // unpublished host-mounted System, preserving the original resource bytes.
-BOOL VIMBigSurTrimCompressedFork(NSURL *file,NSError **error);
+BOOL VIMBigSurTrimAllocation(NSURL *file,NSError **error);
 
 // Extract into the caller's unpublished staging System volume. Host-side
 // ownership and protected flags are deferred to detached finalization.

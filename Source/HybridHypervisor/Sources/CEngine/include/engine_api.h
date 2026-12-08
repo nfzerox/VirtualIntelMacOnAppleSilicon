@@ -32,6 +32,12 @@ typedef struct {
     void (*apic_eoi)(void *opaque, uint8_t vector);
     // An IPI the local APIC cannot finish alone: other CPUs, INIT, SIPI. Raw ICR value, high word in bits 63:32.
     void (*apic_icr)(void *opaque, uint64_t icr);
+    // Optional single-lock poll+ack for Hybrid HC_IRQ: returns vector or -1 and sets *still_waiting.
+    int (*poll_and_ack_interrupt)(void *opaque, bool can_ack, bool *still_waiting);
+    // Optional extended CPUID callback with guest pointer (EDX:EBX) and live MMU state (used for paravirt hypercalls).
+    void (*cpuid_ex)(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
+                     uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer, uint32_t cpl,
+                     uint32_t out[4]);
 } EngineMachineOps;
 
 typedef struct {
@@ -84,6 +90,8 @@ typedef struct {
     uint64_t hybrid_apic_page;
     uint32_t hybrid_icr_lo, hybrid_icr_hi;
     uint32_t irq_shadow; // the returned RIP is still protected by STI or MOV SS
+    uint64_t ymm_hi[16][2]; // upper 128 bits of YMM0..15
+    uint64_t xcr0;
 } EngineX86State;
 
 EngineHandle *engine_create(const EngineConfig *config, const EngineMachineOps *ops);
@@ -119,9 +127,11 @@ void engine_request_exit(EngineHandle *engine);
 void engine_request_boundary(EngineHandle *engine); // kick: engine_run returns ENGINE_RUN_BOUNDARY at the next x86 boundary
 void engine_kick(EngineHandle *engine); // look at has_interrupt_waiting and pending vectors
 void engine_post_vector(EngineHandle *engine, uint8_t vector, bool level);
+bool engine_try_post_vector(EngineHandle *engine, uint8_t vector, bool level);
 // Guest RAM was written other than by this engine (DMA, TCG): drop what depends on it. Translations and shadow tables are gone before the next
 // monitor exit after a kick; a guest polling the written memory could see the old state for that long.
-void engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
+// Returns whether the engine tracks any page written: code it translated, or a page table it shadows.
+bool engine_note_write(EngineHandle *engine, uint64_t gpa, uint64_t bytes);
 // Hybrid: an interrupt may be waiting. The monitor asks acknowledge_interrupt once IF allows.
 void engine_set_irq_line(EngineHandle *engine, bool level);
 
@@ -145,12 +155,35 @@ uint64_t engine_progress(EngineHandle *engine);
 // Any thread, for a stall report: whether the vCPU is in hv_vcpu_run, the last host call, the monitor's interrupt state and its last-saved registers.
 void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
 
+// Hybrid in-VM Local APIC (xAPIC + x2APIC) state snapshot for lossless handoff with QEMU's APICCommonState.
+typedef struct {
+    uint64_t apic_base;
+    uint32_t enabled, x2apic;
+    uint32_t id, id_x2, tpr, ldr, dfr, svr;
+    uint32_t icr_lo, icr_hi, lvt_timer, tmict, tdcr;
+    uint32_t lvt[5];
+    uint32_t isr[8], tmr[8], irr[8];
+    uint64_t remaining_ns;
+} EngineApicState;
+
+void engine_apic_sync_from_host(EngineHandle *engine, const EngineApicState *state);
+void engine_apic_sync_to_host(EngineHandle *engine, EngineApicState *state);
+
 // Atomic helpers the Swift side needs, implemented in C.
 void engine_ctx_post_vector(void *ctx, uint8_t vector, bool level);
+void engine_ctx_apic_sync_from_host(void *ctx, const EngineApicState *state, uint64_t guest_cnt);
+void engine_ctx_apic_sync_to_host(void *ctx, EngineApicState *state, uint64_t guest_cnt);
 void engine_ctx_set_stop(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
 void engine_spin_hint(void);
 bool engine_ctx_note_write(void *ctx, const unsigned char *page_info, uint64_t gpa, uint64_t bytes);
+// True if this vCPU has an interrupt due: QEMU's line, a posted APIC vector, or an expired APIC timer deadline.
+bool engine_ctx_irq_due(void *ctx, uint64_t guest_cnt);
+// True if the host posted a vector into apic_host_irr/apic_host_level.
+bool engine_ctx_has_host_kick(void *ctx);
+// Edge-latched kick flag so apicWake()/requestBoundary() arriving while outside hv_vcpu_run is never dropped and never loops during step_on().
+void engine_ctx_set_host_kick(void *ctx);
+bool engine_ctx_take_host_kick(void *ctx);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

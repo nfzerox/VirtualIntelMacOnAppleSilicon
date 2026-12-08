@@ -202,7 +202,7 @@ public:
 	IOReturn directRAMDirty(uint64_t const*,uint32_t);
 	IOReturn holdGPUSurface(uint64_t const*,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t*,uint64_t epoch=0);
 	IOReturn releaseGPUSurface(uint32_t);
-	IOReturn presentGPUSurface(uint32_t,uint64_t,uint64_t*);
+	IOReturn presentGPUSurface(uint32_t,uint64_t,uint64_t*,bool mirror_scanout=false);
 	IOReturn gpuPresentationReady(bool*);
 	IOReturn readGPUSurface(uint32_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,IOMemoryDescriptor*,uint64_t,uint64_t);
 	IOReturn directFramebufferBlit(IOMemoryDescriptor*,uint64_t,uint64_t,uint32_t,void const*);

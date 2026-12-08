@@ -195,7 +195,8 @@ static int DGBackingTicketSubscribe(const uint64_t namespace_id[2],uint64_t name
     while(p && !DGBackingTicketMatches(p,namespace_id,name))p=p->next;
     int error=!p?EINVAL:p->subscribed?EALREADY:0;
     if(!error && !p->queue->backing_notifications){
-        p->queue->backing_notifications=dispatch_queue_create("com.mac.virtualintelmac.gl-backing-completion",NULL);
+        p->queue->backing_notifications=dispatch_queue_create("com.mac.virtualintelmac.gl-backing-completion",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
         if(!p->queue->backing_notifications)error=ENOMEM;
     }
     if(!error){

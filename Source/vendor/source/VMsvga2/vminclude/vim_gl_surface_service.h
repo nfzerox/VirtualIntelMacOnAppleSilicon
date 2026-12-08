@@ -13,6 +13,9 @@
 #define VIM_GL_SERVICE_READ 0x10032u
 #define VIM_GL_SERVICE_PRESENT 0x1003fu
 #define VIM_GL_SERVICE_READY 0x10040u
+/* PRESENT args[2]: optional scanout mirror request; args[3]/[4] are the
+ * guest framebuffer's VRAM offset and pitch. Zero means display only. */
+#define VIM_GL_SERVICE_PRESENT_MIRROR 0x4d495252u
 /* Explicit asynchronous-backing experiment only. A completion ticket carries
  * no pixels or process pointer; Wait acknowledges actual native completion.
  * Release is valid only after a successful Wait, never as cancellation. */
@@ -35,6 +38,14 @@ struct VIMGLServiceProbe { uint64_t namespace_id[2],object,incarnation,epoch;uin
  * CPU epoch is a compare-before-write guard; host epoch identifies pixels. */
 struct VIMSurfaceMaterialize { uint64_t namespace_id[2],object,incarnation,cpu_epoch,gpu_epoch; };
 typedef char VIMSurfaceMaterializeSize[(sizeof(struct VIMSurfaceMaterialize)==48)?1:-1];
+/* Tiger defer with flags. A kernel that predates it rejects the size; the client
+ * then repeats the 48-byte request. HOLD seals the version without presenting it
+ * (a window move's framebuffer copy, which the same update's flush completes).
+ * PRESENT_ONLY presents the held version if it has not been presented yet. */
+#define VIM_SURFACE_DEFER_HOLD 1u
+#define VIM_SURFACE_DEFER_PRESENT_ONLY 2u
+struct VIMSurfaceDefer { struct VIMSurfaceMaterialize request;uint64_t flags; };
+typedef char VIMSurfaceDeferSize[(sizeof(struct VIMSurfaceDefer)==56)?1:-1];
 typedef char VIMGLServiceProbeSize[(sizeof(struct VIMGLServiceProbe)==56)?1:-1];
 typedef char VIMGLServiceMessageSize[(sizeof(struct VIMGLServiceMessage)==144)?1:-1];
 typedef char VIMGLServiceReplySize[(sizeof(struct VIMGLServiceReply)==16)?1:-1];

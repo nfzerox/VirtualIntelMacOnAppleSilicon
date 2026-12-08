@@ -1,4 +1,5 @@
 #import "VIMPrivilegedConnection.h"
+#import "VIMLocalization.h"
 #include <fcntl.h>
 #import "../compat/VIMHelperXPC.h"
 #import "../USBHelper/VIMUSBProtocol.h"
@@ -43,7 +44,7 @@
     NSString *requirement=self.requirement;
     xpc_connection_send_message_with_reply(self.peer,message,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(xpc_object_t response){
         if(!VIMHelperMessageMatches(response,requirement)) {
-            reply(NULL,[NSError errorWithDomain:@"VirtualIntelMac.Helper" code:1 userInfo:@{NSLocalizedDescriptionKey:@"The helper connection could not be verified. Try again."}]);return;
+            reply(NULL,[NSError errorWithDomain:@"VirtualIntelMac.Helper" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"privileged.helper-connection-could-not-be-verified", @"The helper connection could not be verified. Try again.")}]);return;
         }
         reply(response,VIMHelperReplyError(response));
     });

@@ -1267,6 +1267,39 @@
             'events' : [ 'InputEvent' ] } }
 
 ##
+# @VimTrackpadFinger:
+#
+# Single touch contact on the emulated Apple USB trackpad.
+#
+# @id: Stable touch identifier (1..15).
+# @phase: Touch phase (0=began, 1=moved, 2=ended).
+# @x: Normalized X in [0.0, 1.0] (0=left, 1=right).
+# @y: Normalized Y in [0.0, 1.0] (0=bottom, 1=top).
+##
+{ 'struct': 'VimTrackpadFinger',
+  'data': { 'id': 'int',
+            'phase': 'int',
+            'x': 'number',
+            'y': 'number' } }
+
+##
+# @vim-trackpad-frame:
+#
+# Deliver an atomic multitouch frame to the emulated Apple USB
+# trackpad (Magic Trackpad 2 on 10.11+, Wellspring on 10.5-10.10).
+#
+# @device: Optional QOM id of the usb-apple-trackpad device.
+# @ts-ms: Monotonic touch sample timestamp in milliseconds.
+# @button: Optional physical click button state.
+# @fingers: Active/ending touch contacts in this frame.
+##
+{ 'command': 'vim-trackpad-frame',
+  'data': { '*device': 'str',
+            'ts-ms': 'int',
+            '*button': 'bool',
+            'fingers': [ 'VimTrackpadFinger' ] } }
+
+##
 # @DisplayGTK:
 #     GTK display options.
 #

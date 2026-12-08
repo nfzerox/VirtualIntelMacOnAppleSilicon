@@ -1,0 +1,11 @@
+#!/bin/zsh
+set -euo pipefail
+root=${0:A:h:h}
+mkdir -p "$root/Build/Probes"
+xcrun clang -fobjc-arc -fmodules -O2 -Wall -Wextra -Werror \
+    -Wno-deprecated-declarations -Wno-unused-function -mmacosx-version-min=11.0 \
+    -I "$root/VirtualIntelMac" -I "$root/PassthroughVideo" \
+    -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+    "$root/probes/passthrough-video-e2e.m" "$root/VirtualIntelMac/VIMVideoBridge.m" \
+    -o "$root/Build/Probes/passthrough-video-e2e"
+exec "$root/Build/Probes/passthrough-video-e2e"

@@ -16,7 +16,7 @@ import sys
 SCHEMA = 1
 DEPENDENCY_RECIPES = ('build-universal-dependencies.py', 'usb_dependency_state.py',
                       'deployment_target.py', 'build_freshness.py')
-RUNTIME_RECIPES = ('build-app-runtime.py', 'build-pvg-oop-helper', 'build_signing.py', 'build-hybrid-engine')
+RUNTIME_RECIPES = ('build-app-runtime.py', 'build_signing.py', 'build-hybrid-engine')
 FIRMWARE_RECIPES = ('build-guest-firmware.py', 'firmware_source.py', 'build_freshness.py')
 
 

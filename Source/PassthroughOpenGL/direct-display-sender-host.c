@@ -20,7 +20,10 @@ struct DGDisplaySubmission {
     mach_port_t reply;
     uint64_t ticket;
     int sent,attempted;
+    uint64_t mirror_offset;uint32_t mirror_pitch;int mirror;
 };
+/* Defined with the shared VRAM mapping (direct-vram-drawable-host.c). */
+static void DGVRAMMirrorScanout(IOSurfaceRef storage,uint32_t width,uint32_t height,uint64_t offset,uint32_t pitch);
 struct DGDisplaySender {
     const void *owner;
     pthread_t thread;
@@ -29,7 +32,63 @@ struct DGDisplaySender {
     uint64_t generation,next_ticket;
     int stopping;
     struct DGDisplaySubmission slots[3];
+    /* Coalescing low-priority VRAM scanout mirror so copying a 5K frame
+     * (~59 MiB) into guest VRAM never stalls the 60/120 Hz presentation thread. */
+    pthread_t mirror_thread;
+    int mirror_started,mirror_stopping;
+    pthread_mutex_t mirror_lock;
+    pthread_cond_t mirror_cond;
+    struct DGSurfaceSnapshot *mirror_pending;
+    uint64_t mirror_offset;
+    uint32_t mirror_pitch;
 };
+static void *DGDisplayMirrorWorker(void *opaque)
+{
+    struct DGDisplaySender *s=opaque;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
+    for(;;){
+        pthread_mutex_lock(&s->mirror_lock);
+        while(!s->mirror_stopping && !s->mirror_pending)
+            pthread_cond_wait(&s->mirror_cond,&s->mirror_lock);
+        if(s->mirror_stopping && !s->mirror_pending){
+            pthread_mutex_unlock(&s->mirror_lock);
+            break;
+        }
+        struct DGSurfaceSnapshot *v=s->mirror_pending;
+        uint64_t offset=s->mirror_offset;
+        uint32_t pitch=s->mirror_pitch;
+        s->mirror_pending=NULL;
+        pthread_mutex_unlock(&s->mirror_lock);
+        if(v){
+            DGVRAMMirrorScanout(v->storage,v->width,v->height,offset,pitch);
+            DGSurfaceSnapshotDestroy(v);
+        }
+    }
+    return NULL;
+}
+static void DGDisplayMirrorEnqueue(struct DGDisplaySender *s,struct DGSurfaceSnapshot *v,
+    uint64_t offset,uint32_t pitch)
+{
+    if(!s || !v)return;
+    if(!s->mirror_started){
+        DGVRAMMirrorScanout(v->storage,v->width,v->height,offset,pitch);
+        return;
+    }
+    __sync_add_and_fetch(&v->refs,1);
+    pthread_mutex_lock(&s->mirror_lock);
+    struct DGSurfaceSnapshot *dropped=NULL;
+    if(s->mirror_stopping){
+        dropped=v;
+    }else{
+        dropped=s->mirror_pending;
+        s->mirror_pending=v;
+        s->mirror_offset=offset;
+        s->mirror_pitch=pitch;
+        pthread_cond_signal(&s->mirror_cond);
+    }
+    pthread_mutex_unlock(&s->mirror_lock);
+    if(dropped)DGSurfaceSnapshotDestroy(dropped);
+}
 static pthread_mutex_t dg_display_sender_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct DGDisplaySender *dg_display_sender;
 static void DGDisplaySenderWake(struct DGDisplaySender *s)
@@ -80,6 +139,7 @@ static void DGDisplaySubmissionRelease(struct DGDisplaySubmission *job,int safe)
 static void *DGDisplaySenderWorker(void *opaque)
 {
     struct DGDisplaySender *s=opaque;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
     for(;;){
         pthread_mutex_lock(&s->lock);
         int stopping=s->stopping;unsigned next=3;uint64_t ticket=UINT64_MAX;
@@ -95,6 +155,9 @@ static void *DGDisplaySenderWorker(void *opaque)
 #endif
             if(good){job->attempted=1;good=!VIMSurfaceFrameSend(s->destination,job->reply,job->version->storage,
                 s->generation,job->ticket,next,job->version->width,job->version->height,0);}
+            /* After the window has the frame: hand off to the coalescing low-priority
+             * VRAM mirror worker so 5K CPU memcpy (~59 MiB) never stalls presentation. */
+            if(good && job->mirror)DGDisplayMirrorEnqueue(s,job->version,job->mirror_offset,job->mirror_pitch);
             pthread_mutex_lock(&s->lock);
             if(good)job->sent=1;
             else DGDisplaySubmissionRelease(job,0);
@@ -130,6 +193,19 @@ static void *DGDisplaySenderWorker(void *opaque)
 }
 static void DGDisplaySenderFree(struct DGDisplaySender *s)
 {
+    if(s->mirror_started){
+        pthread_mutex_lock(&s->mirror_lock);
+        s->mirror_stopping=1;
+        struct DGSurfaceSnapshot *pending=s->mirror_pending;
+        s->mirror_pending=NULL;
+        pthread_cond_signal(&s->mirror_cond);
+        pthread_mutex_unlock(&s->mirror_lock);
+        if(pending)DGSurfaceSnapshotDestroy(pending);
+        pthread_join(s->mirror_thread,NULL);
+        s->mirror_started=0;
+    }
+    pthread_cond_destroy(&s->mirror_cond);
+    pthread_mutex_destroy(&s->mirror_lock);
     if(s->events)mach_port_destroy(mach_task_self(),s->events);
     if(s->wake)mach_port_destroy(mach_task_self(),s->wake);
     if(s->destination)mach_port_deallocate(mach_task_self(),s->destination);
@@ -142,6 +218,9 @@ static struct DGDisplaySender *DGDisplaySenderCreate(const void *owner)
     if(!s){mach_port_deallocate(mach_task_self(),destination);return NULL;}
     s->destination=destination;s->owner=owner;s->generation=mach_absolute_time();s->next_ticket=1;
     pthread_mutex_init(&s->lock,NULL);
+    pthread_mutex_init(&s->mirror_lock,NULL);
+    pthread_cond_init(&s->mirror_cond,NULL);
+    if(!pthread_create(&s->mirror_thread,NULL,DGDisplayMirrorWorker,s))s->mirror_started=1;
     if(mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_PORT_SET,&s->events) ||
        mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&s->wake) ||
        mach_port_insert_right(mach_task_self(),s->wake,s->wake,MACH_MSG_TYPE_MAKE_SEND) ||
@@ -160,7 +239,8 @@ static void DGDisplaySenderStop(const void *owner)
     }
     pthread_mutex_unlock(&dg_display_sender_lock);
 }
-static GLenum DGDisplaySubmitSealed(const void *owner,struct DGSurfaceSnapshot *v,uint64_t *ticket)
+static GLenum DGDisplaySubmitSealedMirror(const void *owner,struct DGSurfaceSnapshot *v,uint64_t *ticket,
+    int mirror,uint64_t mirror_offset,uint32_t mirror_pitch)
 {
     if(!owner || !v || !v->completion || !v->completion_queue || !ticket ||
        v->width<320 || v->height<200)return GL_INVALID_VALUE;
@@ -174,6 +254,7 @@ static GLenum DGDisplaySubmitSealed(const void *owner,struct DGSurfaceSnapshot *
             if(!mach_port_allocate(mach_task_self(),MACH_PORT_RIGHT_RECEIVE,&job->reply) &&
                !mach_port_move_member(mach_task_self(),job->reply,s->events)){
                 __sync_add_and_fetch(&v->refs,1);job->version=v;job->ticket=s->next_ticket++;
+                job->mirror=mirror;job->mirror_offset=mirror_offset;job->mirror_pitch=mirror_pitch;
                 *ticket=job->ticket;error=GL_NO_ERROR;
             }
             if(error && job->reply){mach_port_destroy(mach_task_self(),job->reply);job->reply=0;}
@@ -183,6 +264,8 @@ static GLenum DGDisplaySubmitSealed(const void *owner,struct DGSurfaceSnapshot *
     }
     pthread_mutex_unlock(&dg_display_sender_lock);return error;
 }
+static GLenum DGDisplaySubmitSealed(const void *owner,struct DGSurfaceSnapshot *v,uint64_t *ticket)
+{return DGDisplaySubmitSealedMirror(owner,v,ticket,0,0,0);}
 static GLenum DGDisplaySubmitVersion(struct DGHostContext *c,struct DGSurfaceSnapshot *v,uint64_t *ticket)
 {
     if(!c || !v || v->producer!=c->cgl || CGLGetCurrentContext()!=c->cgl)return GL_INVALID_OPERATION;

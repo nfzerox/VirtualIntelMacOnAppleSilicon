@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import "VIMFeatureFlags.h"
+#import "VIMOSNaming.h"
 @import CoreAudio;
 #include <stddef.h>
 #include <math.h>
@@ -71,4 +73,28 @@ static inline NSString *VIMDisplayMode(NSDictionary *configuration) {
 }
 static inline NSString *VIMDisplayScalingFilter(NSDictionary *configuration) {
     return configuration[@"DisplayScalingFilter"]?:(VIMGuestSupportsRetinaDisplay(configuration)?@"linear":@"nearest");
+}
+/// Tiger through High Sierra draw through the legacy OpenGL display path in
+/// plain sRGB. Tagging those pixels Display P3 on a wide-gamut Mac
+/// oversaturates them, so these guests always present as sRGB.
+static inline BOOL VIMGuestSupportsWideColor(NSDictionary *configuration) {
+    return !VIMGuestUsesOpenGLDesktop(configuration[@"Guest"]);
+}
+static inline NSString *VIMDisplayColorSpace(NSDictionary *configuration) {
+    if(!VIMGuestSupportsWideColor(configuration))return @"srgb";
+    NSString *mode=configuration[@"DisplayColorSpace"];
+    if([@[@"auto",@"p3",@"hdr",@"srgb"] containsObject:mode])return mode;
+    return @"auto";
+}
+static inline BOOL VIMDisplayAutoResize(NSDictionary *configuration) {
+    return configuration[@"DisplayAutoResize"]?[configuration[@"DisplayAutoResize"] boolValue]:YES;
+}
+static inline BOOL VIMGuestSupportsMultiMonitor(NSDictionary *configuration) {
+    NSString *guest=configuration[@"Guest"]?:@"";
+    return ![@[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra",@"highsierra"] containsObject:guest];
+}
+static inline NSUInteger VIMDisplayCount(NSDictionary *configuration) {
+    if(!VIMMultipleDisplaysEnabled()||!VIMGuestSupportsMultiMonitor(configuration))return 1;
+    NSInteger count=[configuration[@"DisplayCount"] integerValue];
+    return count>=2?2:1;
 }

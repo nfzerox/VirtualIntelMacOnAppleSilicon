@@ -208,9 +208,17 @@ static void DGAppendTextureExtensions(char *out,size_t capacity,const char *nati
      * anisotropy parameter/error state. This is discovery, not a draw hook. */
     if(revision<7)return;
     const uint64_t compressed=DG_FEATURE_COMPRESSED_TEXTURE_UPLOAD|DG_FEATURE_TEXTURE_IMAGE_READBACK;
-    if((features&compressed)==compressed &&
-       DGHostHasExtension(native,"GL_EXT_texture_compression_s3tc")){
-        size_t used=strlen(out);snprintf(out+used,capacity-used," GL_EXT_texture_compression_s3tc");
+    if((features&compressed)==compressed){
+        static const char *const compressed_exts[]={
+            "GL_ARB_texture_compression",
+            "GL_EXT_texture_compression_s3tc",
+            "GL_EXT_texture_compression_dxt1",
+            "GL_ARB_texture_compression_rgtc"
+        };
+        for(unsigned i=0;i<sizeof(compressed_exts)/sizeof(compressed_exts[0]);++i)
+            if(DGHostHasExtension(native,compressed_exts[i])){
+                size_t used=strlen(out);snprintf(out+used,capacity-used," %s",compressed_exts[i]);
+            }
     }
     if(DGHostHasExtension(native,"GL_EXT_texture_filter_anisotropic")){
         size_t used=strlen(out);snprintf(out+used,capacity-used," GL_EXT_texture_filter_anisotropic");

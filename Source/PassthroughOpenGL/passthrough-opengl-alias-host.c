@@ -17,7 +17,7 @@ struct DGUniformShape {GLuint program;GLint location;uint32_t components;};
 struct DGAliasSamplers {GLuint program;GLint *locations;unsigned count;int valid,fragment_stage;};
 struct DGAtlasProgram {GLuint name;GLint sampler;struct DGAtlasProgram *next;};
 struct DGAliasGroup { unsigned refs;uint64_t generation;struct DGAlias *aliases;
-    unsigned nonzero_mipmap_base_possible;
+    unsigned nonzero_mipmap_base_possible,pbo_writes_pending;
     struct DGPrivateTextures *private_textures;
     struct DGAtlasProgram *atlas_programs;
 #ifdef VIM_VRAM_RENDER_TARGET_EXPERIMENT

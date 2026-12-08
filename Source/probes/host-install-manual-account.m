@@ -49,7 +49,7 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
             [target plist:kept value:existing mode:0600];
             NSString *algorithm=kind==[NSNull null]?nil:kind;
             uint32_t uid=StageDSLocalAccount(target,@"sharetest",NSUUID.UUID.UUIDString,YES,
-                [@"123456" dataUsingEncoding:NSUTF8StringEncoding],algorithm);
+                [@"123456" dataUsingEncoding:NSUTF8StringEncoding],algorithm,@"/bin/bash");
             NSDictionary *user=Plist(At(target.root,[node stringByAppendingPathComponent:@"users/sharetest.plist"]));
             NSString *expectedHome=[@"/Users" stringByAppendingPathComponent:@"sharetest"];
             NSCAssert(uid==501&&[user[@"home"] isEqual:@[expectedHome]],@"Native home and UID are preserved");
@@ -133,18 +133,6 @@ int main(int argc,const char *argv[]) { @autoreleasepool {
         @try {ValidateUpdatedRecovery([NSURL fileURLWithPath:@(argv[2])],[NSURL fileURLWithPath:@(argv[3])],
             catalina?@"10.15.8":mojave?@"10.14.6":@"10.13.6",catalina?@"19H2036":mojave?@"18G9323":@"17G14042");return 0;}
         @catch(NSException *failure) {fprintf(stderr,"%s\n",failure.reason.UTF8String);return 1;}
-    }
-    if(argc==5&&!strcmp(argv[1],"--convert-period-apfs")) {
-        BOOL attached=NO;
-        @try {ConvertToPeriodAPFS([NSURL fileURLWithPath:@(argv[2])],[NSURL fileURLWithPath:@(argv[3])],
-            [NSURL fileURLWithPath:@(argv[4])],&attached);return 0;}
-        @catch(NSException *failure) {fprintf(stderr,"%s\n",failure.reason.UTF8String);return 1;}
-    }
-    if(argc==5&&!strcmp(argv[1],"--prepare-period-tool")) {
-        @try {
-            PreparePeriodTool([NSURL fileURLWithPath:@(argv[2])],[NSURL fileURLWithPath:@(argv[3])],
-                [NSURL fileURLWithPath:@(argv[4])]);return 0;
-        } @catch(NSException *failure) {fprintf(stderr,"%s\n",failure.reason.UTF8String);return 1;}
     }
     if(argc==3&&!strcmp(argv[1],"--cleanup-performance")) {
         VIMInstallTarget *target=[VIMInstallTarget new];target.root=[NSURL fileURLWithPath:@(argv[2]) isDirectory:YES];

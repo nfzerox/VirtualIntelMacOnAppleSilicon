@@ -323,6 +323,12 @@ struct EHCIState {
     QEMUSGList isgl;
 
     uint64_t last_run_ns;
+    /* Frame list rollover hand-off (see ehci_flr_allowance) */
+    bool flr_hold;
+    uint32_t flr_hold_limit;
+    int64_t flr_hold_until_ns;
+    bool flr_expired;  /* a hold ran out before the guest handled FLR */
+    uint32_t flr_expired_count;
     uint32_t async_stepdown;
     uint32_t periodic_sched_active;
     bool int_req_by_async;

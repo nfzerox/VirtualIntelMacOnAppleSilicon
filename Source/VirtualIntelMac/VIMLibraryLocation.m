@@ -1,5 +1,6 @@
 #import "VIMLocalization.h"
 #import "VIMLibraryLocation.h"
+#import "VIMFeatureFlags.h"
 #import "VIMAlerts.h"
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -153,17 +154,65 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
 + (NSURL *)installersURLForMachines:(NSURL *)machines {
     return [[self rootURLForLibrary:machines] URLByAppendingPathComponent:@"Installers" isDirectory:YES];
 }
++ (nullable NSURL *)testLibraryOverrideURL {
+    NSString *override=NSProcessInfo.processInfo.environment[@"VIM_TEST_LIBRARY_ROOT"];
+    if(override.length&&override.isAbsolutePath)return [self rootURLForLibrary:[NSURL fileURLWithPath:override isDirectory:YES]];
+    return nil;
+}
 + (NSURL *)rootURL {
+    NSURL *override=self.testLibraryOverrideURL;
+    if(override)return override;
     NSString *configured=[NSUserDefaults.standardUserDefaults stringForKey:@"VIMLibraryPath"];
     NSURL *url=configured.length&&configured.isAbsolutePath?[NSURL fileURLWithPath:configured isDirectory:YES]:self.defaultURL;
     return [self rootURLForLibrary:url];
 }
 + (NSURL *)currentURL { return self.rootURL; }
++ (NSArray<NSURL *> *)allURLs {
+    NSURL *override=self.testLibraryOverrideURL;
+    if(override)return @[override];
+    if(!VIMMultipleLibrariesEnabled())return @[self.rootURL];
+    return self.configuredURLs;
+}
++ (NSArray<NSURL *> *)configuredURLs {
+    NSURL *override=self.testLibraryOverrideURL;
+    if(override)return @[override];
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSURL *primary=self.rootURL;
+    NSArray *stored=[defaults arrayForKey:@"VIMLibraryPaths"];
+    NSMutableArray<NSURL *> *result=[NSMutableArray array];
+    NSMutableSet<NSString *> *seen=[NSMutableSet set];
+    void (^append)(NSURL *)=^(NSURL *candidate){
+        if(!candidate.isFileURL)return;
+        NSURL *root=[self rootURLForLibrary:candidate];
+        if(![seen containsObject:root.path]){[seen addObject:root.path];[result addObject:root];}
+    };
+    if([stored isKindOfClass:NSArray.class]) {
+        for(id item in stored)
+            if([item isKindOfClass:NSString.class]&&[item length]&&[item isAbsolutePath])
+                append([NSURL fileURLWithPath:item isDirectory:YES]);
+    }
+    if(![seen containsObject:primary.path])[result insertObject:primary atIndex:0];
+    return result;
+}
++ (void)saveAllURLs:(NSArray<NSURL *> *)urls {
+    NSMutableArray<NSString *> *paths=[NSMutableArray arrayWithCapacity:urls.count];
+    for(NSURL *url in urls)[paths addObject:[self rootURLForLibrary:url].path];
+    [NSUserDefaults.standardUserDefaults setObject:paths forKey:@"VIMLibraryPaths"];
+}
 + (NSURL *)defaultURL {
     NSURL *support=[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     return [support URLByAppendingPathComponent:@"Virtual Intel Mac" isDirectory:YES];
 }
 + (BOOL)prepareLayout:(NSError **)error {
+    NSURL *override=self.testLibraryOverrideURL;
+    if(override) {
+        NSFileManager *fm=NSFileManager.defaultManager;
+        for(NSString *child in @[@"",@"Machines",@"Downloads",@"Installers"])
+            if(![fm createDirectoryAtURL:[override URLByAppendingPathComponent:child] withIntermediateDirectories:YES attributes:nil error:error])return NO;
+        NSURL *marker=[override URLByAppendingPathComponent:LayoutMarker];
+        if(![fm fileExistsAtPath:marker.path]&&!WriteLocationPlist(@{@"FormatVersion":@2},marker,error))return NO;
+        return YES;
+    }
     // Create the standard library even when the user currently uses an external
     // library. Never migrate that external library or change the selection here.
     NSFileManager *fm=NSFileManager.defaultManager;
@@ -195,9 +244,17 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
         [defaults removeObjectForKey:old];
     }
     [defaults setObject:root.path forKey:@"VIMLibraryPath"];
+    if(!VIMMultipleLibrariesEnabled())return YES;
+    [self saveAllURLs:self.allURLs];
+    // Prepare any additional mounted libraries without failing if an external
+    // drive is currently disconnected.
+    for(NSURL *extra in self.allURLs) {
+        if([extra.path isEqual:root.path])continue;
+        if([fm fileExistsAtPath:extra.path])PrepareRoot(extra,extra,NULL);
+    }
     return YES;
 }
-+ (BOOL)setURL:(NSURL *)URL error:(NSError **)error {
++ (BOOL)validateAndPrepareLibraryURL:(NSURL *)URL resolvedURL:(NSURL **)resolved error:(NSError **)error {
     NSNumber *directory = nil;
     if (!URL.isFileURL || ![URL getResourceValue:&directory forKey:NSURLIsDirectoryKey error:error] || !directory.boolValue) {
         if (error && !*error) *error = [NSError errorWithDomain:@"VirtualIntelMac.Library" code:1
@@ -211,8 +268,62 @@ static BOOL PrepareRoot(NSURL *root,NSURL *previousRoot,NSError **error) {
     if (![[NSData data] writeToURL:probe options:NSDataWritingWithoutOverwriting error:error]) return NO;
     if (![NSFileManager.defaultManager removeItemAtURL:probe error:error]) return NO;
     if(!PrepareRoot(URL,URL,error))return NO;
-    [NSUserDefaults.standardUserDefaults setObject:URL.path forKey:@"VIMLibraryPath"];
+    if(resolved)*resolved=URL;
+    return YES;
+}
++ (BOOL)setURL:(NSURL *)URL error:(NSError **)error {
+    NSURL *resolved=nil;
+    if(![self validateAndPrepareLibraryURL:URL resolvedURL:&resolved error:error])return NO;
+    if(!VIMMultipleLibrariesEnabled()) {
+        [NSUserDefaults.standardUserDefaults setObject:resolved.path forKey:@"VIMLibraryPath"];
+        return [self prepareLayout:error];
+    }
+    NSMutableArray<NSURL *> *all=[self.allURLs mutableCopy];
+    BOOL exists=NO;
+    for(NSURL *item in all)if([item.path isEqual:resolved.path]){exists=YES;break;}
+    if(!exists)[all addObject:resolved];
+    [NSUserDefaults.standardUserDefaults setObject:resolved.path forKey:@"VIMLibraryPath"];
+    [self saveAllURLs:all];
     return [self prepareLayout:error];
+}
++ (BOOL)addURL:(NSURL *)URL error:(NSError **)error {
+    NSURL *resolved=nil;
+    if(![self validateAndPrepareLibraryURL:URL resolvedURL:&resolved error:error])return NO;
+    NSMutableArray<NSURL *> *all=[self.allURLs mutableCopy];
+    for(NSURL *item in all)if([item.path isEqual:resolved.path])return YES;
+    [all addObject:resolved];
+    [self saveAllURLs:all];
+    return YES;
+}
++ (BOOL)removeURL:(NSURL *)URL error:(NSError **)error {
+    NSURL *target=[self rootURLForLibrary:URL];
+    NSMutableArray<NSURL *> *all=[self.allURLs mutableCopy];
+    NSUInteger index=[all indexOfObjectPassingTest:^BOOL(NSURL *item,NSUInteger idx,BOOL *stop){return [item.path isEqual:target.path];}];
+    if(index==NSNotFound)return YES;
+    if(all.count<=1)return LocationError(error,1,VIMLocalized(@"librarylocation.keep-at-least-one-library-folder", @"Keep at least one Virtual Intel Mac library folder."));
+    [all removeObjectAtIndex:index];
+    [self saveAllURLs:all];
+    if([self.rootURL.path isEqual:target.path]) {
+        [NSUserDefaults.standardUserDefaults setObject:all.firstObject.path forKey:@"VIMLibraryPath"];
+    }
+    return YES;
+}
++ (void)addFromWindow:(NSWindow *)window completion:(void (^)(BOOL))completion {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES; panel.canChooseFiles = NO; panel.canCreateDirectories = YES;
+    panel.allowsMultipleSelection = NO; panel.directoryURL = self.rootURL;
+    panel.prompt = VIMLocalized(@"librarylocation.add-folder", @"Add Folder");
+    panel.message = VIMLocalized(@"librarylocation.this-folder-will-contain-machines-downloads-and-installers-an-external", @"This folder will contain Machines, Downloads and Installers. An external drive can save space on this Mac. Macs in other libraries stay where they are.");
+    void (^selected)(NSModalResponse) = ^(NSModalResponse response) {
+        if (response != NSModalResponseOK) { completion(NO); return; }
+        NSURL *chosen=[self rootURLForLibrary:panel.URL];
+        for(NSURL *existing in self.allURLs)if([existing.path isEqual:chosen.path]){completion(NO);return;}
+        NSError *error=nil;BOOL added=[self addURL:chosen error:&error];
+        if(!added)VIMPresentError(error,window);
+        completion(added);
+    };
+    if (window) [panel beginSheetModalForWindow:window completionHandler:selected];
+    else [panel beginWithCompletionHandler:selected];
 }
 + (void)chooseFromWindow:(NSWindow *)window completion:(void (^)(BOOL))completion {
     NSOpenPanel *panel = [NSOpenPanel openPanel];

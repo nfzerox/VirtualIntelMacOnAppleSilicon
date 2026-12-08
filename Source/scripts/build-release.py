@@ -26,6 +26,11 @@ def run(*command, **kwargs):
     return subprocess.run(list(map(str, command)), check=True, **kwargs)
 
 
+METALSERIALIZER_INPUTS = (
+    'research/dsce/Out/System/Library/PrivateFrameworks/MetalSerializer.framework',
+    'work/bigsur/System/Library/PrivateFrameworks/MetalSerializer.framework',
+)
+
 def output(*command):
     return subprocess.check_output(list(map(str, command)), text=True).strip()
 
@@ -133,6 +138,22 @@ def main():
     run('git', 'clone', '--local', '--no-hardlinks', '--quiet', SOURCE.parent, checkout)
     run('git', '-C', checkout, 'checkout', '--detach', revision)
     source = checkout/'Source'
+    # Link gitignored period i386 toolchain/SDK inputs (XcodeMojave + MacOSX10.9.sdk) when
+    # present in the persistent checkout so guest OpenCL/Video payloads ship fat i386+x86_64.
+    for sub in ('xcode', 'sdk'):
+        src_res = SOURCE/'resources'/sub
+        dst_res = source/'resources'/sub
+        if src_res.is_dir() and not dst_res.exists():
+            dst_res.parent.mkdir(parents=True, exist_ok=True)
+            dst_res.symlink_to(src_res)
+    # The Mojave and Catalina MetalSerializer payloads are rebuilt from
+    # gitignored Apple inputs; link exactly those so the clean clone builds
+    # them (build-guest-tools.py fails without them).
+    for relative in METALSERIALIZER_INPUTS:
+        src_in, dst_in = SOURCE/relative, source/relative
+        if src_in.is_dir() and not dst_in.exists():
+            dst_in.parent.mkdir(parents=True, exist_ok=True)
+            dst_in.symlink_to(src_in)
     environment = dict(os.environ)
     for key in ('CFLAGS', 'CXXFLAGS', 'OBJCFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CC', 'CXX',
                 'SDKROOT', 'MACOSX_DEPLOYMENT_TARGET', 'PKG_CONFIG_PATH', 'PKG_CONFIG_LIBDIR',

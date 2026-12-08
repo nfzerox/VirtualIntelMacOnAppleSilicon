@@ -20,7 +20,15 @@ struct DGInlineStream {
     struct DGMessage header,*storage;
     size_t header_have,body_have,capacity,queued;
     struct DGInlineOutput *first,*last;
-    unsigned prepared,dead,cancelled,queued_nodes;
+    unsigned prepared,dead,cancelled,queued_nodes,started,cl_mode,video_mode;
+    struct VIMCLHostState *cl_state;
+    struct VIMCLReq cl_req;
+    unsigned char *cl_in;
+    size_t cl_hdr_have,cl_body_have,cl_in_cap;
+    struct VIMVideoHostState *video_state;
+    struct VIMVideoReq video_req;
+    unsigned char *video_in;
+    size_t video_hdr_have,video_body_have,video_in_cap;
 };
 static unsigned dg_inline_count;
 static unsigned DGInlineLiveCount(void)
@@ -56,7 +64,9 @@ static ssize_t DGInlineHostWritev(const struct iovec *v,int count)
     struct DGInlineStream *s=dg_inline_host_stream;size_t bytes=0;
     if(!s || !DGInlineVectorSize(v,count,&bytes)){errno=EINVAL;return -1;}
     if(!bytes)return 0;
-    const size_t budget=2u*(size_t)DG_MAX_BYTES+1024u*sizeof(struct DGReply);
+    const size_t budget=s->cl_mode ? ((size_t)VIM_CL_MAX_PAYLOAD + 65536u)
+                      : s->video_mode ? ((size_t)VIM_VIDEO_MAX_PAYLOAD + 65536u)
+                      : (2u*(size_t)DG_MAX_BYTES+1024u*sizeof(struct DGReply));
     if(s->cancelled || s->queued_nodes>=1024 || bytes>budget || s->queued>budget-bytes){errno=EPIPE;return -1;}
     struct DGInlineOutput *out=malloc(sizeof(*out)+bytes);
     if(!out){errno=ENOMEM;return -1;}
@@ -70,14 +80,87 @@ static int DGInlineHostTransfer(void *p,size_t n,int writing)
     if(!writing){errno=EINVAL;return -1;}
     struct iovec v={p,n};return DGInlineHostWritev(&v,1)==(ssize_t)n?0:-1;
 }
+static int DGInlinePushCL(struct DGInlineStream *s,const unsigned char *p,size_t n)
+{
+    while(n){
+        if(s->cl_hdr_have<sizeof(s->cl_req)){
+            size_t take=sizeof(s->cl_req)-s->cl_hdr_have;if(take>n)take=n;
+            memcpy((unsigned char *)&s->cl_req+s->cl_hdr_have,p,take);
+            s->cl_hdr_have+=take;p+=take;n-=take;
+            if(s->cl_hdr_have<sizeof(s->cl_req))break;
+            if(s->cl_req.payload_bytes>VIM_CL_MAX_PAYLOAD)return -1;
+            if(s->cl_req.payload_bytes>s->cl_in_cap){
+                void *rep=realloc(s->cl_in,s->cl_req.payload_bytes);
+                if(!rep)return -1;
+                s->cl_in=rep;s->cl_in_cap=s->cl_req.payload_bytes;
+            }
+            s->cl_body_have=0;
+        }
+        if(s->cl_body_have<s->cl_req.payload_bytes){
+            size_t take=s->cl_req.payload_bytes-s->cl_body_have;if(take>n)take=n;
+            if(take)memcpy(s->cl_in+s->cl_body_have,p,take);
+            s->cl_body_have+=take;p+=take;n-=take;
+            if(s->cl_body_have<s->cl_req.payload_bytes)break;
+        }
+        VIMCLHostHandle(s->cl_state,-1,&s->cl_req,s->cl_in);
+        s->cl_hdr_have=s->cl_body_have=0;
+        if(s->cl_in_cap>16u*1024u*1024u){free(s->cl_in);s->cl_in=NULL;s->cl_in_cap=0;}
+    }
+    return 0;
+}
+static int DGInlinePushVideo(struct DGInlineStream *s,const unsigned char *p,size_t n)
+{
+    while(n){
+        if(s->video_hdr_have<sizeof(s->video_req)){
+            size_t take=sizeof(s->video_req)-s->video_hdr_have;if(take>n)take=n;
+            memcpy((unsigned char *)&s->video_req+s->video_hdr_have,p,take);
+            s->video_hdr_have+=take;p+=take;n-=take;
+            if(s->video_hdr_have<sizeof(s->video_req))break;
+            if(s->video_req.payload_bytes>VIM_VIDEO_MAX_PAYLOAD)return -1;
+            if(s->video_req.payload_bytes>s->video_in_cap){
+                void *rep=realloc(s->video_in,s->video_req.payload_bytes);
+                if(!rep)return -1;
+                s->video_in=rep;s->video_in_cap=s->video_req.payload_bytes;
+            }
+            s->video_body_have=0;
+        }
+        if(s->video_body_have<s->video_req.payload_bytes){
+            size_t take=s->video_req.payload_bytes-s->video_body_have;if(take>n)take=n;
+            if(take)memcpy(s->video_in+s->video_body_have,p,take);
+            s->video_body_have+=take;p+=take;n-=take;
+            if(s->video_body_have<s->video_req.payload_bytes)break;
+        }
+        VIMVideoHostHandle(s->video_state,-1,&s->video_req,s->video_in);
+        s->video_hdr_have=s->video_body_have=0;
+        if(s->video_in_cap>16u*1024u*1024u){free(s->video_in);s->video_in=NULL;s->video_in_cap=0;}
+    }
+    return 0;
+}
 static int DGInlinePush(struct DGInlineStream *s,const unsigned char *p,size_t n)
 {
+    if(s->cl_mode)return DGInlinePushCL(s,p,n);
+    if(s->video_mode)return DGInlinePushVideo(s,p,n);
     while(n){
         if(s->header_have<sizeof(s->header)){
             size_t take=sizeof(s->header)-s->header_have;if(take>n)take=n;
             memcpy((unsigned char *)&s->header+s->header_have,p,take);
             s->header_have+=take;p+=take;n-=take;
             if(s->header_have<sizeof(s->header))break;
+        }
+        if(!s->started){
+            s->started=1;
+            if(s->header.op==VIM_CL_HELLO && !s->header.bytes && !s->header.context){
+                s->cl_state=calloc(1,sizeof(*s->cl_state));
+                if(!s->cl_state || VIMOpenCLHostInit(s->cl_state,-1,&s->header))return -1;
+                s->cl_mode=1;s->header_have=0;
+                return n?DGInlinePushCL(s,p,n):0;
+            }
+            if(s->header.op==VIM_VIDEO_HELLO && !s->header.bytes && !s->header.context){
+                s->video_state=calloc(1,sizeof(*s->video_state));
+                if(!s->video_state || VIMVideoHostInit(s->video_state,-1,&s->header))return -1;
+                s->video_mode=1;s->header_have=0;
+                return n?DGInlinePushVideo(s,p,n):0;
+            }
         }
         if(!s->prepared){
             if(!DGHeaderValid(&s->header))return -1;
@@ -188,6 +271,10 @@ static int DGInlineClose(void *opaque)
     CGLContextObj previous=CGLGetCurrentContext();
     for(unsigned i=1;i<s->interpreter->next;++i)
         if(previous==s->interpreter->contexts[i].cgl){previous=NULL;break;}
+    if(s->cl_state){VIMCLHostCleanup(s->cl_state);free(s->cl_state);s->cl_state=NULL;}
+    free(s->cl_in);
+    if(s->video_state){VIMVideoHostCleanup(s->video_state);free(s->video_state);s->video_state=NULL;}
+    free(s->video_in);
     DGInterpreterDestroy(s->interpreter);
     if(previous)CGLSetCurrentContext(previous);
     while(s->first){struct DGInlineOutput *out=s->first;s->first=out->next;free(out);}

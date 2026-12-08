@@ -182,11 +182,33 @@ void helper_into(CPUX86State *env, int next_eip_addend)
     }
 }
 
+#ifndef CONFIG_USER_ONLY
+#include "system/vim-video-hc.h"
+#endif
+
 void helper_cpuid(CPUX86State *env)
 {
     uint32_t eax, ebx, ecx, edx;
 
     cpu_svm_check_intercept_param(env, SVM_EXIT_CPUID, 0, GETPC());
+
+#ifndef CONFIG_USER_ONLY
+    if ((uint32_t)env->regs[R_EAX] == 0x40000560u) {
+        uint32_t out[4] = { 0, 0, 0, 0 };
+        uint64_t args_va = ((uint64_t)(uint32_t)env->regs[R_EDX] << 32) |
+                           (uint32_t)env->regs[R_EBX];
+        if (vim_video_hc_cpuid(env_cpu(env), (uint32_t)env->regs[R_EAX],
+                               (uint32_t)env->regs[R_ECX], args_va,
+                               env->cr[3], env->cr[0], env->cr[4], env->efer,
+                               env->hflags & HF_CPL_MASK, out)) {
+            env->regs[R_EAX] = out[0];
+            env->regs[R_EBX] = out[1];
+            env->regs[R_ECX] = out[2];
+            env->regs[R_EDX] = out[3];
+            return;
+        }
+    }
+#endif
 
     cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
                   &eax, &ebx, &ecx, &edx);

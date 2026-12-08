@@ -6,7 +6,7 @@
  * whole virtual disk through a DiskImages device. Never mount, modify or
  * decrypt the guest filesystem here.
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include "qemu/osdep.h"
 #include "qapi/error.h"

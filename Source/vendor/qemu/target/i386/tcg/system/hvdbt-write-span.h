@@ -1,5 +1,5 @@
 /* Local downstream hand-off experiment; not an upstream contribution.
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #ifndef HVDBT_WRITE_SPAN_H
 #define HVDBT_WRITE_SPAN_H

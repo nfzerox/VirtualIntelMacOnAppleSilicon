@@ -40,7 +40,6 @@
 #include "passthrough-opengl-mipmap-host.h"
 #include "passthrough-opengl-automatic-mipmap-host.h"
 #include "pixel-format-host.h"
-#include "renderer-memory.h"
 #include "passthrough-opengl-endian.h"
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_TIMING
 #include <mach/mach_time.h>
@@ -99,6 +98,8 @@ static int DGMachHostTransfer(void *buffer,size_t bytes,int writing)
 #define DG_MEMORY_HOST_TRANSFER DGMachHostTransfer
 #endif
 #include "passthrough-opengl-wire.h"
+#include "../PassthroughOpenCL/passthrough-opencl-host.c"
+#include "../PassthroughVideo/passthrough-video-host.c"
 #ifdef VIM_PASSTHROUGH_OPENGL_COMMAND_PROFILE
 #include "direct-command-profile-host.c"
 #endif
@@ -200,6 +201,7 @@ struct DGHostContext {
 #endif
     struct DGCompletionQueue *completion_queue;
     struct DGSnapshotPool *snapshot_pool;
+    uint64_t cl_sharegroup_token;
 #ifdef VIM_BACKING_SCATTER_EXPERIMENT
     struct DGBackingTicket *scatter_predecessor;
 #endif
@@ -215,7 +217,7 @@ struct DGHostDrawable {
     struct DGSurfaceRegistration *surface_registration;
     int prepared; // Explicit private-attach reservation; never ordinary MakeCurrent.
     struct DGDamage damage;
-    int alias_dirty,front_written;
+    int alias_dirty;
 #ifdef VIM_BACKING_CANONICAL_EXPERIMENT
     int scope_canonical;
 #endif
@@ -414,9 +416,59 @@ static void DGRefreshFlippedAliases(struct DGHostContext *,int);
 #include "passthrough-opengl-purgeable-host.c"
 #include "direct-uniform-query-host.c"
 #include "direct-iosurface-texture-host.c"
+static int DGImportVideoIOSurface(struct DGHostContext *c,struct DGMessage *m,struct DGReply *reply)
+{
+    uint64_t token=m->args[0];
+    GLenum target=(GLenum)m->args[1],internal=(GLenum)m->args[2];
+    uint64_t width=m->args[3],height=m->args[4];
+    GLenum format=(GLenum)m->args[5],type=(GLenum)m->args[6];
+    uint32_t plane=(uint32_t)m->args[7];
+    if(m->bytes || m->flags!=DG_REPLY || !token || target!=GL_TEXTURE_RECTANGLE_ARB ||
+       !width || !height || width>8192 || height>8192 || plane>3)return -1;
+    if(c->inside_begin){reply->error=GL_INVALID_OPERATION;return 0;}
+    GLint texture=0;glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB,&texture);
+    struct DGAliasGroup *g=c->alias_group;
+    if(!texture || !g){reply->error=GL_INVALID_OPERATION;return 0;}
+    IOSurfaceRef host_surf=VIMVideoHostCopyIOSurface(token);
+    if(!host_surf){reply->result=0;return 0;}
+    size_t planes=IOSurfaceGetPlaneCount(host_surf);
+    if((planes==0 && plane!=0) || (planes>0 && plane>=planes) ||
+       width>IOSurfaceGetWidthOfPlane(host_surf,plane) ||
+       height>IOSurfaceGetHeightOfPlane(host_surf,plane)){
+        CFRelease(host_surf);reply->result=0;return 0;
+    }
+    GLenum prior=glGetError();if(prior && !c->error)c->error=prior;
+    CGLError cerr=CGLTexImageIOSurface2D(c->cgl,GL_TEXTURE_RECTANGLE_ARB,internal,
+        (GLsizei)width,(GLsizei)height,format,type,host_surf,plane);
+    GLenum gerr=glGetError();
+    if(!cerr && !gerr){
+        if(DGRegisterAlias(c,(GLuint)texture,host_surf)){
+            struct DGAlias *alias=g->aliases;
+            while(alias->texture!=(GLuint)texture)alias=alias->next;
+            alias->producer_storage=host_surf;
+            reply->result=1;
+        }else{CFRelease(host_surf);reply->error=GL_OUT_OF_MEMORY;}
+    }else{
+        CFRelease(host_surf);
+        reply->result=0;
+    }
+    return 0;
+}
 #include "direct-iosurface-writes-host.c"
 #include "passthrough-opengl-sync-host.c"
-static void DGPBOWritten(struct DGHostContext *c) { c->pbo_writes_pending=1; }
+static void DGPBOWritten(struct DGHostContext *c)
+{
+    c->pbo_writes_pending=1;
+    if(c->alias_group)c->alias_group->pbo_writes_pending=1;
+}
+static void DGFinishPendingPBOWrites(struct DGHostContext *c)
+{
+    if(c->pbo_writes_pending || (c->alias_group && c->alias_group->pbo_writes_pending)){
+        glFinish();
+        c->pbo_writes_pending=0;
+        if(c->alias_group)c->alias_group->pbo_writes_pending=0;
+    }
+}
 static void DGHostTexture3D(struct DGHostContext *,int,GLenum,GLint,GLint,GLint,GLint,GLint,
     GLsizei,GLsizei,GLsizei,GLint,GLenum,GLenum,const void *,int);
 #include "passthrough-opengl-buffers-host.c"
@@ -642,7 +694,6 @@ static void DGSetBuffer(struct DGHostContext *c,GLenum mode,int reading)
     GLint binding=0;glGetIntegerv(reading ? GL_READ_FRAMEBUFFER_BINDING_EXT : GL_DRAW_FRAMEBUFFER_BINDING_EXT,&binding);
     if((GLuint)binding!=c->framebuffer) { if(reading) glReadBuffer(mode);else glDrawBuffer(mode);return; }
     GLenum attachment=GL_NONE;
-    if(!reading && c->drawable && (mode==GL_FRONT || mode==GL_FRONT_LEFT || mode==GL_FRONT_AND_BACK))c->drawable->front_written=1;
     if(mode==GL_FRONT || mode==GL_FRONT_LEFT) attachment=GL_COLOR_ATTACHMENT0_EXT;
     else if((mode==GL_BACK || mode==GL_BACK_LEFT) && c->double_buffer) attachment=GL_COLOR_ATTACHMENT1_EXT;
     else if(mode==GL_FRONT_AND_BACK && !reading) {
@@ -714,22 +765,6 @@ static int DGVirtualInteger(struct DGHostContext *c,GLenum key,GLint *value)
 /* The GLI must distinguish a window flush from an offscreen-FBO flush.
  * Query at the same ordered native flush, rather than a second guest/host
  * round trip. Preserve prior GL errors; do not infer state from guest calls. */
-static void DGPublishFlushedBack(struct DGHostContext *c)
-{
-    GLint draw=0,read=0,source_read=0;glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT,&draw);
-    if(!c->drawable || c->drawable->front_written || !c->double_buffer || (GLuint)draw!=c->framebuffer ||
-       (c->draw_mode!=GL_BACK && c->draw_mode!=GL_BACK_LEFT))return;
-    GLboolean scissor=glIsEnabled(GL_SCISSOR_TEST),srgb=glIsEnabled(GL_FRAMEBUFFER_SRGB_EXT);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_EXT,&read);
-    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT,c->framebuffer);
-    glGetIntegerv(GL_READ_BUFFER,&source_read);glReadBuffer(GL_COLOR_ATTACHMENT1_EXT);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0_EXT);DGSetBlitScissor(c,GL_FALSE);glDisable(GL_FRAMEBUFFER_SRGB_EXT);
-    glBlitFramebufferEXT(0,0,c->drawable->width,c->drawable->height,0,0,c->drawable->width,c->drawable->height,
-        GL_COLOR_BUFFER_BIT,GL_NEAREST);
-    glDrawBuffer(GL_COLOR_ATTACHMENT1_EXT);glReadBuffer((GLenum)source_read);
-    glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT,(GLuint)read);
-    if(scissor)DGSetBlitScissor(c,GL_TRUE);if(srgb)glEnable(GL_FRAMEBUFFER_SRGB_EXT);
-}
 static int DGFlushDrawableState(struct DGHostContext *c,const struct DGMessage *m,struct DGReply *reply)
 {
     if(m->bytes || m->args[0]>1){reply->error=GL_INVALID_VALUE;return 0;}
@@ -739,7 +774,6 @@ static int DGFlushDrawableState(struct DGHostContext *c,const struct DGMessage *
      * producer flush/finish so another context's bind sees the new pixels.
      * Serial checks skip unchanged views; no CPU read or additional wait. */
     DGRefreshFlippedAliases(c,0);
-    if(getenv("VIM_OPENGL_FLUSH_PUBLISHES_BACK"))DGPublishFlushedBack(c);
     if(m->args[0])glFinish();else glFlush();
     DGSubmitIOSurfaceWrites(c);
     GLint binding=0;glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT,&binding);
@@ -910,9 +944,9 @@ static int DGSendDrawableSurface(struct DGHostContext *c,const struct DGMessage 
         position=failed?0:m->bytes;
     }
     while(!failed && position<m->bytes) {
-        struct iovec vectors[64];unsigned count=0;
+        struct iovec vectors[512];unsigned count=0;
         size_t row=position/row_bytes,within=position%row_bytes;
-        for(;row<height && count<64;++row,within=0,++count) {
+        for(;row<height && count<512;++row,within=0,++count) {
             vectors[count].iov_base=(void *)(base+(y+row)*stride+x*element+within);
             vectors[count].iov_len=row_bytes-within;
         }
@@ -923,6 +957,63 @@ static int DGSendDrawableSurface(struct DGHostContext *c,const struct DGMessage 
 #elif defined(VIM_PASSTHROUGH_OPENGL_INPROCESS)
             // The outer loop already handles partial vector writes. Keep
             // IOSurface locking and exact row order identical to socket I/O.
+            written=fd<0?(dg_inline_host_stream?DGInlineHostWritev(vectors,(int)count):
+                DGMemoryServerWritev(dg_memory_host_stream,vectors,(int)count)):
+                writev(fd,vectors,(int)count);
+#else
+            written=writev(fd,vectors,(int)count);
+#endif
+        } while(written<0 && errno==EINTR);
+        if(written<=0)failed=1;else position+=(size_t)written;
+    }
+    kern_return_t unlocked=IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,NULL);
+    if(failed || unlocked!=kIOReturnSuccess)return -1;
+    ++c->surface_read_count;return 1;
+}
+/* Zero-copy streaming reply for DG_READ_IOSURFACE_TEXTURE: streams directly
+ * from the locked host IOSurface into the guest scatter receiver without
+ * allocating or copying an intermediate 8+ MB reply buffer. */
+static int DGSendIOSurfaceTexture(struct DGHostContext *c,const struct DGMessage *m,int fd)
+{
+    uint64_t width=m->args[2],height=m->args[3],stride=m->args[4];
+    uint64_t full_height=m->args[7]?m->args[7]:height,start=m->args[8];
+    uint64_t element_bytes=m->args[6]?m->args[6]:4;
+    if(m->flags!=(DG_REPLY|DG_OUTPUT_ONLY) || m->args[5]!=1 || !width || !height ||
+       width>8192 || full_height>8192 || start>=full_height || height>full_height-start ||
+       (!m->args[7] && start) || stride!=width*element_bytes || stride>DG_MAX_BYTES ||
+       height*stride!=m->bytes || c->inside_begin || !c->alias_group)return 0;
+    struct DGAlias *p=c->alias_group->aliases;
+    for(;p;p=p->next)if(p->texture==m->args[0] && p->iosurface_import)break;
+    if(!p || !m->args[1] || p->iosurface_write_serial!=m->args[1] ||
+       p->iosurface_submitted_serial!=m->args[1] || !p->owned_storage)return 0;
+    IOSurfaceRef surface=p->owned_storage;
+    if(IOSurfaceGetWidth(surface)!=width || IOSurfaceGetHeight(surface)!=full_height ||
+       IOSurfaceGetBytesPerElement(surface)!=element_bytes)return 0;
+    size_t pitch=IOSurfaceGetBytesPerRow(surface),allocation=IOSurfaceGetAllocSize(surface);
+    size_t row_bytes=(size_t)stride;
+    if(pitch<row_bytes || pitch>allocation/full_height)return 0;
+    glFlush();
+    if(IOSurfaceLock(surface,kIOSurfaceLockReadOnly,NULL)!=kIOReturnSuccess)return 0;
+    const unsigned char *base=IOSurfaceGetBaseAddress(surface);
+    struct DGReply reply={.bytes=m->bytes,.result=1};
+    int failed=!base || DGTransfer(fd,&reply,sizeof(reply),1);
+    size_t position=0;
+    if(!failed && pitch==row_bytes) {
+        failed=DGTransfer(fd,(void *)(base+start*pitch),m->bytes,1);
+        position=failed?0:m->bytes;
+    }
+    while(!failed && position<m->bytes) {
+        struct iovec vectors[512];unsigned count=0;
+        size_t row=position/row_bytes,within=position%row_bytes;
+        for(;row<height && count<512;++row,within=0,++count) {
+            vectors[count].iov_base=(void *)(base+(start+row)*pitch+within);
+            vectors[count].iov_len=row_bytes-within;
+        }
+        ssize_t written;
+        do {
+#if defined(VIM_PASSTHROUGH_OPENGL_MACH_EXECUTOR)
+            written=fd<0?DGMachWritev(dg_mach_host_stream,vectors,(int)count):writev(fd,vectors,(int)count);
+#elif defined(VIM_PASSTHROUGH_OPENGL_INPROCESS)
             written=fd<0?(dg_inline_host_stream?DGInlineHostWritev(vectors,(int)count):
                 DGMemoryServerWritev(dg_memory_host_stream,vectors,(int)count)):
                 writev(fd,vectors,(int)count);
@@ -1301,7 +1392,7 @@ static int DGHostCompressedInput(struct DGHostContext *c,struct DGMessage *m,
         c->error=GL_INVALID_OPERATION;return 0;
     }
 #if defined(__aarch64__) || defined(__arm64__)
-    if(c->pbo_writes_pending){glFinish();c->pbo_writes_pending=0;}
+    DGFinishPendingPBOWrites(c);
 #endif
     *data=(const void *)(uintptr_t)m->args[index];return 1;
 }
@@ -1351,7 +1442,7 @@ static int DGHostImagingTransfer(struct DGHostContext *c,struct DGMessage *m,
         /* Native PBO validation accounts for mapped buffers, alignment and
          * conservative bounds that can differ from the CPU bytes touched. */
 #if defined(__aarch64__) || defined(__arm64__)
-        if(!pack && c->pbo_writes_pending){glFinish();c->pbo_writes_pending=0;}
+        if(!pack) DGFinishPendingPBOWrites(c);
 #endif
         return 1;
     }
@@ -1400,7 +1491,7 @@ static int DGHostCompatPixelPointer(struct DGHostContext *c,struct DGMessage *m,
     if(mapped || size<0 || offset%alignment || offset>(uint64_t)size ||
        span>(uint64_t)size-offset)goto invalid_operation;
 #if defined(__aarch64__) || defined(__arm64__)
-    if(!pack && c->pbo_writes_pending){glFinish();c->pbo_writes_pending=0;}
+    if(!pack) DGFinishPendingPBOWrites(c);
 #endif
     *pointer=(void *)(uintptr_t)offset;
     return 1;
@@ -2052,10 +2143,6 @@ static int DGRendererMemory(struct DGHostContext *context,struct DGReply *reply)
         if(!error) error=CGLDescribeRenderer(info,i,kCGLRPTextureMemoryMegabytes,&texture);
         matched=!error;break;
     }
-    if(matched && video>=0 && texture>=0 && getenv("VIM_OPENGL_RENDERER_MEMORY_BYTES")) {
-        CGLDestroyRendererInfo(info);
-        reply->result=VIMRendererMemoryBytes(video)|((uint64_t)VIMRendererMemoryBytes(texture)<<32);return 0;
-    }
     if(info) CGLDestroyRendererInfo(info);
     if(!matched || video<0 || texture<0) { reply->error=GL_INVALID_OPERATION;return 0; }
     const char *max_vram=getenv("VIM_PASSTHROUGH_OPENGL_MAX_VRAM_MB");
@@ -2097,7 +2184,8 @@ static int DGBackingPacketMayWrite(uint32_t operation)
     case DG_BACKING_RENDER_DEFER:case DG_BACKING_COMPLETION_WAIT:case DG_BACKING_COMPLETION_RELEASE:case DG_BACKING_COMPLETION_CHECK:
     case DG_FLUSH_DRAWABLE_STATE:case DG_FLUSH_IOSURFACE_STATE:case DG_BIND_DRAWABLE_TEXTURE:
     case DG_ERROR:case DG_ERROR_STATE:case DG_STRING:case DG_COMMON_STATE:case DG_VRAM_STATS:
-    case DG_DRAWABLE_DAMAGE:case DG_UNIFORM_QUERY:case DG_TEXTURE_READ:return 0;
+    case DG_DRAWABLE_DAMAGE:case DG_UNIFORM_QUERY:case DG_TEXTURE_READ:
+    case DG_CL_SHAREGROUP_TOKEN:case DG_IMPORT_VIDEO_IOSURFACE:return 0;
     default:return !(operation>=DG_SYNC_FENCE && operation<=DG_SYNC_GET);
     }
 }
@@ -2127,9 +2215,16 @@ static int DGInterpreterFastReadCommand(struct DGInterpreter *s,int fd,struct DG
 {
     struct DGHostContext *contexts=s->contexts;
     if(s->hello && dg_iosurface_readback && (header->flags&DG_OUTPUT_ONLY) &&
-       (header->op==DG_READ_DRAWABLE || header->op==DG_READ_DRAWABLE_RECT) &&
+       (header->op==DG_READ_DRAWABLE || header->op==DG_READ_DRAWABLE_RECT || header->op==DG_READ_IOSURFACE_TEXTURE) &&
        header->context && header->context<s->next && contexts[header->context].cgl) {
         struct DGHostContext *c=&contexts[header->context];
+        if(header->op==DG_READ_IOSURFACE_TEXTURE) {
+            if(CGLGetCurrentContext()!=c->cgl && CGLSetCurrentContext(c->cgl))return -1;
+            int sent=DGSendIOSurfaceTexture(c,header,fd);
+            if(sent<0)return -1;
+            if(sent)return 1;
+            return 0;
+        }
         if(c->drawable && c->drawable->prepared)return 0; // full interpreter resolves real storage first
         if(CGLGetCurrentContext()!=c->cgl && CGLSetCurrentContext(c->cgl))return -1;
         int sent=DGSendDrawableSurface(c,header,fd);
@@ -2308,7 +2403,7 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
                     DG_FEATURE_EVALUATOR_UPLOADS|DG_FEATURE_INTEGER_PARAMETERS|
                     DG_FEATURE_TEXTURE_READ_LAYOUT|DG_FEATURE_TEXTURE_READ_CHUNKS|
                     DG_FEATURE_TRANSFORM_FEEDBACK_NAMES|DG_FEATURE_INDEXED_STATE|DG_FEATURE_INTEGER_VERTEX_ARRAYS,
-                    DG_HELLO_FEATURES2_MAGIC,0,DG_HELLO_FEATURES3_MAGIC,DG_FEATURE3_STIPPLE_READ|DG_FEATURE3_COMPACT_IMAGING|DG_FEATURE3_COMPACT_TEXTURE|DG_FEATURE3_BIG_ENDIAN_ARRAY_ELEMENT|DG_FEATURE3_ACCUMULATION_BUFFER};
+                    DG_HELLO_FEATURES2_MAGIC,0,DG_HELLO_FEATURES3_MAGIC,DG_FEATURE3_STIPPLE_READ|DG_FEATURE3_COMPACT_IMAGING|DG_FEATURE3_COMPACT_TEXTURE|DG_FEATURE3_BIG_ENDIAN_ARRAY_ELEMENT|DG_FEATURE3_ACCUMULATION_BUFFER|DG_FEATURE3_CL_SHAREGROUP|DG_FEATURE3_VIDEO_IOSURFACE};
                 if(dlsym(RTLD_DEFAULT,"glClearBufferiv") && dlsym(RTLD_DEFAULT,"glClearBufferuiv") &&
                    dlsym(RTLD_DEFAULT,"glClearBufferfv") && dlsym(RTLD_DEFAULT,"glClearBufferfi"))
                     features.features|=DG_FEATURE_CLEAR_BUFFER;
@@ -2518,6 +2613,7 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
                     CGLSetCurrentContext(NULL);CGLDestroyContext(contexts[s->next].cgl);contexts[s->next].cgl=NULL;
                     reply.error=GL_OUT_OF_MEMORY;
                 } else {
+                    contexts[s->next].cl_sharegroup_token=VIMCLRegisterShareGroup(CGLGetShareGroup(contexts[s->next].cgl));
                     reply.result=s->next++;
                     fprintf(stderr,"PassthroughOpenGL context=%llu renderer=%s version=%s\n",reply.result,glGetString(GL_RENDERER),glGetString(GL_VERSION));
                 } }
@@ -2534,7 +2630,9 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
         DGHostReleaseArrayElements(context);
         DGReleaseTextureRead(context);
         DGSubmitIOSurfaceWrites(context);glFinish();
-        DGDisplaySenderStop(context);DGDestroySurfaceLeases(context);DGDestroyDrawables(context);DGDestroyFences(context);DGDestroyAliases(context);CGLSetCurrentContext(NULL);CGLDestroyContext(context->cgl);
+        DGDisplaySenderStop(context);DGDestroySurfaceLeases(context);DGDestroyDrawables(context);DGDestroyFences(context);DGDestroyAliases(context);
+        if(context->cl_sharegroup_token){VIMCLUnregisterShareGroup(CGLGetShareGroup(context->cgl));context->cl_sharegroup_token=0;}
+        CGLSetCurrentContext(NULL);CGLDestroyContext(context->cgl);
         DGHostFreeRenderBuffers(context);
         memset(context,0,sizeof(*context));
     } else if(m->op==DG_RESIZE
@@ -2620,7 +2718,37 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
                     "GL_ARB_texture_env_dot3","GL_EXT_blend_color","GL_NV_blend_square",
                     "GL_ATI_texture_env_combine3","GL_ARB_occlusion_query",
                     "GL_ARB_point_parameters","GL_EXT_fog_coord","GL_EXT_secondary_color",
-                    "GL_ARB_transpose_matrix","GL_ARB_window_pos"};
+                    "GL_ARB_transpose_matrix","GL_ARB_window_pos",
+                    /* Core-promoted GL 1.2-2.1 and zero-new-entrypoint legacy
+                     * extensions whose formats/enums/entry points are already
+                     * forwarded by the generic texture, pixel, vertex, and
+                     * state codecs (every entry gated on host availability). */
+                    "GL_ARB_texture_float","GL_ATI_texture_float",
+                    "GL_ARB_half_float_pixel","GL_ARB_half_float_vertex",
+                    "GL_ARB_texture_rg","GL_EXT_packed_depth_stencil",
+                    "GL_EXT_packed_float","GL_EXT_texture_shared_exponent",
+                    "GL_EXT_texture_sRGB","GL_ARB_framebuffer_sRGB","GL_EXT_framebuffer_sRGB",
+                    "GL_ARB_depth_buffer_float","GL_ARB_depth_clamp","GL_NV_depth_clamp",
+                    "GL_EXT_abgr","GL_EXT_bgra","GL_APPLE_packed_pixels",
+                    "GL_ARB_shadow","GL_EXT_shadow_funcs","GL_ARB_fragment_program_shadow",
+                    "GL_ARB_seamless_cube_map","GL_ARB_texture_border_clamp",
+                    "GL_ARB_texture_mirrored_repeat","GL_SGIS_texture_edge_clamp",
+                    "GL_SGIS_generate_mipmap","GL_SGIS_texture_lod",
+                    "GL_EXT_texture_lod_bias","GL_ARB_shader_texture_lod",
+                    "GL_ARB_texture_env_add","GL_EXT_texture_env_add",
+                    "GL_ARB_texture_env_crossbar","GL_ARB_point_sprite",
+                    "GL_APPLE_specular_vector","GL_APPLE_transform_hint",
+                    "GL_EXT_clip_volume_hint","GL_EXT_rescale_normal",
+                    "GL_EXT_separate_specular_color","GL_EXT_stencil_wrap",
+                    "GL_IBM_rasterpos_clip","GL_NV_fog_distance",
+                    "GL_NV_light_max_exponent","GL_NV_texgen_reflection",
+                    "GL_EXT_blend_minmax","GL_EXT_blend_subtract",
+                    "GL_EXT_blend_equation_separate","GL_EXT_blend_func_separate",
+                    "GL_ARB_draw_buffers","GL_EXT_draw_range_elements",
+                    "GL_ARB_multisample","GL_ATI_separate_stencil",
+                    "GL_ARB_vertex_array_bgra","GL_EXT_vertex_array_bgra",
+                    "GL_EXT_stencil_two_side","GL_APPLE_vertex_array_object",
+                    "GL_APPLE_flush_buffer_range"};
                 for(unsigned i=0;i<sizeof(completed)/sizeof(completed[0]);++i)
                     if(DGHostHasExtension(ext,completed[i])){
                         size_t used=strlen(out);snprintf(out+used,4096-used," %s",completed[i]);
@@ -2628,13 +2756,28 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
             }
             DGAppendIndexedExtensions(out,4096,ext,m->args[3],m->args[4]);
             DGAppendTextureExtensions(out,4096,ext,m->args[3],m->args[4],m->args[5]);
-            /* Valve ToGL and other compatibility clients discover this
-             * separately from core FBOs. The existing blit codec is qualified
-             * through both native guest-framework ABIs, but an old public
-             * framework must not advertise a symbol it cannot export. */
-            if(m->args[3]>=9 && (m->args[6]&DG_FRONTEND_FRAMEBUFFER_BLIT) &&
-               DGHostHasExtension(ext,"GL_EXT_framebuffer_blit")){
-                size_t used=strlen(out);snprintf(out+used,4096-used," GL_EXT_framebuffer_blit");
+            /* Valve ToGL, Feral IndirectX (GRID), and other compatibility
+             * clients discover FBO blit/multisample/ARB_framebuffer_object
+             * separately from EXT_framebuffer_object. Every entry point in
+             * these families is already forwarded; gate on host support and
+             * the frontend blit capability bit so older guest frameworks never
+             * advertise symbols they cannot export. */
+            if(m->args[3]>=9 && (m->args[6]&DG_FRONTEND_FRAMEBUFFER_BLIT)){
+                static const char *const fbo_exts[]={
+                    "GL_EXT_framebuffer_blit",
+                    "GL_ARB_framebuffer_object",
+                    "GL_EXT_framebuffer_multisample",
+                    "GL_EXT_framebuffer_multisample_blit_scaled",
+                    "GL_ARB_color_buffer_float",
+                    "GL_EXT_texture_array",
+                    "GL_ARB_provoking_vertex",
+                    "GL_EXT_provoking_vertex",
+                    "GL_ARB_sync",
+                    "GL_ARB_draw_instanced"};
+                for(unsigned i=0;i<sizeof(fbo_exts)/sizeof(fbo_exts[0]);++i)
+                    if(DGHostHasExtension(ext,fbo_exts[i])){
+                        size_t used=strlen(out);snprintf(out+used,4096-used," %s",fbo_exts[i]);
+                    }
             }
             /* Old clients echo the executor's entire features2 word,
              * including bits they cannot implement. Require the client
@@ -2819,6 +2962,11 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
     else if(m->op==DG_BUFFER_TRANSFER)error=DGHostBufferTransfer(context,m,&reply);
     else if(m->op==DG_RASTER_READ_STAGE)error=DGHostRasterRead(context,m,&reply);
     else if(m->op==DG_STIPPLE_READ)error=DGHostStippleRead(context,m,&reply);
+    else if(m->op==DG_CL_SHAREGROUP_TOKEN) {
+        if(m->bytes || m->flags!=DG_REPLY)error=-1;
+        else reply.result=context->cl_sharegroup_token;
+    }
+    else if(m->op==DG_IMPORT_VIDEO_IOSURFACE)error=DGImportVideoIOSurface(context,m,&reply);
     else if(m->op==DG_PBO_PIXEL_2D || m->op==DG_PBO_PIXEL_3D)error=DGHostPBOPixels(context,m);
     else if(m->op>=DG_PBO_CLIENT_STACK && m->op<=DG_PBO_BIND)error=DGHostPBOState(context,m,&reply);
     else if(m->op==DG_ARRAY_ELEMENT_STATE)error=DGHostPrepareArrayElement(context,m);
@@ -2832,19 +2980,7 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
         }
     }
     else if(m->op==DG_DRAW || m->op==DG_DRAW_INSTANCED_ARRAYS) error=DGHostDraw(context,m);
-    else {
-        if((m->op==DG_OP_get_tex_level_parameteriv || m->op==DG_OP_get_tex_level_parameterfv) && (int32_t)m->args[1]>0) {
-            void *out=DGHostPointer(m,3,4);if(out)memset(out,0,4);
-            GLenum prior=context&&context->cgl&&!context->inside_begin?glGetError():GL_NO_ERROR;
-            if(prior && !context->error)context->error=prior;
-            error=DGExecute(context,m,&reply);
-            if(context&&context->cgl&&!context->inside_begin){
-                GLenum after=glGetError();
-                if(after && after!=GL_INVALID_VALUE && !context->error)context->error=after;
-            }
-        }
-        else error=DGExecute(context,m,&reply);
-    }
+    else error=DGExecute(context,m,&reply);
 #ifdef VIM_GL_DRAW_WITNESS
     if(!error)DGTraceDrawWitness(context,m);
 #endif
@@ -2857,20 +2993,35 @@ static int DGInterpretCommand(struct DGInterpreter *s,int fd,struct DGMessage *m
             if(!context->error) context->error=native_error;
             if(context->diagnostic_errors++<64) fprintf(stderr,"direct native GL error=%x op=%u args=%llx,%llx,%llx\n",native_error,m->op,m->args[0],m->args[1],m->args[2]);
             if(native_error==GL_INVALID_FRAMEBUFFER_OPERATION_EXT && context->diagnostic_errors<65){
-                GLint fbo=0;glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT,&fbo);
-                fprintf(stderr,"direct incomplete framebuffer context=%p fbo=%d status=%x",(void *)context,fbo,
-                    glCheckFramebufferStatusEXT(GL_DRAW_FRAMEBUFFER_EXT));
+                const GLenum targets[2]={GL_DRAW_FRAMEBUFFER_EXT,GL_READ_FRAMEBUFFER_EXT};
+                const GLenum bindings[2]={GL_DRAW_FRAMEBUFFER_BINDING_EXT,GL_READ_FRAMEBUFFER_BINDING_EXT};
+                const char *labels[2]={"draw","read"};
                 const GLenum attachments[]={GL_COLOR_ATTACHMENT0_EXT,GL_DEPTH_ATTACHMENT_EXT,GL_STENCIL_ATTACHMENT_EXT};
-                for(unsigned i=0;i<3;++i){
-                    GLint type=0,name=0,level=0;
-                    glGetFramebufferAttachmentParameterivEXT(GL_DRAW_FRAMEBUFFER_EXT,attachments[i],GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT,&type);
-                    if(type){
-                        glGetFramebufferAttachmentParameterivEXT(GL_DRAW_FRAMEBUFFER_EXT,attachments[i],GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT,&name);
-                        if(type==GL_TEXTURE)glGetFramebufferAttachmentParameterivEXT(GL_DRAW_FRAMEBUFFER_EXT,attachments[i],GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL_EXT,&level);
+                for(unsigned t=0;t<2;++t){
+                    GLint fbo=0;glGetIntegerv(bindings[t],&fbo);
+                    fprintf(stderr,"direct incomplete framebuffer(%s) context=%p fbo=%d status=%x",labels[t],(void *)context,fbo,
+                        glCheckFramebufferStatusEXT(targets[t]));
+                    for(unsigned i=0;i<3;++i){
+                        GLint type=0,name=0,level=0,fmt=0,w=0,h=0,samples=0;
+                        glGetFramebufferAttachmentParameterivEXT(targets[t],attachments[i],GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT,&type);
+                        if(type){
+                            glGetFramebufferAttachmentParameterivEXT(targets[t],attachments[i],GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT,&name);
+                            if(type==GL_TEXTURE){
+                                glGetFramebufferAttachmentParameterivEXT(targets[t],attachments[i],GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL_EXT,&level);
+                            } else if(type==GL_RENDERBUFFER_EXT){
+                                GLint prev_rb=0;glGetIntegerv(GL_RENDERBUFFER_BINDING_EXT,&prev_rb);
+                                glBindRenderbufferEXT(GL_RENDERBUFFER_EXT,(GLuint)name);
+                                glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT,GL_RENDERBUFFER_INTERNAL_FORMAT_EXT,&fmt);
+                                glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT,GL_RENDERBUFFER_WIDTH_EXT,&w);
+                                glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT,GL_RENDERBUFFER_HEIGHT_EXT,&h);
+                                glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT,GL_RENDERBUFFER_SAMPLES_EXT,&samples);
+                                glBindRenderbufferEXT(GL_RENDERBUFFER_EXT,(GLuint)prev_rb);
+                            }
+                        }
+                        fprintf(stderr," attachment=%x:%x:%d:%d(fmt=%x,%dx%d,s=%d)",attachments[i],type,name,level,fmt,w,h,samples);
                     }
-                    fprintf(stderr," attachment=%x:%x:%d:%d",attachments[i],type,name,level);
+                    fprintf(stderr,"\n");glGetError();
                 }
-                fprintf(stderr,"\n");glGetError();
             }
         }
     }
@@ -2953,6 +3104,7 @@ static void DGInterpreterDestroy(struct DGInterpreter *s)
             CGLSetCurrentContext(contexts[i].cgl);
             DGDisplaySenderStop(&contexts[i]);DGDestroySurfaceLeases(&contexts[i]);
             DGDestroyDrawables(&contexts[i]);DGDestroyFences(&contexts[i]);DGDestroyAliases(&contexts[i]);
+            if(contexts[i].cl_sharegroup_token){VIMCLUnregisterShareGroup(CGLGetShareGroup(contexts[i].cgl));contexts[i].cl_sharegroup_token=0;}
             CGLSetCurrentContext(NULL);CGLDestroyContext(contexts[i].cgl);
             DGHostFreeRenderBuffers(&contexts[i]);
         }
@@ -2970,9 +3122,20 @@ static void *DGServe(void *opaque)
     if(!s){if(fd>=0)close(fd);return NULL;}s->next=1;
     struct DGMessage *storage=NULL;size_t capacity=0;
     const size_t retain_limit=16u*1024u*1024u;
+    int first_message=1;
     for(;;) {
         struct DGMessage header;
-        if(DGTransfer(fd,&header,sizeof(header),0) || !DGHeaderValid(&header))break;
+        if(DGTransfer(fd,&header,sizeof(header),0))break;
+        if(first_message && header.op==VIM_CL_HELLO && !header.bytes && !header.context) {
+            VIMOpenCLHostServe(fd,&header);
+            break;
+        }
+        if(first_message && header.op==VIM_VIDEO_HELLO && !header.bytes && !header.context) {
+            VIMVideoHostServe(fd,&header);
+            break;
+        }
+        first_message=0;
+        if(!DGHeaderValid(&header))break;
         int sent=DGInterpreterFastRead(s,fd,&header);
         if(sent<0)break;if(sent)continue;
         size_t needed=sizeof(struct DGMessage)+header.bytes;

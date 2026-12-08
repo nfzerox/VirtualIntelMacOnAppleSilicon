@@ -1,4 +1,4 @@
-/* Local experimental PVG helper RAM export. SPDX-License-Identifier: GPL-2.0-or-later */
+/* Local experimental PVG helper RAM export. SPDX-License-Identifier: MIT */
 #ifndef APPLE_GFX_OOP_RAM_H
 #define APPLE_GFX_OOP_RAM_H
 #include "system/ramblock.h"

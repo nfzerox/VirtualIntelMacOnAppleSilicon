@@ -9,9 +9,11 @@
 #define QEMU_APPLE_GFX_H
 
 #include "qemu/queue.h"
+#include "qemu/notify.h"
 #include "system/memory.h"
 #include "hw/core/qdev-properties.h"
 #include "ui/surface.h"
+#include <dispatch/dispatch.h>
 
 #define TYPE_APPLE_GFX_MMIO         "apple-gfx-mmio"
 #define TYPE_APPLE_GFX_PCI          "apple-gfx-pci"
@@ -34,11 +36,18 @@ typedef struct AppleGFXDisplayMode {
 
 typedef struct AppleGFXState {
     struct AppleGFXApp *app;
+    struct AppleGFXApp *app2;
+    uint32_t instance_index;
     struct AppleGFXOOPClient *oop;
+    void (^raise_interrupt)(uint32_t);
+    dispatch_queue_t display_queue;
+    dispatch_queue_t mmio_queue;
+    bool arm64_inproc;
     /* Initialised on init/realize() */
     MemoryRegion iomem_gfx;
     id<PGDevice> pgdev;
     id<PGDisplay> pgdisp;
+    id<PGDisplay> pgdisp2;
     QemuConsole *con;
     id<MTLDevice> mtl;
     id<MTLCommandQueue> mtl_queue;
@@ -64,10 +73,22 @@ typedef struct AppleGFXState {
 
     /* Mutable state (atomic) */
     bool cursor_show;
+
+    /* Suspend/resume serialization state */
+    NotifierWithReturn mig_notifier;
+    uint32_t saved_state_len;
+    uint8_t *saved_state;
+    uint32_t saved_frame_width;
+    uint32_t saved_frame_height;
+    bool suspend_captured;
+    bool deferred_display_attach;
 } AppleGFXState;
 
 void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char* obj_name);
 void apple_gfx_reset(AppleGFXState *s);
+int apple_gfx_pre_save(AppleGFXState *s);
+int apple_gfx_post_load(AppleGFXState *s);
+void *apple_gfx_donor_handle(void);
 bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
                               PGDeviceDescriptor *desc, Error **errp);
 void *apple_gfx_host_ptr_for_gpa_range(uint64_t guest_physical,

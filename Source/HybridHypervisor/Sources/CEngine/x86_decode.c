@@ -39,8 +39,11 @@ static const u8 *modrm16(Insn *in, int mod, int rm, const u8 *p) {
     return p;
 }
 
-// x87 forms that stay on TCG, by name for the tally; NULL for the ones the monitor does. Trigonometry and logarithms, which TCG itself only approximates and
-// nothing has shown to be hot, and the 287 leftovers and undocumented aliases, where only TCG knows what the CPU model does.
+// x87 forms that stay on TCG, by name for the tally; NULL for the ones the monitor does. The rest of trigonometry and the
+// logarithms, which TCG itself only approximates and nothing has shown to be hot, and the 287 leftovers and undocumented
+// aliases, where only TCG knows what the CPU model does. fsin and fcos are the monitor's: Tiger's WindowServer calls fsin
+// thousands of times a frame in its Lanczos window scaling (Dock magnification). The monitor still hands their unusual
+// arguments to TCG.
 static const char *x87_rare(int esc, u8 m) {
     if (m < 0xC0)
         return NULL;
@@ -54,8 +57,6 @@ static const char *x87_rare(int esc, u8 m) {
                 case 0xF3: return "x87: fpatan";
                 case 0xF9: return "x87: fyl2xp1";
                 case 0xFB: return "x87: fsincos";
-                case 0xFE: return "x87: fsin";
-                case 0xFF: return "x87: fcos";
                 default: break;
             }
             return r == 0xC0 || r == 0xC8 || m == 0xD0 || (m >= 0xE0 && m != 0xE2 && m != 0xE3 && m != 0xE6 && m != 0xE7 && m != 0xEF) ? NULL : "x87: reserved D9 form";
@@ -625,6 +626,194 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             p += 2;
             in->sub = *p++ & 31;
             w = stack_w;
+        } else if (!tr_compat && tr_has_tzcnt && (opc == 0xC4 || opc == 0xC5)) {
+            // VEX 2-byte (0xC5) and 3-byte (0xC4) prefix in 64-bit mode.
+            if (p66 || in->rep || in->lock || has_rex) {
+                BADUD("legacy prefix before VEX");
+            } else {
+                u8 vmap, vr, vx, vb, vw, vvvv, vl, vpp;
+                if (opc == 0xC5) {
+                    u8 v1 = *p++;
+                    vr = (~v1 >> 7) & 1;
+                    vx = 0;
+                    vb = 0;
+                    vmap = 1;
+                    vw = 0;
+                    vvvv = (~v1 >> 3) & 0xF;
+                    vl = (v1 >> 2) & 1;
+                    vpp = v1 & 3;
+                } else {
+                    u8 v1 = *p++, v2 = *p++;
+                    vr = (~v1 >> 7) & 1;
+                    vx = (~v1 >> 6) & 1;
+                    vb = (~v1 >> 5) & 1;
+                    vmap = v1 & 0x1F;
+                    vw = (v2 >> 7) & 1;
+                    vvvv = (~v2 >> 3) & 0xF;
+                    vl = (v2 >> 2) & 1;
+                    vpp = v2 & 3;
+                }
+                u8 mand = vpp == 1 ? 0x66 : vpp == 2 ? 0xF3 : vpp == 3 ? 0xF2 : 0;
+                rex = (vw << 3) | (vr << 2) | (vx << 1) | vb;
+                w = vw ? 8 : 4;
+                in->vvvv = vvvv;
+                in->vex_map = vmap;
+                in->vex_l = vl != 0;
+                in->vex_w = vw != 0;
+                in->pfx = mand;
+                in->rep = 0;
+                if (vmap < 1 || vmap > 3) {
+                    BADUD("invalid VEX map");
+                } else {
+                    u8 vop = *p++;
+                    in->opc = vop;
+                    bool is_bmi = false;
+                    if (vmap == 2) {
+                        if (vop == 0xF2 && mand == 0) {
+                            is_bmi = true;
+                            if (vl) BADUD("andn L=1");
+                            else { MODRM(); in->op = OP_BMI; in->sub = BMI_ANDN; in->writes = F_ARITH; }
+                        } else if (vop == 0xF3 && mand == 0) {
+                            is_bmi = true;
+                            if (vl) BADUD("blsr/blsmsk/blsi L=1");
+                            else {
+                                MODRM();
+                                int s = in->reg & 7;
+                                if (s == 1 || s == 2 || s == 3) {
+                                    in->op = OP_BMI;
+                                    in->sub = s == 1 ? BMI_BLSR : s == 2 ? BMI_BLSMSK : BMI_BLSI;
+                                    in->writes = F_ARITH;
+                                } else
+                                    BADUD("0F38 F3 bad /reg");
+                            }
+                        } else if (vop == 0xF5 && (mand == 0 || mand == 0xF2 || mand == 0xF3)) {
+                            is_bmi = true;
+                            if (vl) BADUD("bzhi/pdep/pext L=1");
+                            else {
+                                MODRM();
+                                in->op = OP_BMI;
+                                if (mand == 0) { in->sub = BMI_BZHI; in->writes = F_ARITH; }
+                                else if (mand == 0xF2) in->sub = BMI_PDEP;
+                                else in->sub = BMI_PEXT;
+                            }
+                        } else if (vop == 0xF6 && mand == 0xF2) {
+                            is_bmi = true;
+                            if (vl) BADUD("mulx L=1");
+                            else { MODRM(); in->op = OP_BMI; in->sub = BMI_MULX; }
+                        } else if (vop == 0xF7) {
+                            is_bmi = true;
+                            if (vl) BADUD("bextr/shlx/sarx/shrx L=1");
+                            else {
+                                MODRM();
+                                in->op = OP_BMI;
+                                if (mand == 0) { in->sub = BMI_BEXTR; in->writes = F_ARITH; }
+                                else if (mand == 0x66) in->sub = BMI_SHLX;
+                                else if (mand == 0xF3) in->sub = BMI_SARX;
+                                else in->sub = BMI_SHRX;
+                            }
+                        }
+                    } else if (vmap == 3 && vop == 0xF0 && mand == 0xF2) {
+                        is_bmi = true;
+                        if (vl) BADUD("rorx L=1");
+                        else { MODRM(); in->op = OP_BMI; in->sub = BMI_RORX; in->has_imm = true; in->imm = *p++; }
+                    }
+                    if (!is_bmi) {
+                        if (!tr_has_avx) {
+                            set_bad(in, "VEX AVX without XCR0.AVX");
+                        } else if (vmap == 1) {
+                            if (vop == 0x77 && mand == 0) {
+                                in->op = OP_VEX;
+                            } else if (vop == 0xAE && mand == 0 && !vl) {
+                                MODRM();
+                                int s = in->reg & 7;
+                                if (!in->rm_reg && s == 2) in->op = OP_LDMXCSR;
+                                else if (!in->rm_reg && s == 3) in->op = OP_STMXCSR;
+                                else set_bad(in, "VEX 0F AE");
+                            } else if ((vop >= 0x10 && vop <= 0x17) || (vop >= 0x28 && vop <= 0x2F) ||
+                                       (vop >= 0x50 && vop <= 0x76) || (vop >= 0x7C && vop <= 0x7F) ||
+                                       vop == 0xC2 || vop == 0xC4 || vop == 0xC5 || vop == 0xC6 ||
+                                       (vop >= 0xD0 && vop <= 0xFE)) {
+                                MODRM();
+                                in->op = OP_VEX;
+                                if (vop == 0x2E || vop == 0x2F)
+                                    in->writes = F_ARITH;
+                                if (vop == 0x70 || (vop >= 0x71 && vop <= 0x73) || vop == 0xC2 ||
+                                    vop == 0xC4 || vop == 0xC5 || vop == 0xC6) {
+                                    in->has_imm = true;
+                                    in->imm = *p++;
+                                }
+                            } else {
+                                set_bad(in, "untranslated VEX 0F opcode");
+                            }
+                        } else if (vmap == 2 && mand == 0x66) {
+                            if ((vop <= 0x0F) || vop == 0x13 || (vop >= 0x16 && vop <= 0x1A) ||
+                                (vop >= 0x1C && vop <= 0x1E) || (vop >= 0x20 && vop <= 0x25) ||
+                                (vop >= 0x28 && vop <= 0x2F) || (vop >= 0x30 && vop <= 0x41) ||
+                                (vop >= 0x45 && vop <= 0x47) || (vop >= 0x58 && vop <= 0x5A) ||
+                                (vop >= 0x78 && vop <= 0x79) || vop == 0x8C || vop == 0x8E ||
+                                (vop >= 0x96 && vop <= 0x9F) || (vop >= 0xA6 && vop <= 0xAF) ||
+                                (vop >= 0xB6 && vop <= 0xBF) || (vop >= 0xDB && vop <= 0xDF)) {
+                                MODRM();
+                                in->op = OP_VEX;
+                                if (vop == 0x0E || vop == 0x0F || vop == 0x17)
+                                    in->writes = F_ARITH;
+                            } else if (vop >= 0x90 && vop <= 0x93) {
+                                // AVX2 VSIB gather: VPGATHERDD/DQ/QD/QQ (90/91), VGATHERDPS/DPD/QPS/QPD (92/93).
+                                // VSIB allows index==4 (XMM4/YMM4), so decode ModRM+VSIB directly instead of MODRM().
+                                u8 m_ = *p++;
+                                int mod_ = m_ >> 6, rm_ = m_ & 7;
+                                in->reg = ((m_ >> 3) & 7) | ((rex & 4) << 1);
+                                if (mod_ == 3 || rm_ != 4 || in->addr16) {
+                                    BADUD("gather requires VSIB");
+                                } else {
+                                    u8 s_ = *p++;
+                                    in->memop = true;
+                                    in->no_index = false;
+                                    in->index = ((s_ >> 3) & 7) | ((rex & 2) << 2);
+                                    in->scale = s_ >> 6;
+                                    int bs_ = s_ & 7;
+                                    if (bs_ == 5 && mod_ == 0) {
+                                        in->no_base = true;
+                                        in->disp = *(i32 *)p;
+                                        p += 4;
+                                    } else {
+                                        in->base = bs_ | ((rex & 1) << 3);
+                                    }
+                                    if (mod_ == 1) {
+                                        in->disp = *(int8_t *)p++;
+                                    } else if (mod_ == 2) {
+                                        in->disp = *(i32 *)p;
+                                        p += 4;
+                                    }
+                                    if (in->reg == in->vvvv || in->reg == in->index || in->vvvv == in->index)
+                                        BADUD("gather register collision");
+                                    else
+                                        in->op = OP_VEX;
+                                }
+                            } else {
+                                set_bad(in, "untranslated VEX 0F38 opcode");
+                            }
+                        } else if (vmap == 3 && mand == 0x66) {
+                            if ((vop <= 0x02) || (vop >= 0x04 && vop <= 0x06) || (vop >= 0x08 && vop <= 0x0F) ||
+                                (vop >= 0x14 && vop <= 0x19) || vop == 0x1D || (vop >= 0x20 && vop <= 0x22) ||
+                                (vop >= 0x38 && vop <= 0x39) || (vop >= 0x40 && vop <= 0x42) ||
+                                vop == 0x44 || vop == 0x46 || (vop >= 0x4A && vop <= 0x4C) ||
+                                (vop >= 0x60 && vop <= 0x63) || vop == 0xDF) {
+                                MODRM();
+                                in->op = OP_VEX;
+                                in->has_imm = true;
+                                in->imm = *p++;
+                                if (vop >= 0x60 && vop <= 0x63)
+                                    in->writes = F_ARITH;
+                            } else {
+                                set_bad(in, "untranslated VEX 0F3A opcode");
+                            }
+                        } else {
+                            set_bad(in, "untranslated VEX opcode");
+                        }
+                    }
+                }
+            }
         } else if (opc == 0x06 || opc == 0x07 || opc == 0x0E || opc == 0x16 || opc == 0x17 || opc == 0x1E ||
                    opc == 0x1F || opc == 0x27 || opc == 0x2F || opc == 0x37 || opc == 0x3F || opc == 0x60 ||
                    opc == 0x61 || opc == 0x62 || opc == 0x82 || opc == 0x9A || opc == 0xC4 || opc == 0xC5 ||
@@ -723,7 +912,10 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 p++;
                 in->op = OP_RDTSCP;
             } else if (m == 0xD0) {
-                set_bad(in, "xgetbv");
+                in->op = OP_XGETBV;
+                p++;
+            } else if (m == 0xD1) {
+                in->op = OP_XSETBV;
                 p++;
             } else {
                 MODRM();
@@ -793,7 +985,7 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 }
             } else if (mand == 0x66 && opc == 0x38 &&
                        (p[0] == 0x10 || p[0] == 0x14 || p[0] == 0x15 || p[0] == 0x17 || (p[0] >= 0x20 && p[0] <= 0x25) ||
-                        (p[0] >= 0x28 && p[0] <= 0x2B) || (p[0] >= 0x30 && p[0] <= 0x35) || (p[0] >= 0x37 && p[0] <= 0x40) ||
+                        (p[0] >= 0x28 && p[0] <= 0x2B) || (p[0] >= 0x30 && p[0] <= 0x35) || (p[0] >= 0x37 && p[0] <= 0x41) ||
                         (p[0] >= 0xDB && p[0] <= 0xDF))) {
                 opc = *p++;
                 SSE_FORM();
@@ -802,13 +994,13 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                     in->writes = F_ARITH; // ptest
             } else if (mand == 0x66 && opc == 0x3A &&
                        ((p[0] >= 0x08 && p[0] <= 0x0E) || (p[0] >= 0x14 && p[0] <= 0x17) || (p[0] >= 0x20 && p[0] <= 0x22) ||
-                        p[0] == 0x44 || p[0] == 0xDF)) {
+                        (p[0] >= 0x40 && p[0] <= 0x42) || p[0] == 0x44 || p[0] == 0xDF)) {
                 opc = *p++;
                 SSE_FORM();
                 in->sub = 4;
                 in->has_imm = true;
                 in->imm = *p++;
-            } else if (mand == 0x66 && opc == 0x3A && p[0] == 0x63) { // pcmpistri: a Mavericks strcmp, thousands to an application's start
+            } else if (mand == 0x66 && opc == 0x3A && (p[0] >= 0x60 && p[0] <= 0x63)) { // pcmpestrm/i, pcmpistrm/i
                 opc = *p++;
                 SSE_FORM();
                 in->sub = 5;
@@ -878,6 +1070,12 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                     in->sub = s == 6 ? 0 : s == 7 ? 1 : 2;
                 } else
                     set_bad(in, "0F AE register form");
+            } else if ((m >> 6) == 3 && mand == 0xF3 && s <= 3 && !tr_compat && tr_has_tzcnt) {
+                MODRM();
+                in->op = OP_FSGSBASE;
+                in->sub = s;
+                in->rep = 0;
+                w = (rex & 8) ? 8 : 4;
             } else if ((m >> 6) != 3 && !mand) {
                 MODRM();
                 in->reg = s;
@@ -889,6 +1087,10 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                     in->op = OP_LDMXCSR;
                 } else if (s == 3) {
                     in->op = OP_STMXCSR;
+                } else if ((s == 4 || s == 6) && !tr_compat && tr_has_tzcnt) {
+                    in->op = OP_XSAVE;
+                } else if (s == 5 && !tr_compat && tr_has_tzcnt) {
+                    in->op = OP_XRSTOR;
                 } else if (s == 7) {
                     in->op = OP_CLFLUSH;
                     in->memop = false;
@@ -944,6 +1146,9 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             if ((in->reg & 7) == 1 && !in->rm_reg) {
                 in->op = OP_CMPXCHG8B;
                 in->writes = F_Z;
+            } else if ((in->reg & 7) == 6 && in->rm_reg && (!mand || mand == 0x66) && !tr_compat && tr_has_tzcnt) {
+                in->op = OP_RDRAND;
+                in->writes = F_ARITH;
             } else
                 set_bad(in, "0F C7 group entry");
         } else if (opc >= 0xC8 && opc <= 0xCF) {
@@ -1035,6 +1240,8 @@ bool insn_is_terminator(const Insn *in) {
         case OP_FAR:
         case OP_FXSAVE:
         case OP_FXRSTOR:
+        case OP_XSAVE:
+        case OP_XRSTOR:
             return true;
         default:
             return false;

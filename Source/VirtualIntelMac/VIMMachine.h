@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
+@property(nonatomic, readonly) BOOL tlsFixEnabled;
 /// Explicit CLI-only legacy research session; never enables graphics setup.
 @property(nonatomic, readonly) BOOL openGLResearchGuest;
 @property(nonatomic, readonly) NSDictionary *editableConfiguration;
@@ -95,5 +96,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)prepareOpenGLRestartWithReport:(NSDictionary *)report error:(NSError **)error;
 - (BOOL)recordOpenGLRestartAcknowledged:(NSError **)error;
 - (BOOL)finishOpenGLSetupWithReport:(NSDictionary *)report error:(NSError **)error;
+@property(nonatomic, readonly) NSURL *savedStateURL;
+@property(nonatomic, readonly) NSURL *savedStateMetadataURL;
+/// NO while Suspend & Instant Resume is turned off, even if a saved state exists.
+@property(nonatomic, readonly) BOOL hasSavedState;
+@property(nonatomic, readonly) BOOL hasSavedStateOnDisk;
+- (BOOL)discardSavedState:(NSError **)error;
 @end
 NS_ASSUME_NONNULL_END

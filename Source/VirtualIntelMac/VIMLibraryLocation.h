@@ -16,9 +16,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSURL *)installersURLForMachines:(NSURL *)machines;
 + (BOOL)prepareLayout:(NSError **)error;
 + (NSURL *)defaultURL;
-+ (NSURL *)currentURL; // The selected library root, never its Machines child.
++ (NSURL *)currentURL; // The selected default library root, never its Machines child.
++ (NSArray<NSURL *> *)allURLs; // Library roots in use: only currentURL unless multiple libraries are turned on.
++ (NSArray<NSURL *> *)configuredURLs; // Every configured root, even while multiple libraries are turned off.
 + (NSImage *)folderIcon;
 + (BOOL)setURL:(NSURL *)URL error:(NSError **)error;
++ (BOOL)addURL:(NSURL *)URL error:(NSError **)error;
++ (BOOL)removeURL:(NSURL *)URL error:(NSError **)error;
 + (void)chooseFromWindow:(nullable NSWindow *)window completion:(void (^)(BOOL changed))completion;
++ (void)addFromWindow:(nullable NSWindow *)window completion:(void (^)(BOOL changed))completion;
 @end
 NS_ASSUME_NONNULL_END

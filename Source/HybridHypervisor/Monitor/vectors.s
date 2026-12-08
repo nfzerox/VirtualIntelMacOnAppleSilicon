@@ -7,11 +7,18 @@
 .set CTX_DF, 280
 .set CTX_RS_TOP, 296
 .set CTX_RFLAGS_SYS, 304
-.set CTX_CODE_GEN, 30680 // engine_abi.h asserts both
+.set CTX_CODE_GEN, 30680 // engine_abi.h asserts all offsets
 .set CTX_CODE_SYNCED, 30688
+.set CTX_SHARED_SLOT_ACTIVE, 31484
+.set CTX_SHARED_SLOT_KEY, 31488
+.set CTX_KERN_PML4_ACTIVE, 31616
+.set CTX_KERN_PML4_IDX, 31624
+.set CTX_SHARED_PT_EPOCH, 49096
+.set CTX_SHARED_PT_CACHE, 49104
 .set SVC_LOOKUP_MISS, 4
 .set SVC_REP_PAGE, 71
-.set HASH_MASK, 0xFFFF
+.set HASH_MASK, 0x7FFF
+.set SHARED_HASH_MASK, 0x3FFFFF
 
 .macro SAVE_ALL
     stp x0, x1, [x18, #0]
@@ -192,8 +199,7 @@ _stub_lookup:
 3:  add w17, w17, #1
     and w17, w17, #HASH_MASK
     b 1b
-2:  svc #SVC_LOOKUP_MISS
-    // The monitor resumes at x30 with x22 set, so nothing follows.
+2:  b _stub_lookup_shared
     brk #0
 
     .org _stub_base + 0x80
@@ -333,3 +339,114 @@ _stub_rep_page_stos:
 1:  svc #SVC_REP_PAGE
     ret
     .org _stub_base + 0x400
+// Fast EL0 probe of OFF_SHARED_HASH (PRIV_VA + 2432 MB = 0xF00098000000) for shared 1 GB user directories and CPL0 kernel PML4s.
+// Preserves NZCV and x16; returns translation in x22; clobbers x17, x20, x23.
+    .globl _stub_lookup_shared
+_stub_lookup_shared:
+    tbnz x16, #63, Lshared_kern
+    // Check x16 in [SHARED_USER_BASE (0x7FF800000000), SHARED_USER_END (0x7FFFFF000000)).
+    movz x20, #0x7FF8, lsl #32
+    sub x20, x16, x20
+    lsr x23, x20, #30
+    lsr x17, x23, #5
+    cbnz x17, 9f
+    lsr x17, x20, #24
+    eor x17, x17, #0x7FF
+    cbz x17, 9f
+    movz x17, #CTX_SHARED_SLOT_ACTIVE
+    ldr w17, [x18, x17]
+    cbz w17, Lshared_user_pt
+    ubfx x17, x16, #12, #18
+    add w17, w17, #1
+    tbnz w17, #18, 9f
+    movz x17, #CTX_SHARED_SLOT_KEY
+    add x17, x18, x17
+    ldr w20, [x17, x23, lsl #2]
+    cbnz w20, Lshared_probe
+    // 1 GB slot miss: fall through to 2 MB L1 shared PT cache (classic macOS 10.6-10.12).
+    movz x20, #0x7FF8, lsl #32
+    sub x20, x16, x20
+Lshared_user_pt:
+    movz x17, #CTX_SHARED_PT_EPOCH
+    ldr w17, [x18, x17]
+    cbz w17, 9f
+    // Exclude last 4 KB of each 2 MB PT (matches engine_shared_user_pt_address).
+    ubfx x23, x16, #12, #9
+    add w23, w23, #1
+    tbnz w23, #9, 9f
+    // x20 = x16 - SHARED_USER_BASE -> x23 = slot_2mb (0..16351).
+    lsr x23, x20, #21
+    orr w17, w23, w17, lsl #14
+    and w23, w23, #255
+    movz x20, #CTX_SHARED_PT_CACHE
+    add x20, x18, x20
+    ldr x22, [x20, x23, lsl #3]
+    mov w20, w22
+    lsr x22, x22, #32
+    eor w22, w22, w17
+    cbnz w22, 9f
+    cbz w20, 9f
+    b Lshared_probe
+Lshared_kern:
+    movz x17, #CTX_KERN_PML4_ACTIVE
+    ldr w17, [x18, x17]
+    cbz w17, 9f
+    ubfx x23, x16, #39, #9
+    movz x17, #CTX_KERN_PML4_IDX
+    add x17, x18, x17
+    ldr w20, [x17, #0]
+    eor w20, w20, w23
+    cbz w20, 10f
+    ldr w20, [x17, #4]
+    eor w20, w20, w23
+    cbz w20, 11f
+    ldr w20, [x17, #8]
+    eor w20, w20, w23
+    cbz w20, 12f
+    ldr w20, [x17, #12]
+    eor w20, w20, w23
+    cbnz w20, 9f
+    ldr w20, [x17, #28]
+    b 13f
+10: ldr w20, [x17, #16]
+    b 13f
+11: ldr w20, [x17, #20]
+    b 13f
+12: ldr w20, [x17, #24]
+13: cbz w20, 9f
+Lshared_probe:
+    eor x17, x16, x20, lsl #40
+    crc32cx w17, wzr, x17
+    and w17, w17, #SHARED_HASH_MASK
+    movz x23, #0xF000, lsl #32
+    movk x23, #0x9800, lsl #16
+6:  add x22, x23, x17, lsl #5
+    ldr x22, [x22]
+    cbz x22, 9f
+    eor x22, x22, x16
+    cbnz x22, 7f
+    add x22, x23, x22
+    add x22, x22, x17, lsl #5
+    ldr w22, [x22, #16]
+    eor w22, w22, w20
+    cbnz w22, 7f
+    add x22, x23, x22
+    add x22, x22, x17, lsl #5
+    ldr x22, [x22, #8]
+    cbz x22, 9f
+    // Synchronize instruction fetch on H15/M3 cores via address dependency on x22.
+    eor x23, x22, x22
+    add x23, x18, x23
+    ldr x17, [x23, #CTX_CODE_GEN]
+    ldr x23, [x18, #CTX_CODE_SYNCED]
+    eor x23, x23, x17
+    cbnz x23, 8f
+    ret
+8:  str x17, [x18, #CTX_CODE_SYNCED]
+    isb
+    ret
+7:  add w17, w17, #1
+    and w17, w17, #SHARED_HASH_MASK
+    b 6b
+9:  svc #SVC_LOOKUP_MISS
+    brk #0

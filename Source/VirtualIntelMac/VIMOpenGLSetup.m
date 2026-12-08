@@ -272,6 +272,7 @@ static NSDictionary *BundledGraphics(NSURL *support,NSString *guest,NSError **er
             if(issue||![mode[@"exitcode"] isEqual:@0]){completion(nil,issue?:SetupError(VIMLocalized(@"openglsetup.tiger-s-native-graphics-setup-couldn-t-be-prepared", @"Tiger’s native graphics setup couldn’t be prepared.")));return;}
             [self.agent runExecutable:tool arguments:@[@"--install",directory] timeout:0 completion:^(NSDictionary *result,NSError *error){
                 if(error||![result[@"exitcode"] isEqual:@0]){
+                    [self logFailedVerification:@"Tiger graphics update" reply:result error:error];
                     NSString *detail=[[NSString alloc] initWithData:result[@"stderr"]?:NSData.data encoding:NSUTF8StringEncoding];
                     completion(nil,error?:SetupError(detail.length?detail:VIMLocalized(@"openglsetup.tiger-s-native-graphics-files-couldn-t-be-verified-its", @"Tiger’s native graphics files couldn’t be verified. Its original files and setup records were retained.")));return;
                 }
@@ -500,7 +501,7 @@ static NSDictionary *BundledGraphics(NSURL *support,NSString *guest,NSError **er
         if(failure){completion(nil,failure);return;}
         NSString *program=[receipt[@"Directory"] stringByAppendingPathComponent:@"opengl-setup-status"];
         [self.agent runExecutable:@"/bin/chmod" arguments:@[@"0700",program] timeout:0 completion:^(NSDictionary *mode,NSError *error){
-            if(error||![mode[@"exitcode"] isEqual:@0]){completion(nil,error?:SetupError(@"The setup status update couldn’t be prepared."));return;}
+            if(error||![mode[@"exitcode"] isEqual:@0]){completion(nil,error?:SetupError(VIMLocalized(@"openglsetup.status-update-could-not-be-prepared", @"The setup status update couldn’t be prepared.")));return;}
             self.statusRepairProgram=program;[self finishStatusRepair:completion];
         }];
     }];
@@ -525,7 +526,7 @@ static NSDictionary *BundledGraphics(NSURL *support,NSString *guest,NSError **er
         if(!matching){completion(report,nil);return;}
         [self.agent runExecutable:@"/usr/bin/install" arguments:@[@"-m",@"0755",@"-o",@"root",@"-g",@"wheel",program,
             [GuestTools stringByAppendingPathComponent:@"opengl-setup-status"]] timeout:0 completion:^(NSDictionary *installed,NSError *installError){
-            if(installError||![installed[@"exitcode"] isEqual:@0]){completion(nil,installError?:SetupError(@"The setup status update couldn’t finish."));return;}
+            if(installError||![installed[@"exitcode"] isEqual:@0]){completion(nil,installError?:SetupError(VIMLocalized(@"openglsetup.status-update-could-not-finish", @"The setup status update couldn’t finish.")));return;}
             self.statusRepairProgram=nil;[self readStatus:completion];
         }];
     }];
@@ -721,14 +722,15 @@ static NSDictionary *BundledGraphics(NSURL *support,NSString *guest,NSError **er
             [self readStatus:^(NSDictionary *next,NSError *issue){if(issue)completion(nil,issue);else [self advanceReport:next completion:completion];}];
         }];return;
     }
-    BOOL nativeSharingRepair=[@[@"snowleopard",@"lion",@"yosemite",@"elcapitan",@"sierra"] containsObject:self.machine.guest]&&[account[@"FileSharingConfigured"] boolValue];
-    if((nativeSharingRepair||[@[@"leopard",@"tiger",@"lion",@"yosemite",@"elcapitan",@"sierra"] containsObject:self.machine.guest])&&!self.fileSharingChecked){
+    BOOL fileSharingEnabled=!self.machine.configuration[@"FileSharingEnabled"]||[self.machine.configuration[@"FileSharingEnabled"] boolValue];
+    BOOL supportsFileSharingRepair=[@[@"tiger",@"leopard",@"snowleopard",@"lion",@"yosemite",@"elcapitan",@"sierra"] containsObject:self.machine.guest];
+    if(supportsFileSharingRepair&&(fileSharingEnabled||[account[@"FileSharingConfigured"] boolValue])&&!self.fileSharingChecked){
         [self prepareFileSharing:^(NSDictionary *proof,NSError *failure){
             if(failure){
-                if(!nativeSharingRepair){completion(nil,failure);return;}
                 // Optional file sharing must not strand an accelerated Mac
-                // in Setup Assistant or hold on to its installer.
-                NSLog(@"File Sharing update: %@",failure.localizedDescription);
+                // in Setup Assistant, hold on to its installer, or nag on every
+                // boot (including when File Sharing is disabled by the user).
+                NSLog(@"File Sharing update (%@): %@",self.machine.guest,failure.localizedDescription);
                 self.fileSharingChecked=YES;
                 [self advanceReport:report completion:completion];return;
             }

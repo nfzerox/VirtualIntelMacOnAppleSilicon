@@ -35,6 +35,7 @@ enum { F_V = 1, F_C = 2, F_Z = 4, F_N = 8, F_P = 16, F_A = 32, F_ARITH = 63, F_N
 
 enum { ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB, ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP, ALU_TEST };
 enum { SH_ROL, SH_ROR, SH_RCL, SH_RCR, SH_SHL, SH_SHR, SH_SAL, SH_SAR };
+enum { BMI_ANDN, BMI_BLSR, BMI_BLSMSK, BMI_BLSI, BMI_BEXTR, BMI_BZHI, BMI_MULX, BMI_SHLX, BMI_SARX, BMI_SHRX, BMI_RORX, BMI_PDEP, BMI_PEXT };
 
 enum {
     OP_BAD,
@@ -126,11 +127,18 @@ enum {
     OP_FXSAVE,
     OP_FXRSTOR,
     OP_X87, // sub: low three bits of the escape byte, 8 for fwait. opc: the modrm byte
-    OP_RDFSGS_UNUSED,
+    OP_FSGSBASE, // sub: 0 rdfsbase, 1 rdgsbase, 2 wrfsbase, 3 wrgsbase
     OP_PUSHA, // sub 0 pushad, 1 popad
     OP_SYSENTER,
     OP_SYSEXIT,
     OP_FAR, // sub 0 retf, 1 call, 2 jmp. has_imm: direct, imm the offset, disp the selector
+    OP_BMI, // VEX-encoded BMI1/BMI2 integer ops (sub: BMI_*)
+    OP_VEX, // VEX-encoded AVX/AVX2/FMA ops
+    OP_XSAVE, // xsave / xsaveopt
+    OP_XRSTOR,
+    OP_RDRAND,
+    OP_XGETBV,
+    OP_XSETBV,
 };
 
 typedef struct {
@@ -139,9 +147,11 @@ typedef struct {
     u8 seg; // 0 none, 1 fs, 2 gs
     u8 rep; // 0 none, 0xF2, 0xF3
     u8 pfx; // SSE mandatory prefix: 0 none, 0x66, 0xF2, 0xF3
-    u8 opc; // SSE: second opcode byte; 0F38/0F3A are not advertised and stop
+    u8 opc; // SSE/VEX: opcode byte
     u8 imm_len;
+    u8 vvvv, vex_map; // VEX non-destructive source register (0..15) and map (1=0F, 2=0F38, 3=0F3A)
     bool rm_reg, to_reg, has_imm, by_cl, lock, addr32, addr16, pop_seg, riprel, no_base, no_index, high_reg, high_rm, memop;
+    bool vex_l, vex_w; // VEX.L (0=128-bit, 1=256-bit) and VEX.W
     i64 disp, imm;
     u64 rip, next, target;
     const char *why;
@@ -157,7 +167,7 @@ bool insn_is_terminator(const Insn *in);
 
 // ---- emit state ----
 extern u32 *tr_cc; // write cursor
-extern bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
+extern bool tr_precise_flags, tr_has_tzcnt, tr_has_avx, tr_hybrid, tr_no_bulk_rep;
 extern bool tr_fpcr_merges_scalar;
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
@@ -170,8 +180,11 @@ static inline void E(u32 v) { *tr_cc++ = v; }
 u64 tr_cc_va(const u32 *p);
 
 // ---- AArch64 encoders, integer ----
+static inline void add_imm_sh(int sf, int sub, int s, int rd, int rn, u32 imm, int sh12) {
+    E((u32)sf << 31 | sub << 30 | s << 29 | 0x11u << 24 | (u32)(sh12 & 1) << 22 | (imm & 0xfffu) << 10 | rn << 5 | rd);
+}
 static inline void add_imm(int sf, int sub, int s, int rd, int rn, u32 imm) {
-    E((u32)sf << 31 | sub << 30 | s << 29 | 0x11u << 24 | imm << 10 | rn << 5 | rd);
+    add_imm_sh(sf, sub, s, rd, rn, imm, 0);
 }
 // shift: 0 lsl, 1 lsr, 2 asr
 static inline void add_reg_sh(int sf, int sub, int s, int rd, int rn, int rm, int shift, int amt) {
@@ -289,9 +302,11 @@ void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
+void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
 
 // Stub entry points, relative to the stubs region. Filled in by the Swift loader from the monitor image's symbols.
 extern u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
 extern int cur_part;
-#define STUB(address) ((address) + (cur_part ? OFF_STUBS2 - OFF_STUBS : 0)) // the copy in reach of the part being written
+u64 tr_stub_delta(void);
+#define STUB(address) ((address) + tr_stub_delta()) // the copy in reach of the bank currently being written

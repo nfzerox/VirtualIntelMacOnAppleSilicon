@@ -7,7 +7,6 @@
 #import "VIMTigerKeychain.h"
 #import "VIMSMBKeyset.h"
 #import "VIMApplePeriodUpdate.h"
-#import "VIMPeriodKextcache.h"
 #import "VIMCPIOPayload.h"
 #import "VIMKextHelperCache.h"
 #import "../../compat/VIMHostInstallAccountPolicy.h"
@@ -162,6 +161,13 @@ static void WritePlist(NSURL *url,NSDictionary *plist) {
 static void Remove(NSURL *url) {
     NSError *error=nil;BOOL ok=[NSFileManager.defaultManager removeItemAtURL:url error:&error];
     Require(ok,error.localizedDescription);
+}
+static void RemoveIfPresent(NSURL *url) {
+    NSError *error=nil;
+    if(![NSFileManager.defaultManager removeItemAtURL:url error:&error]) {
+        if(error && [error.domain isEqual:NSCocoaErrorDomain] && error.code==NSFileNoSuchFileError)return;
+        Require(NO,error.localizedDescription);
+    }
 }
 static void RemoveRecoveryWork(NSURL *attempt) {
     // These are optional work files: a base install or unavailable update
@@ -1856,7 +1862,7 @@ static NSData *EmbeddedShadowHash(NSData *password,NSString *algorithm,BOOL smb)
     Require(encoded!=nil,error.localizedDescription);return encoded;
 }
 static uint32_t StageDSLocalAccount(VIMInstallTarget *target,NSString *name,NSString *guid,BOOL smb,
-                                    NSData *password,NSString *algorithm) {
+                                    NSData *password,NSString *algorithm,NSString *shell) {
     NSString *node=@"private/var/db/dslocal/nodes/Default";
     NSURL *nodeURL=At(target.root,node);struct stat directory;
     if(!lstat(nodeURL.fileSystemRepresentation,&directory)&&S_ISDIR(directory.st_mode)&&!(directory.st_mode&S_IXUSR)) {
@@ -1881,7 +1887,7 @@ static uint32_t StageDSLocalAccount(VIMInstallTarget *target,NSString *name,NSSt
     NSString *authority=algorithm?[NSString stringWithFormat:@";ShadowHash;HASHLIST:<%@%@>",algorithm,smb?@",SMB-NT":@""]:
         (smb?@";ShadowHash;HASHLIST:<SALTED-SHA1,SMB-NT>":@";ShadowHash;");
     NSMutableDictionary *record=[@{@"name":@[name],@"realname":@[name],@"uid":@[@(uid).stringValue],
-        @"gid":@[@"20"],@"home":@[home],@"shell":@[@"/bin/bash"],@"passwd":@[@"********"],
+        @"gid":@[@"20"],@"home":@[home],@"shell":@[shell],@"passwd":@[@"********"],
         @"generateduid":@[guid],@"authentication_authority":@[authority]} mutableCopy];
     if(algorithm) {
         NSData *shadow=EmbeddedShadowHash(password,algorithm,smb);
@@ -1928,7 +1934,10 @@ static void StageAccount(VIMInstallTarget *target,NSURL *system,NSDictionary *ow
     NSString *guid=NSUUID.UUID.UUIDString,*seed=@"private/var/db/netinfo/local.nidb";
     NSError *error=nil;
     uint32_t uid=tiger?VIMCreateTigerAccount(At(target.root,seed),name,guid,smb,&error):
-        StageDSLocalAccount(target,name,guid,smb,password,algorithm);
+        StageDSLocalAccount(target,name,guid,smb,password,algorithm,
+            // Catalina and later create accounts with zsh; with bash, Terminal
+            // shows the "default interactive shell is now zsh" notice.
+            (bigSur||[guest isEqual:@"catalina"])?@"/bin/zsh":@"/bin/bash");
     Require(uid!=0,error.localizedDescription);
     if(tiger) {
         NSString *prefix=[seed stringByAppendingString:@"/"];
@@ -2337,23 +2346,17 @@ static void StageKextHelperCache(VIMInstallTarget *target,NSString *guest) {
     Require(!utimensat(AT_FDCWD,At(target.root,path).fileSystemRepresentation,times,0),@"Could not record the startup cache timestamp.");
 }
 
-static void StagePrelinkedKernel(VIMInstallTarget *target,NSURL *tool,NSURL *attempt,
-                                 NSString *kernel,NSArray<NSString *> *destinations,BOOL localExtensions) {
+static void StagePrelinkedKernel(VIMInstallTarget *target,NSURL *runtime,NSURL *attempt,
+                                 NSString *kernel,NSArray<NSString *> *destinations,
+                                 BOOL localExtensions,BOOL lzvn,BOOL includeLoaded) {
     NSURL *cache=At(attempt,@"PrelinkedKernel");
-    NSError *error=nil;
-    NSString *root=VIMOfflineKextcacheVolumePath(target.root,&error);
-    Require(root!=nil,error.localizedDescription);
-    // Use the verified installer's period tool and the newly extracted
-    // guest's root. Never run -update-volume against the host or load kexts.
-    // OSKextCreate resolves /var to /private/var, while its prelink writer
-    // strips volumeRoot by string prefix. All input paths must use that same
-    // physical root or the cache records nonexistent host paths in the guest.
-    NSMutableArray *args=[@[@"-x86_64",tool.path,
-        @"-prelinked-kernel",cache.path,@"-kernel",[root stringByAppendingPathComponent:kernel],
-        @"-volume-root",root,@"-arch",@"x86_64",@"-local-root",@"-no-authentication",
-        [root stringByAppendingPathComponent:@"System/Library/Extensions"]] mutableCopy];
-    if(localExtensions)[args addObject:[root stringByAppendingPathComponent:@"Library/Extensions"]];
-    Run(@"/usr/bin/arch",args,nil,NO);
+    // Build the guest's x86_64 prelinked kernel natively with our open-source
+    // host prelinker (kxld + OSKext). Never touch the host root or run Rosetta.
+    NSMutableArray *args=[@[target.root.path,At(target.root,kernel).path,cache.path] mutableCopy];
+    if(lzvn)[args addObject:@"--lzvn"];
+    if(!localExtensions)[args addObject:@"--no-local-extensions"];
+    if(includeLoaded)[args addObject:@"--include-loaded"];
+    Run(At(runtime,@"HostInstall/host-prelink").path,args,nil,NO);
     Require(ValidCompressedKernelCache(cache),@"The installer did not produce a bootable startup cache.");
     for(NSString *path in destinations) {
         [target directory:path.stringByDeletingLastPathComponent mode:0755];
@@ -2381,39 +2384,24 @@ static void StageProvidedStartupCache(VIMInstallTarget *target,BOOL legacyCopy) 
 }
 
 static NSString *const SystemKernel=@"System/Library/Kernels/kernel";
-static NSString *const APFSResources=@"System/Library/Filesystems/apfs.fs/Contents/Resources";
 static NSString *const APFSEFI=@"usr/standalone/i386/apfs.efi";
 static NSString *const BootPlist=@"Library/Preferences/SystemConfiguration/com.apple.Boot.plist";
 static NSString *const Diskutil=@"/usr/sbin/diskutil";
 
-static void StampStartupCaches(NSURL *root,NSArray<NSString *> *caches) {
-    // BootRoot checks equality with the newest extension repository + 1
+static void StampStartupCaches(NSURL *root,NSString *kernelPath,BOOL localExtensions,NSArray<NSString *> *caches) {
+    // BootRoot / boot.efi checks exact equality with the newest extension repository + 1
     // second (or the kernel + 1 when newer), not merely a recent mtime.
     struct stat system,local,kernel;
     Require(!stat(At(root,@"System/Library/Extensions").fileSystemRepresentation,&system)&&
-        !stat(At(root,@"Library/Extensions").fileSystemRepresentation,&local)&&
-        !stat(At(root,SystemKernel).fileSystemRepresentation,&kernel),@"The installed kernel or extensions are missing.");
-    time_t stamp=1+MAX(system.st_mtimespec.tv_sec,local.st_mtimespec.tv_sec);
+        !stat(At(root,kernelPath).fileSystemRepresentation,&kernel),@"The installed kernel or extensions are missing.");
+    time_t repoStamp=system.st_mtimespec.tv_sec;
+    if(localExtensions&&!stat(At(root,@"Library/Extensions").fileSystemRepresentation,&local))
+        repoStamp=MAX(repoStamp,local.st_mtimespec.tv_sec);
+    time_t stamp=1+repoStamp;
     if(kernel.st_mtimespec.tv_sec>stamp)stamp=kernel.st_mtimespec.tv_sec+1;
     struct timespec timestamps[2]={{.tv_nsec=UTIME_OMIT},{.tv_sec=stamp}};
     for(NSString *cache in caches)Require(!utimensat(AT_FDCWD,At(root,cache).fileSystemRepresentation,timestamps,0),
         @"Could not record the startup cache timestamp.");
-}
-
-static NSURL *PreparePeriodTool(NSURL *original,NSURL *privateScratch,NSURL *runtime) {
-    // A verified Apple tool may have a SHA-1-only signature that current
-    // taskgated rejects. Sign only a private copy for host execution; never
-    // touch the original installer, guest files or the host security policy.
-    NSURL *copy=At(privateScratch,original.lastPathComponent);
-    Run(@"/usr/bin/install",@[@"-m",@"700",original.path,copy.path],nil,NO);
-    if([original.lastPathComponent isEqual:@"kextcache"]) {
-        BOOL redirected=NO;NSError *error=nil;
-        Require(VIMPrepareOfflineKextcache(copy,&redirected,&error),error.localizedDescription);
-        if(redirected)Run(@"/usr/bin/install",@[@"-m",@"600",
-            At(runtime,@"HostInstall/offline-kext-notifications.dylib").path,At(privateScratch,@"dz.dylib").path],nil,NO);
-    }
-    Run(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",copy.path],nil,NO);
-    return copy;
 }
 
 static void CopyBootAsset(NSURL *source,NSURL *dest,NSString *path) {
@@ -2423,12 +2411,10 @@ static void CopyBootAsset(NSURL *source,NSURL *dest,NSString *path) {
 }
 
 static void StageAPFSStartup(VIMInstallTarget *target,NSURL *base,NSURL *attempt,
-                             NSURL *scratch,NSURL *preboot,NSString *uuid,BOOL split,NSURL *runtime,BOOL updated) {
-    NSURL *linker=PreparePeriodTool(At(updated?target.root:base,@"usr/sbin/kextcache"),scratch,runtime);
-    StagePrelinkedKernel(target,linker,attempt,SystemKernel,@[PrelinkedCache],YES);
-    Remove(linker);
+                             NSURL *preboot,NSString *uuid,BOOL split,NSURL *runtime) {
+    StagePrelinkedKernel(target,runtime,attempt,SystemKernel,@[PrelinkedCache],YES,YES,NO);
     if(!split)StageProvidedStartupCache(target,NO);
-    StampStartupCaches(target.root,@[PrelinkedCache]);
+    StampStartupCaches(target.root,SystemKernel,YES,@[PrelinkedCache]);
 
     for(NSString *name in @[@"boot.efi",@"boot.efi.j137ap.im4m",@"bootbase.efi.j137ap.im4m",
                               @"BridgeVersion.bin",@"PlatformSupport.plist",@"SystemVersion.plist"]) {
@@ -2524,24 +2510,6 @@ static void WithAPFSVolume(NSDictionary *volume,NSURL *root,void (^write)(void))
     } @finally {Run(@"/sbin/umount",@[root.path],nil,NO);}
 }
 
-static void ConvertToPeriodAPFS(NSURL *image,NSURL *base,NSURL *scratch,BOOL *attached) {
-    NSURL *driver=At(base,APFSEFI),*converter=PreparePeriodTool(At(At(base,APFSResources),@"hfs_convert"),scratch,nil);
-    NSData *efi=Read(driver);
-    NSArray *parts=Attach(@[@"-nomount",image.path]);*attached=YES;
-    NSString *whole=WholeDevice(parts);
-    @try {
-        Require(whole!=nil,@"Could not open the new APFS staging disk.");
-        NSString *part=[whole stringByAppendingString:@"s2"];
-        BOOL found=NO;
-        for(NSDictionary *entry in parts)if([entry[@"dev-entry"] isEqual:part]&&[entry[@"content-hint"] isEqual:@"Apple_HFS"])found=YES;
-        Require(found,@"The new HFS+ staging partition could not be identified.");
-        Run(@"/usr/bin/arch",@[@"-x86_64",converter.path,[@"--efi=" stringByAppendingString:driver.path],part.lastPathComponent],nil,NO);
-    } @finally {Run(HDI,@[@"detach",whole?:image.path],nil,NO);*attached=NO;}
-    Remove(converter);
-    NSError *error=nil;BOOL published=VIMPublishConvertedAPFSPartition(image,efi,&error);
-    Require(published,error.localizedDescription);
-}
-
 static void CopyAPFSRecoveryAsset(NSURL *source,NSURL *destination) {
     // Recovery contains ordinary boot/data files, not bundles with resource
     // forks. As for HFS Recovery, don't transplant the mounted installer's
@@ -2595,35 +2563,33 @@ static void StageAPFSBootAssets(NSDictionary *named,NSURL *base,NSURL *recoveryM
     });
 }
 
-static void StageAPFSVolumes(NSURL *image,NSURL *base,NSURL *recoveryMedia,NSURL *root,NSURL *scratch,
-                             NSURL *preboot,NSString *uuid,NSURL *attempt,BOOL *attached) {
-    ConvertToPeriodAPFS(image,base,scratch,attached);
-    NSArray *parts=Attach(@[@"-nomount",image.path]);*attached=YES;
-    NSString *whole=WholeDevice(parts);
-    @try {
-        Require(whole!=nil,@"Could not open the new APFS container.");
-        NSString *store=[[whole stringByAppendingString:@"s2"] lastPathComponent];
-        NSDictionary *container=APFSContainer(store,attempt);
-        NSArray *original=container[@"Volumes"];
-        Require(original.count==1&&[original[0][@"Name"] isEqual:@"Macintosh HD"]&&
-            ![original[0][@"Roles"] count]&&[original[0][@"APFSVolumeUUID"] isEqual:uuid],
-            @"APFS conversion did not preserve Macintosh HD’s identity.");
-        NSString *disk=DiskIdentifier(container[@"ContainerReference"]);
-        NSDictionary *roles=@{@"Preboot":@"B",@"Recovery":@"R",@"VM":@"V"};
-        for(NSString *name in @[@"Preboot",@"Recovery",@"VM"])
-            Run(Diskutil,@[@"apfs",@"addVolume",disk,@"APFS",name,@"-role",roles[name],@"-nomount"],nil,NO);
-        NSArray *volumes=APFSContainer(store,attempt)[@"Volumes"];
-        NSMutableDictionary *named=[NSMutableDictionary dictionary];
-        for(NSDictionary *volume in volumes)named[volume[@"Name"]]=volume;
-        Require(volumes.count==4&&[named[@"Macintosh HD"][@"APFSVolumeUUID"] isEqual:uuid],@"The new APFS volume layout is incomplete.");
-        for(NSString *name in roles)Require([named[name][@"Roles"] isEqual:@[name]],@"A new APFS volume has the wrong role.");
-        StageAPFSBootAssets(named,base,recoveryMedia,root,preboot,uuid,NO);
-    } @finally {Run(HDI,@[@"detach",whole?:image.path],nil,NO);*attached=NO;}
-}
-
 static NSString *const APFSSplitSeed=@"Virtual Intel Mac APFS Seed";
 static NSString *const APFSSystem=@"Macintosh HD";
 static NSString *const APFSData=@"Macintosh HD - Data";
+
+static NSDictionary *CreateSingleAPFSContainer(NSString *whole,NSArray<NSDictionary *> *parts,NSURL *attempt) {
+    NSString *node=[whole stringByAppendingString:@"s2"],*store=DiskIdentifier(node.lastPathComponent);
+    BOOL gpt=NO,hfs=NO;
+    for(NSDictionary *entry in parts) {
+        if([entry[@"dev-entry"] isEqual:whole]&&[entry[@"content-hint"] isEqual:@"GUID_partition_scheme"])gpt=YES;
+        if([entry[@"dev-entry"] isEqual:node]&&[entry[@"content-hint"] isEqual:@"Apple_HFS"])hfs=YES;
+    }
+    Require(gpt&&hfs,@"The newly created disk does not contain the expected empty partition.");
+    Run(Diskutil,@[@"apfs",@"createContainer",node],nil,NO);
+    NSDictionary *empty=APFSContainer(store,attempt);
+    Require([empty[@"Volumes"] isKindOfClass:NSArray.class]&&![empty[@"Volumes"] count],@"The new APFS container is not empty.");
+    NSString *disk=DiskIdentifier(empty[@"ContainerReference"]);
+    Run(Diskutil,@[@"apfs",@"addVolume",disk,@"APFS",APFSSystem,@"-nomount"],nil,NO);
+    NSDictionary *roles=@{@"Preboot":@"B",@"Recovery":@"R",@"VM":@"V"};
+    for(NSString *name in @[@"Preboot",@"Recovery",@"VM"])
+        Run(Diskutil,@[@"apfs",@"addVolume",disk,@"APFS",name,@"-role",roles[name],@"-nomount"],nil,NO);
+    NSArray *volumes=APFSContainer(store,attempt)[@"Volumes"];
+    NSMutableDictionary *named=[NSMutableDictionary dictionary];
+    for(NSDictionary *volume in volumes)if(volume[@"Name"])named[volume[@"Name"]]=volume;
+    Require(volumes.count==4&&named.count==4&&![named[APFSSystem][@"Roles"] count],@"The new APFS volume layout is incomplete.");
+    for(NSString *name in roles)Require([named[name][@"Roles"] isEqual:@[name]],@"A new APFS volume has the wrong role.");
+    return named;
+}
 
 static void WithSplitAPFSDisk(NSURL *image,BOOL *attached,void (^body)(NSString *whole,NSArray<NSDictionary *> *parts)) {
     NSArray *parts=Attach(@[@"-nomount",@"-owners",@"off",image.path]);*attached=YES;
@@ -2665,7 +2631,7 @@ static void CreateAssistantDisk(NSURL *image,NSURL *attempt,NSInteger size) {
     Checkpoint(attempt);
 }
 
-static NSDictionary *CreateSplitAPFSGroup(NSURL *image,NSURL *base,NSURL *scratch,NSURL *attempt,
+static NSDictionary *CreateSplitAPFSGroup(NSURL *image,NSURL *attempt,
                                            NSInteger size,BOOL bigSur,BOOL *attached) {
     if(bigSur) {
         struct stat info;
@@ -2674,43 +2640,32 @@ static NSDictionary *CreateSplitAPFSGroup(NSURL *image,NSURL *base,NSURL *scratc
         Progress(attempt,@"apfs-sparse-disk",@"Preparing the virtual disk…",AssistantDiskStart,AssistantDiskEnd,-1,2);
         CreateAssistantDisk(image,attempt,size);
         Progress(attempt,@"apfs",@"Creating the APFS volume group…",AssistantDiskEnd,AssistantPayloadStart,-1,20);
-    } else ConvertToPeriodAPFS(image,base,scratch,attached);
+    }
     __block NSDictionary *named=nil;
     WithSplitAPFSDisk(image,attached,^(NSString *whole,NSArray<NSDictionary *> *parts){
         NSString *node=[whole stringByAppendingString:@"s2"],*store=DiskIdentifier(node.lastPathComponent);
-        if(bigSur) {
-            BOOL gpt=NO,hfs=NO;
-            for(NSDictionary *entry in parts) {
-                if([entry[@"dev-entry"] isEqual:whole]&&[entry[@"content-hint"] isEqual:@"GUID_partition_scheme"])gpt=YES;
-                if([entry[@"dev-entry"] isEqual:node]&&[entry[@"content-hint"] isEqual:@"Apple_HFS"])hfs=YES;
-            }
-            Require(gpt&&hfs,@"The newly created disk does not contain the expected empty partition.");
-            Run(Diskutil,@[@"apfs",@"createContainer",node],nil,NO);
-            NSDictionary *empty=APFSContainer(store,attempt);
-            Require([empty[@"Volumes"] isKindOfClass:NSArray.class]&&![empty[@"Volumes"] count],@"The new Big Sur APFS container is not empty.");
-            Run(Diskutil,@[@"apfs",@"addVolume",DiskIdentifier(empty[@"ContainerReference"]),@"APFS",APFSSplitSeed,@"-nomount"],nil,NO);
+        BOOL gpt=NO,hfs=NO;
+        for(NSDictionary *entry in parts) {
+            if([entry[@"dev-entry"] isEqual:whole]&&[entry[@"content-hint"] isEqual:@"GUID_partition_scheme"])gpt=YES;
+            if([entry[@"dev-entry"] isEqual:node]&&[entry[@"content-hint"] isEqual:@"Apple_HFS"])hfs=YES;
         }
-        NSDictionary *container=APFSContainer(store,attempt);
-        NSArray *volumes=container[@"Volumes"];
-        NSDictionary *seed=volumes.count==1?volumes[0]:nil;
-        Require([seed[@"Name"] isEqual:APFSSplitSeed]&&![seed[@"Roles"] count]&&!seed[@"MountPoint"],
-            @"The temporary APFS seed is not the one created for this installation.");
-        NSString *disk=DiskIdentifier(container[@"ContainerReference"]);
+        Require(gpt&&hfs,@"The newly created disk does not contain the expected empty partition.");
+        Run(Diskutil,@[@"apfs",@"createContainer",node],nil,NO);
+        NSDictionary *empty=APFSContainer(store,attempt);
+        Require([empty[@"Volumes"] isKindOfClass:NSArray.class]&&![empty[@"Volumes"] count],@"The new APFS container is not empty.");
+        NSString *disk=DiskIdentifier(empty[@"ContainerReference"]);
         Run(Diskutil,@[@"apfs",@"addVolume",disk,@"APFS",APFSData,@"-role",@"D",@"-nomount"],nil,NO);
         NSString *data=nil;
         for(NSDictionary *volume in APFSContainer(store,attempt)[@"Volumes"])
             if([volume[@"Name"] isEqual:APFSData]&&[volume[@"Roles"] isEqual:@[@"Data"]])data=volume[@"DeviceIdentifier"];
         Run(Diskutil,@[@"apfs",@"addVolume",disk,@"APFS",APFSSystem,@"-role",@"S",@"-groupWith",DiskIdentifier(data),@"-nomount"],nil,NO);
-        Run(Diskutil,@[@"apfs",@"deleteVolume",DiskIdentifier(seed[@"DeviceIdentifier"])],nil,NO);
         for(NSArray *role in @[@[@"Preboot",@"B"],@[@"Recovery",@"R"],@[@"VM",@"V"]])
             Run(Diskutil,@[@"apfs",@"addVolume",disk,@"APFS",role[0],@"-role",role[1],@"-nomount"],nil,NO);
         if(bigSur)Run(Diskutil,@[@"apfs",@"addVolume",disk,@"APFS",@"Update",@"-role",@"E",@"-nomount"],nil,NO);
         named=SplitAPFSGroup(store,attempt,bigSur);
     });
-    if(bigSur) {
-        NSError *error=nil;uint64_t offset,length;
-        BOOL valid=VIMGetAPFSPartition(image,&offset,&length,&error);Require(valid,error.localizedDescription);
-    }
+    NSError *error=nil;uint64_t offset,length;
+    BOOL valid=VIMGetAPFSPartition(image,&offset,&length,&error);Require(valid,error.localizedDescription);
     return named;
 }
 
@@ -2821,6 +2776,377 @@ static void PublishPreparedGraphics(VIMInstallTarget *target,NSURL *payload,NSUR
     }
 }
 
+static BOOL PatchDylibIDSlice(NSMutableData *data,uint64_t off,const char *oldId,const char *newId,size_t idLen) {
+    const uint8_t *bytes=data.bytes;NSUInteger len=data.length;
+    if(off+32>len)return NO;
+    uint32_t magic=0,ncmds=0;
+    memcpy(&magic,bytes+off,4);
+    uint64_t pos=0;
+    if(magic==0xfeedfacfu){memcpy(&ncmds,bytes+off+16,4);pos=off+32;}
+    else if(magic==0xfeedfaceu){memcpy(&ncmds,bytes+off+16,4);pos=off+28;}
+    else return NO;
+    BOOL patched=NO;
+    uint8_t *mut=data.mutableBytes;
+    for(uint32_t i=0;i<ncmds&&pos+12<=len;++i) {
+        uint32_t cmd=0,cmdsize=0;
+        memcpy(&cmd,mut+pos,4);memcpy(&cmdsize,mut+pos+4,4);
+        if(cmdsize<8||pos+cmdsize>len)break;
+        if(cmd==0xd) { // LC_ID_DYLIB
+            uint32_t strOff=0;memcpy(&strOff,mut+pos+8,4);
+            if(strOff+idLen<=cmdsize&&memcmp(mut+pos+strOff,oldId,idLen)==0) {
+                memcpy(mut+pos+strOff,newId,idLen);
+                patched=YES;
+            }
+        }
+        pos+=cmdsize;
+    }
+    return patched;
+}
+
+static BOOL PatchDylibIDAllSlices(NSMutableData *data,const char *oldId,const char *newId,size_t idLen) {
+    if(data.length<8)return NO;
+    uint32_t beMagic=0;memcpy(&beMagic,data.bytes,4);
+    beMagic=OSSwapBigToHostInt32(beMagic);
+    BOOL patched=NO;
+    if(beMagic==0xcafebabeu) {
+        uint32_t nfat=0;memcpy(&nfat,(const uint8_t *)data.bytes+4,4);
+        nfat=OSSwapBigToHostInt32(nfat);
+        for(uint32_t i=0;i<nfat&&8+(i+1)*20<=data.length;++i) {
+            uint32_t sliceOff=0;memcpy(&sliceOff,(const uint8_t *)data.bytes+8+i*20+8,4);
+            sliceOff=OSSwapBigToHostInt32(sliceOff);
+            if(PatchDylibIDSlice(data,sliceOff,oldId,newId,idLen))patched=YES;
+        }
+    } else {
+        patched=PatchDylibIDSlice(data,0,oldId,newId,idLen);
+    }
+    return patched;
+}
+
+static BOOL TryRun(NSString *program,NSArray<NSString *> *arguments,NSURL *cwd) {
+    NSTask *task=[NSTask new];task.executableURL=[NSURL fileURLWithPath:program];
+    task.arguments=arguments;task.currentDirectoryURL=cwd;
+    task.environment=@{@"PATH":@"/usr/bin:/bin:/usr/sbin:/sbin",@"LC_ALL":@"C"};
+    task.standardInput=NSFileHandle.fileHandleWithNullDevice;
+    task.standardOutput=NSFileHandle.fileHandleWithNullDevice;
+    task.standardError=NSFileHandle.fileHandleWithNullDevice;
+    if(![task launchAndReturnError:nil])return NO;
+    [task waitUntilExit];
+    return task.terminationStatus==0;
+}
+
+static BOOL MachODataHasArch(NSData *data,uint32_t targetCpuType) {
+    if(data.length<8)return NO;
+    const uint8_t *bytes=data.bytes;
+    uint32_t magic=0;memcpy(&magic,bytes,4);
+    uint32_t beMagic=OSSwapBigToHostInt32(magic);
+    if(beMagic==0xcafebabeu) {
+        uint32_t nfat=0;memcpy(&nfat,bytes+4,4);
+        nfat=OSSwapBigToHostInt32(nfat);
+        for(uint32_t i=0;i<nfat&&8+(i+1)*20<=data.length;++i) {
+            uint32_t ct=0;memcpy(&ct,bytes+8+i*20,4);
+            if(OSSwapBigToHostInt32(ct)==targetCpuType)return YES;
+        }
+        return NO;
+    }
+    if(magic==0xfeedfaceu||magic==0xfeedfacfu) {
+        uint32_t ct=0;memcpy(&ct,bytes+4,4);
+        return ct==targetCpuType;
+    }
+    return NO;
+}
+
+static void StagePassthroughOpenCL(VIMInstallTarget *target,NSURL *runtime,NSString *guest,NSURL *attempt) {
+    static NSSet<NSString *> *supported=nil;
+    if(!supported)supported=[NSSet setWithArray:@[
+        @"snowleopard",@"lion",@"mountainlion",@"mavericks",
+        @"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"]];
+    if(![supported containsObject:guest])return;
+    NSString *srcRel=[guest isEqual:@"snowleopard"]?@"PassthroughOpenCL/OpenCL-10.6":@"PassthroughOpenCL/OpenCL";
+    NSURL *srcURL=At(runtime,srcRel);
+    if(![NSFileManager.defaultManager isReadableFileAtPath:srcURL.path])return;
+    NSString *fwDir=@"System/Library/Frameworks/OpenCL.framework/Versions/A";
+    NSString *origRel=[fwDir stringByAppendingPathComponent:@"OpenCL"];
+    NSString *stockRel=[fwDir stringByAppendingPathComponent:@"OpenCS"];
+    NSURL *origURL=At(target.root,origRel);
+    if(![NSFileManager.defaultManager isReadableFileAtPath:origURL.path])return;
+
+    static const char oldId[]="/System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCL";
+    static const char newId[]="/System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCS";
+    NSData *origBytes=Read(origURL);
+    NSMutableData *stockBytes=[origBytes mutableCopy];
+    if(!PatchDylibIDAllSlices(stockBytes,oldId,newId,sizeof(oldId)))return;
+
+    NSURL *workStock=At(attempt,@"OpenCS.tmp");
+    NSURL *workI386=At(attempt,@"OpenCL-i386.tmp");
+    NSURL *workFinal=At(attempt,@"OpenCL-final.tmp");
+    NSURL *workOrig=At(attempt,@"OpenCL-orig.tmp");
+    [stockBytes writeToURL:workStock atomically:YES];
+    TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workStock.path],nil);
+    [target file:stockRel data:Read(workStock) mode:0755];
+
+    NSData *srcBytes=Read(srcURL);
+    NSData *finalBytes=nil;
+    BOOL srcHasI386=MachODataHasArch(srcBytes,7);
+    BOOL origHasI386=MachODataHasArch(origBytes,7);
+    if(srcHasI386) {
+        if(origHasI386) {
+            finalBytes=srcBytes;
+        } else if(TryRun(@"/usr/bin/lipo",@[@"-thin",@"x86_64",srcURL.path,@"-output",workFinal.path],nil)) {
+            TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+            finalBytes=Read(workFinal);
+        } else {
+            finalBytes=srcBytes;
+        }
+    } else if(origHasI386 &&
+              [origBytes writeToURL:workOrig atomically:YES] &&
+              TryRun(@"/usr/bin/lipo",@[@"-thin",@"i386",workOrig.path,@"-output",workI386.path],nil) &&
+              TryRun(@"/usr/bin/lipo",@[@"-create",srcURL.path,workI386.path,@"-output",workFinal.path],nil)) {
+        TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+        finalBytes=Read(workFinal);
+    } else {
+        finalBytes=srcBytes;
+    }
+    [target file:origRel data:finalBytes mode:0755];
+    RemoveIfPresent(workStock);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);RemoveIfPresent(workOrig);
+}
+
+static void StagePassthroughVDA(VIMInstallTarget *target,NSURL *runtime,NSString *guest,NSURL *attempt) {
+    static NSSet<NSString *> *supported=nil;
+    if(!supported)supported=[NSSet setWithArray:@[
+        @"snowleopard",@"lion",@"mountainlion",@"mavericks",
+        @"yosemite",@"elcapitan",@"sierra",@"highsierra"]];
+    if(![supported containsObject:guest])return;
+
+    NSURL *vdaURL=At(runtime,@"PassthroughVideo/VideoDecodeAcceleration");
+    if(![NSFileManager.defaultManager isReadableFileAtPath:vdaURL.path])return;
+
+    NSString *fwRel=@"System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleration";
+    NSURL *origURL=At(target.root,fwRel);
+    if(![NSFileManager.defaultManager isReadableFileAtPath:origURL.path])return;
+
+    NSURL *workOrig=At(attempt,@"VDA-orig.tmp");
+    NSURL *workI386=At(attempt,@"VDA-i386.tmp");
+    NSURL *workFinal=At(attempt,@"VDA-final.tmp");
+    NSData *origBytes=Read(origURL);
+    NSData *vdaBytes=Read(vdaURL);
+    NSData *finalBytes=nil;
+    BOOL srcHasI386=MachODataHasArch(vdaBytes,7);
+    BOOL origHasI386=MachODataHasArch(origBytes,7);
+    if(srcHasI386) {
+        if(origHasI386) {
+            finalBytes=vdaBytes;
+        } else if(TryRun(@"/usr/bin/lipo",@[@"-thin",@"x86_64",vdaURL.path,@"-output",workFinal.path],nil)) {
+            TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+            finalBytes=Read(workFinal);
+        } else {
+            finalBytes=vdaBytes;
+        }
+    } else if(origHasI386 &&
+              [origBytes writeToURL:workOrig atomically:YES] &&
+              TryRun(@"/usr/bin/lipo",@[@"-thin",@"i386",workOrig.path,@"-output",workI386.path],nil) &&
+              TryRun(@"/usr/bin/lipo",@[@"-create",vdaURL.path,workI386.path,@"-output",workFinal.path],nil)) {
+        TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+        finalBytes=Read(workFinal);
+    } else {
+        finalBytes=vdaBytes;
+    }
+    [target file:fwRel data:finalBytes mode:0755];
+    RemoveIfPresent(workOrig);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);
+}
+
+static void StagePassthroughVideo(VIMInstallTarget *target,NSURL *runtime,NSString *guest,NSURL *attempt) {
+    StagePassthroughVDA(target,runtime,guest,attempt);
+
+    static NSSet<NSString *> *vtShimGuests=nil;
+    if(!vtShimGuests)vtShimGuests=[NSSet setWithArray:@[
+        @"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"]];
+    static NSSet<NSString *> *pvgRelayGuests=nil;
+    if(!pvgRelayGuests)pvgRelayGuests=[NSSet setWithArray:@[
+        @"mojave",@"catalina",@"bigsur",@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"]];
+
+    BOOL wantShim=[vtShimGuests containsObject:guest];
+    BOOL wantRelay=[pvgRelayGuests containsObject:guest];
+    if(!wantShim && !wantRelay)return;
+
+    NSURL *pluginBin=At(runtime,@"PassthroughVideo/VIMHardwareVideo.bundle/Contents/MacOS/VIMHardwareVideo");
+    NSURL *pluginPlist=At(runtime,@"PassthroughVideo/VIMHardwareVideo.bundle/Contents/Info.plist");
+    if(![NSFileManager.defaultManager isReadableFileAtPath:pluginBin.path] ||
+       ![NSFileManager.defaultManager isReadableFileAtPath:pluginPlist.path])return;
+
+    NSString *bundleDir=@"Library/Video/Plug-Ins/VIMHardwareVideo.bundle/Contents";
+    [target directory:@"Library/Video" mode:0755];
+    [target directory:@"Library/Video/Plug-Ins" mode:0755];
+    [target directory:@"Library/Video/Plug-Ins/VIMHardwareVideo.bundle" mode:0755];
+    [target directory:bundleDir mode:0755];
+    [target directory:[bundleDir stringByAppendingPathComponent:@"MacOS"] mode:0755];
+    [target file:[bundleDir stringByAppendingPathComponent:@"Info.plist"] data:Read(pluginPlist) mode:0644];
+    [target file:[bundleDir stringByAppendingPathComponent:@"MacOS/VIMHardwareVideo"] data:Read(pluginBin) mode:0755];
+
+    if(wantRelay) {
+        NSURL *relayURL=At(runtime,@"PassthroughVideo/guest-video-relay");
+        if([NSFileManager.defaultManager isReadableFileAtPath:relayURL.path]) {
+            [target directory:@"Library/Application Support/Virtual Intel Mac" mode:0755];
+            [target directory:@"Library/Application Support/Virtual Intel Mac/GuestTools" mode:0755];
+            [target file:@"Library/Application Support/Virtual Intel Mac/GuestTools/guest-video-relay"
+                    data:Read(relayURL) mode:0755];
+            [target directory:@"Library/LaunchDaemons" mode:0755];
+            NSString *plist=@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\"><dict>\n"
+                "<key>Label</key><string>com.mac.virtualintelmac.video-relay</string>\n"
+                "<key>ProgramArguments</key><array><string>/Library/Application Support/Virtual Intel Mac/GuestTools/guest-video-relay</string></array>\n"
+                "<key>RunAtLoad</key><true/>\n"
+                "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
+                "</dict></plist>\n";
+            [target file:@"Library/LaunchDaemons/com.mac.virtualintelmac.video-relay.plist"
+                    data:[plist dataUsingEncoding:NSUTF8StringEncoding] mode:0644];
+        }
+    }
+
+    if(!wantShim)return;
+    NSURL *shimURL=At(runtime,@"PassthroughVideo/VideoToolbox");
+    if(![NSFileManager.defaultManager isReadableFileAtPath:shimURL.path])return;
+
+    NSString *fwDir=@"System/Library/Frameworks/VideoToolbox.framework/Versions/A";
+    NSString *origRel=[fwDir stringByAppendingPathComponent:@"VideoToolbox"];
+    NSString *stockRel=[fwDir stringByAppendingPathComponent:@"VideoToolboS"];
+    NSURL *origURL=At(target.root,origRel);
+    if(![NSFileManager.defaultManager isReadableFileAtPath:origURL.path])return;
+
+    static const char oldId[]="/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox";
+    static const char newId[]="/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolboS";
+    NSData *origBytes=Read(origURL);
+    NSMutableData *stockBytes=[origBytes mutableCopy];
+    if(!PatchDylibIDAllSlices(stockBytes,oldId,newId,sizeof(oldId)))return;
+
+    NSURL *workStock=At(attempt,@"VideoToolboS.tmp");
+    NSURL *workI386=At(attempt,@"VideoToolbox-i386.tmp");
+    NSURL *workFinal=At(attempt,@"VideoToolbox-final.tmp");
+    NSURL *workOrig=At(attempt,@"VideoToolbox-orig.tmp");
+    [stockBytes writeToURL:workStock atomically:YES];
+    TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workStock.path],nil);
+    [target file:stockRel data:Read(workStock) mode:0755];
+
+    NSData *shimBytes=Read(shimURL);
+    NSData *finalBytes=nil;
+    BOOL srcHasI386=MachODataHasArch(shimBytes,7);
+    BOOL origHasI386=MachODataHasArch(origBytes,7);
+    if(srcHasI386) {
+        if(origHasI386) {
+            finalBytes=shimBytes;
+        } else if(TryRun(@"/usr/bin/lipo",@[@"-thin",@"x86_64",shimURL.path,@"-output",workFinal.path],nil)) {
+            TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+            finalBytes=Read(workFinal);
+        } else {
+            finalBytes=shimBytes;
+        }
+    } else if(origHasI386 &&
+              [origBytes writeToURL:workOrig atomically:YES] &&
+              TryRun(@"/usr/bin/lipo",@[@"-thin",@"i386",workOrig.path,@"-output",workI386.path],nil) &&
+              TryRun(@"/usr/bin/lipo",@[@"-create",shimURL.path,workI386.path,@"-output",workFinal.path],nil)) {
+        TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+        finalBytes=Read(workFinal);
+    } else {
+        finalBytes=shimBytes;
+    }
+    [target file:origRel data:finalBytes mode:0755];
+    RemoveIfPresent(workStock);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);RemoveIfPresent(workOrig);
+}
+
+static void StageTLSFix(VIMInstallTarget *target,NSURL *runtime,NSString *guest,NSURL *attempt) {
+    static NSSet<NSString *> *supported=nil;
+    if(!supported)supported=[NSSet setWithArray:@[
+        @"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",
+        @"yosemite",@"elcapitan",@"sierra",@"highsierra"]];
+    if(![supported containsObject:guest])return;
+
+    BOOL isTiger=[guest isEqual:@"tiger"];
+    BOOL isLeopard=[guest isEqual:@"leopard"];
+    BOOL isClassicPreSnow=isTiger||isLeopard;
+    NSString *secRel=isTiger?@"TLSFix/Security-10.4":(isLeopard?@"TLSFix/Security-10.5":@"TLSFix/Security");
+    NSURL *shimURL=At(runtime,secRel);
+    NSURL *caURL=At(runtime,@"TLSFix/cacert.pem");
+    if(![NSFileManager.defaultManager isReadableFileAtPath:shimURL.path]||
+       ![NSFileManager.defaultManager isReadableFileAtPath:caURL.path])return;
+
+    NSString *fwDir=@"System/Library/Frameworks/Security.framework/Versions/A";
+    NSString *origRel=[fwDir stringByAppendingPathComponent:@"Security"];
+    NSString *stockRel=[fwDir stringByAppendingPathComponent:@"SecuritS"];
+    NSString *resDir=[fwDir stringByAppendingPathComponent:@"Resources"];
+    NSURL *origURL=At(target.root,origRel);
+    if(![NSFileManager.defaultManager isReadableFileAtPath:origURL.path])return;
+
+    static const char oldId[]="/System/Library/Frameworks/Security.framework/Versions/A/Security";
+    static const char newId[]="/System/Library/Frameworks/Security.framework/Versions/A/SecuritS";
+    NSData *origBytes=Read(origURL);
+    NSMutableData *stockBytes=[origBytes mutableCopy];
+    if(!PatchDylibIDAllSlices(stockBytes,oldId,newId,sizeof(oldId)))return;
+
+    NSURL *workStock=At(attempt,@"SecuritS.tmp");
+    NSURL *workI386=At(attempt,@"Security-i386.tmp");
+    NSURL *workFinal=At(attempt,@"Security-final.tmp");
+    NSURL *workOrig=At(attempt,@"Security-orig.tmp");
+    [stockBytes writeToURL:workStock atomically:YES];
+    if(!isClassicPreSnow)TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workStock.path],nil);
+    [target file:stockRel data:Read(workStock) mode:0755];
+
+    NSData *shimBytes=Read(shimURL);
+    NSData *finalBytes=nil;
+    if(isTiger) {
+        finalBytes=shimBytes;
+    } else {
+        BOOL srcHasI386=MachODataHasArch(shimBytes,7);
+        BOOL origHasI386=MachODataHasArch(origBytes,7);
+        if(srcHasI386) {
+            if(origHasI386) {
+                finalBytes=shimBytes;
+            } else if(TryRun(@"/usr/bin/lipo",@[@"-thin",@"x86_64",shimURL.path,@"-output",workFinal.path],nil)) {
+                if(!isClassicPreSnow)TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+                finalBytes=Read(workFinal);
+            } else {
+                finalBytes=shimBytes;
+            }
+        } else if(origHasI386 &&
+                  [origBytes writeToURL:workOrig atomically:YES] &&
+                  TryRun(@"/usr/bin/lipo",@[@"-thin",@"i386",workOrig.path,@"-output",workI386.path],nil) &&
+                  TryRun(@"/usr/bin/lipo",@[@"-create",shimURL.path,workI386.path,@"-output",workFinal.path],nil)) {
+            if(!isClassicPreSnow)TryRun(@"/usr/bin/codesign",@[@"--force",@"--sign",@"-",workFinal.path],nil);
+            finalBytes=Read(workFinal);
+        } else {
+            finalBytes=shimBytes;
+        }
+    }
+    [target file:origRel data:finalBytes mode:0755];
+    [target directory:resDir mode:0755];
+    [target file:[resDir stringByAppendingPathComponent:@"VIMTLSFixCA.pem"] data:Read(caURL) mode:0644];
+    [target file:[resDir stringByAppendingPathComponent:@"VIMTLSFixEnabled"] data:[NSData data] mode:0644];
+    if([@[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"highsierra"] containsObject:guest]) {
+        NSString *curlBase=isClassicPreSnow?@"TLSFix/curl-libressl-10.4":@"TLSFix/curl-libressl";
+        NSString *wrapRel=isClassicPreSnow?@"TLSFix/curl-wrapper-10.4":@"TLSFix/curl-wrapper";
+        NSURL *curlGzURL=At(runtime,[curlBase stringByAppendingString:@".gz"]);
+        NSURL *curlRawURL=At(runtime,curlBase);
+        NSURL *wrapURL=At(runtime,wrapRel);
+        NSURL *stockCurlURL=At(target.root,@"usr/bin/curl");
+        NSURL *workCurl=At(attempt,@"curl-libressl.tmp");
+        NSData *curlData=nil;
+        if([NSFileManager.defaultManager isReadableFileAtPath:curlRawURL.path]) {
+            curlData=Read(curlRawURL);
+        } else if([NSFileManager.defaultManager isReadableFileAtPath:curlGzURL.path]) {
+            if(TryRun(@"/bin/sh",@[@"-c",@"/usr/bin/gzip -dc \"$1\" > \"$2\"",@"_",curlGzURL.path,workCurl.path],nil))
+                curlData=Read(workCurl);
+        }
+        if(curlData.length &&
+           [NSFileManager.defaultManager isReadableFileAtPath:wrapURL.path]&&
+           [NSFileManager.defaultManager isReadableFileAtPath:stockCurlURL.path]) {
+            [target file:@"usr/bin/curl.vim-stock" data:Read(stockCurlURL) mode:0755];
+            [target file:@"usr/bin/curl.vim-libressl" data:curlData mode:0755];
+            [target file:@"usr/bin/curl" data:Read(wrapURL) mode:0755];
+        }
+        RemoveIfPresent(workCurl);
+    }
+    RemoveIfPresent(workStock);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);RemoveIfPresent(workOrig);
+}
+
 static void StagePVGGraphics(VIMInstallTarget *target,NSURL *system,NSURL *runtime,NSURL *attempt,NSURL *mounts,
                              NSString *guest,NSString *build,BOOL *attached) {
     NSURL *support=At(runtime,[NSString stringWithFormat:@"GuestPayloads/%@.iso",guest]);
@@ -2878,12 +3204,16 @@ NSDictionary *VIMStageBigSurData(NSURL *zip,NSURL *system,NSURL *data,NSURL *run
         ![NSFileManager.defaultManager fileExistsAtPath:At(data,@"private/var/db/.AppleSetupDone").path],
         @"The destination is not a new Big Sur Data volume.");
     VIMInstallTarget *target=[VIMInstallTarget new];target.root=data;target.metadata=[NSMutableDictionary dictionary];
+    target.systemFlags=[NSMutableDictionary dictionary];
     NSString *prefix=[templatePath stringByAppendingString:@"/"];
     NSError *issue=nil;
     BOOL listed=VIMBigSurVisitFixups(zip,^BOOL(NSString *path,VIMBigSurFixup entry,__unused NSString *owner){
         if([path hasPrefix:prefix]) {
             NSString *relative=[path substringFromIndex:prefix.length];
             target.metadata[relative]=@[@(entry.uid),@(entry.gid),@(entry.mode)];
+            // Ditto from the staged template drops deferred guest flags.
+            uint32_t flags=entry.flags&~(uint32_t)UF_COMPRESSED;
+            if(flags)target.systemFlags[relative]=@(flags);
         }
         return YES;
     },NULL,NULL,&issue);
@@ -3079,7 +3409,7 @@ static NSData *Convert(NSURL *qemu,NSString *input,NSString *format,NSURL *disk,
 }
 
 static NSData *FinalizeCatalinaDisk(NSURL *qemu,NSURL *image,NSURL *disk,NSURL *attempt,
-    NSDictionary *group,NSDictionary *records,double start) {
+    NSDictionary *group,NSDictionary *records,NSData *apfsEFI,double start) {
     NSError *error=nil;uint64_t offset=0,length=0;
     BOOL located=VIMGetAPFSPartition(image,&offset,&length,&error);
     Require(located,error.localizedDescription);
@@ -3093,6 +3423,8 @@ static NSData *FinalizeCatalinaDisk(NSURL *qemu,NSURL *image,NSURL *disk,NSURL *
     Require(systemReady,error.localizedDescription);Checkpoint(attempt);
     BOOL dataReady=VIMFinalizeAPFSVolume(image,offset,length,data,VIMAPFSDataRole,nil,records[@"DataPermissions"],&error);
     Require(dataReady,error.localizedDescription);Checkpoint(attempt);
+    BOOL jumpstartReady=VIMPublishAPFSJumpstart(image,apfsEFI,&error);
+    Require(jumpstartReady,error.localizedDescription);Checkpoint(attempt);
     Progress(attempt,@"convert",@"Finalizing the virtual disk…",start,.98,0,0);
     NSData *info=Convert(qemu,image.path,@"apple-sparsebundle",disk,attempt,start);
     Remove(image);
@@ -3257,7 +3589,7 @@ static void AssembleAssistant(NSURL *attempt,NSDictionary *request,NSData *passw
             // OS family. New point releases keep their own seal/boot assets;
             // Big Sur must not remain pinned to the first build we qualified.
             NSString *payloadTitle=[NSString stringWithFormat:@"Installing macOS %@…",release];
-            (void)CreateSplitAPFSGroup(raw,nil,nil,attempt,size,YES,&attached);
+            (void)CreateSplitAPFSGroup(raw,attempt,size,YES,&attached);
             NSUUID *snapshot=NSUUID.UUID;
             __block NSDictionary *group=nil,*staged=nil;
             WithSplitAPFSDisk(raw,&attached,^(NSString *whole,__unused NSArray<NSDictionary *> *parts){
@@ -3297,10 +3629,11 @@ static void AssembleAssistant(NSURL *attempt,NSDictionary *request,NSData *passw
                         NSDictionary *observed=SplitAPFSGroup([whole stringByAppendingString:@"s2"].lastPathComponent,attempt,YES);
                         Require([observed[APFSSystem][@"APFSVolumeUUID"] isEqual:group[APFSSystem][@"APFSVolumeUUID"]],
                             @"The staged Big Sur System volume changed.");
+                        fprintf(stderr,"Trimming unused allocation from %lu System files.\n",(unsigned long)paths.count);
                         WithAPFSVolume(observed[APFSSystem],system,^{
                             for(NSString *path in paths) {
                                 Checkpoint(attempt);
-                                if(!VIMBigSurTrimCompressedFork(At(system,path),&repairIssue)){repaired=NO;break;}
+                                if(!VIMBigSurTrimAllocation(At(system,path),&repairIssue)){repaired=NO;break;}
                             }
                         });
                     });
@@ -3384,6 +3717,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
     BOOL apfs=[profile[@"APFS"] boolValue];
     BOOL pvg=[profile[@"PVG"] boolValue];
     BOOL splitAPFS=[profile[@"APFSVolumeGroup"] boolValue];
+    BOOL singleAPFS=apfs&&!splitAPFS;
     BOOL sierra=[guest isEqual:@"sierra"];
     BOOL splitMedia=wrappedESD||nestedSystem;
     BOOL nativeHFSCache=[@[@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",@"yosemite",@"elcapitan"] containsObject:guest];
@@ -3402,6 +3736,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
     NSString *supportFile=pvg?[NSString stringWithFormat:@"GuestPayloads/%@.iso",guest]:nil;
     Require([NSFileManager.defaultManager isReadableFileAtPath:(pvg?At(runtime,supportFile):At(support,@"GLEngine")).path]&&
             [NSFileManager.defaultManager isExecutableFileAtPath:qemu.path]&&
+            (!nestedSystem||[NSFileManager.defaultManager isExecutableFileAtPath:At(runtime,@"HostInstall/host-prelink").path])&&
             (!pvg||[NSFileManager.defaultManager isExecutableFileAtPath:At(runtime,@"HostInstall/GraphicsTools/guest-prepare").path]),
             @"The bundled guest support is unavailable.");
     if(assistant){AssembleAssistant(attempt,request,password,runtime);return;}
@@ -3449,6 +3784,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
     NSArray *appliedUpdates=nil;
     uint32_t bootFolder=0,bootFile=0;uint64_t partition=0,length=0;
     NSDictionary *permissions=nil,*group=nil,*projected=nil;
+    NSData *apfsEFI=nil;
     BOOL sourceAttached=NO,targetAttached=NO,esdAttached=NO,baseAttached=NO,recoveryAttached=NO,recoverySourceAttached=NO,graphicsAttached=NO;
     BOOL groupAttached=NO;
     NSString *networkAdapter=nil;
@@ -3548,9 +3884,9 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
             }
             expectedBuild=build;
             Run(HDI,@[@"create",@"-size",[NSString stringWithFormat:@"%ldg",(long)size],@"-type",@"SPARSEBUNDLE",
-                @"-layout",@"GPTSPUD",@"-fs",@"Journaled HFS+",@"-volname",splitAPFS?APFSSplitSeed:APFSSystem,image.path],nil,NO);
+                @"-layout",@"GPTSPUD",@"-fs",@"Journaled HFS+",@"-volname",apfs?APFSSplitSeed:APFSSystem,image.path],nil,NO);
             if(splitAPFS) {
-                group=CreateSplitAPFSGroup(image,base,mounts,attempt,size,NO,&groupAttached);
+                group=CreateSplitAPFSGroup(image,attempt,size,NO,&groupAttached);
                 Run(HDI,@[@"create",@"-size",@"32g",@"-type",@"SPARSEBUNDLE",@"-layout",@"GPTSPUD",
                     @"-fs",@"Journaled HFS+",@"-volname",@"Catalina Apple Files",appleFiles.path],nil,NO);
             }
@@ -3560,23 +3896,43 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
                 uint64_t sectors=((uint64_t)size<<21)-40-409640-VIMHFSRecoverySectors;
                 Run(HDI,@[@"resize",@"-partitiononly",@"-partitionID",@"2",@"-sectors",[@(sectors) stringValue],image.path],nil,NO);
             }
-            NSArray *mounted=Attach(@[@"-owners",@"off",@"-mountpoint",root.path,appleFiles.path]);
+            NSArray *mounted=singleAPFS?Attach(@[@"-nomount",@"-owners",@"off",image.path]):
+                Attach(@[@"-owners",@"off",@"-mountpoint",root.path,appleFiles.path]);
             NSString *device=WholeDevice(mounted);
             targetAttached=YES;
+            BOOL apfsRootMounted=NO;
             NSException *stageFailure=nil;
             @try {
-                Require(device&&![device isEqual:mediaDevice]&&MountAt(mounted,root),@"The new HFS+ volume did not mount.");
+                NSDictionary *singleGroup=nil;
+                if(singleAPFS) {
+                    Require(device&&![device isEqual:mediaDevice],@"The new APFS staging disk did not attach.");
+                    singleGroup=CreateSingleAPFSContainer(device,mounted,attempt);
+                    NSString *systemDisk=DiskIdentifier(singleGroup[APFSSystem][@"DeviceIdentifier"]);
+                    Run(@"/sbin/mount_apfs",@[@"-o",@"nobrowse,noowners",[@"/dev/" stringByAppendingString:systemDisk],root.path],nil,NO);
+                    apfsRootMounted=YES;
+                    NSDictionary *info=ToolPlist(Diskutil,@[@"info",@"-plist",root.path]);
+                    Require([info[@"DeviceIdentifier"] isEqual:systemDisk]&&
+                        [info[@"VolumeUUID"] isEqual:singleGroup[APFSSystem][@"APFSVolumeUUID"]],
+                        @"The mounted APFS volume is not part of the new disk.");
+                } else {
+                    Require(device&&![device isEqual:mediaDevice]&&MountAt(mounted,root),@"The new HFS+ volume did not mount.");
+                }
                 struct statfs fs;struct stat targetInfo,sourceInfo,parentInfo;
-                Require(!statfs(root.fileSystemRepresentation,&fs)&&!strcmp(fs.f_fstypename,"hfs")&&
+                Require(!statfs(root.fileSystemRepresentation,&fs)&&!strcmp(fs.f_fstypename,singleAPFS?"apfs":"hfs")&&
                     !stat(root.fileSystemRepresentation,&targetInfo)&&!stat(media.fileSystemRepresentation,&sourceInfo)&&
                     !stat(mounts.fileSystemRepresentation,&parentInfo)&&
                     targetInfo.st_dev!=sourceInfo.st_dev&&targetInfo.st_dev!=parentInfo.st_dev,
-                    @"The destination is not the new scratch HFS+ mount.");
-                NSDictionary *geometry=ToolPlist(@"/usr/sbin/diskutil",@[@"info",@"-plist",root.path]);
-                volume=splitAPFS?group[APFSData][@"APFSVolumeUUID"]:geometry[@"VolumeUUID"];
-                partition=[geometry[@"PartitionMapPartitionOffset"] unsignedLongLongValue];
-                length=[geometry[@"Size"] unsignedLongLongValue];
-                Require(volume.length&&partition&&length,@"Could not locate the new HFS+ partition.");
+                    singleAPFS?@"The destination is not the new scratch APFS mount.":@"The destination is not the new scratch HFS+ mount.");
+                if(singleAPFS) {
+                    volume=singleGroup[APFSSystem][@"APFSVolumeUUID"];
+                    Require(volume.length,@"Could not locate the new APFS volume.");
+                } else {
+                    NSDictionary *geometry=ToolPlist(@"/usr/sbin/diskutil",@[@"info",@"-plist",root.path]);
+                    volume=splitAPFS?group[APFSData][@"APFSVolumeUUID"]:geometry[@"VolumeUUID"];
+                    partition=[geometry[@"PartitionMapPartitionOffset"] unsignedLongLongValue];
+                    length=[geometry[@"Size"] unsignedLongLongValue];
+                    Require(volume.length&&partition&&length,@"Could not locate the new HFS+ partition.");
+                }
                 NSDictionary *owner=@{@"FormatVersion":@1,@"Kind":@"VirtualIntelMacLegacySetup",@"Guest":guest,
                     @"MachineIdentifier":identifier,@"VolumeUUID":volume,@"Enabled":@(createAccount),
                     @"AutomaticLogin":@([request[@"AutomaticLogin"] boolValue]),@"RemoteLogin":@([request[@"RemoteLogin"] boolValue]),
@@ -3643,6 +3999,9 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
                     appliedUpdates.count?(nestedSystem?.82:.84):.80,nestedSystem?.83:.85,-1,1);
                 if(pvg)StagePVGGraphics(target,target.root,runtime,attempt,mounts,guest,build,&graphicsAttached);
                 else StageSupport(target,support,owner,build,expectedBuild);
+                StagePassthroughOpenCL(target,runtime,guest,attempt);
+                StagePassthroughVideo(target,runtime,guest,attempt);
+                StageTLSFix(target,runtime,guest,attempt);
                 StageAccount(target,target.root,owner,name,password);Checkpoint(attempt);
                 StageKextHelperCache(target,guest);Checkpoint(attempt);
                 if([guest isEqual:@"leopard"]) {
@@ -3651,8 +4010,17 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
                         Plist(At(root,[plugins stringByAppendingPathComponent:@"AppleIntel8254XEthernet.kext/Contents/Info.plist"])),
                         Plist(At(root,[plugins stringByAppendingPathComponent:@"AppleRTL8139Ethernet.kext/Contents/Info.plist"])));
                 }
+                if(!nestedSystem&&([guest isEqual:@"lion"]||[guest isEqual:@"mountainlion"])&&
+                   [NSFileManager.defaultManager isExecutableFileAtPath:At(runtime,@"HostInstall/host-prelink").path]) {
+                    Progress(attempt,@"prelink",@"Building the startup cache…",.845,.865,-1,5);
+                    // Lion's kextd never loads the late kexts this hardware needs (see
+                    // host-install-prelink.m), so prelink them as Apple's kextcache did.
+                    StagePrelinkedKernel(target,runtime,attempt,@"mach_kernel",@[StartupCache],NO,NO,[guest isEqual:@"lion"]);
+                    StampStartupCaches(root,@"mach_kernel",NO,@[StartupCache]);
+                    Checkpoint(attempt);
+                }
                 if(nativeHFSCache&&!nestedSystem) {
-                    Progress(attempt,@"dyld",@"Building the shared libraries cache…",.85,splitMedia?.875:.89,-1,12);
+                    Progress(attempt,@"dyld",@"Building the shared libraries cache…",.865,splitMedia?.88:.89,-1,12);
                     StageNativeHFSSharedCaches(target,runtime,guest);
                     Checkpoint(attempt);
                 }
@@ -3662,7 +4030,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
                     Progress(attempt,@"prelink",provided?@"Preparing the startup cache…":@"Building the startup cache…",.83,.87,-1,provided?1:5);
                     if(apfs) {
                         NSString *bootUUID=splitAPFS?group[APFSSystem][@"APFSVolumeUUID"]:volume;
-                        StageAPFSStartup(target,base,attempt,mounts,preboot,bootUUID,splitAPFS,runtime,appliedUpdates.count>0);
+                        StageAPFSStartup(target,base,attempt,preboot,bootUUID,splitAPFS,runtime);
                         Checkpoint(attempt);
                         if(!splitAPFS) {
                             Progress(attempt,@"dyld",@"Building the shared libraries cache…",.87,.91,-1,85);
@@ -3671,18 +4039,15 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
                     } else if(provided) {
                         BOOL elCapitan=[guest isEqual:@"elcapitan"];
                         StageProvidedStartupCache(target,elCapitan);
-                        StampStartupCaches(root,elCapitan?@[PrelinkedCache,StartupCache]:@[PrelinkedCache]);
+                        StampStartupCaches(root,SystemKernel,YES,elCapitan?@[PrelinkedCache,StartupCache]:@[PrelinkedCache]);
                     }
                     else {
                         BOOL legacy=[guest isEqual:@"mavericks"];
-                        NSURL *tool=updatedHFS?PreparePeriodTool(At(root,@"usr/sbin/kextcache"),mounts,runtime):At(base,@"usr/sbin/kextcache");
-                        @try {
-                            StagePrelinkedKernel(target,tool,attempt,
-                                legacy?@"mach_kernel":@"System/Library/Kernels/kernel",
-                                legacy?@[StartupCache]:sierra?@[PrelinkedCache]:@[PrelinkedCache,StartupCache],updatedHFS);
-                            if(sierra)StageProvidedStartupCache(target,NO);
-                            if(updatedHFS)StampStartupCaches(root,sierra?@[PrelinkedCache]:@[PrelinkedCache,StartupCache]);
-                        } @finally {if(updatedHFS)Remove(tool);}
+                        NSString *kernelPath=legacy?@"mach_kernel":SystemKernel;
+                        NSArray<NSString *> *dests=legacy?@[StartupCache]:sierra?@[PrelinkedCache]:@[PrelinkedCache,StartupCache];
+                        StagePrelinkedKernel(target,runtime,attempt,kernelPath,dests,YES,NO,NO);
+                        if(sierra)StageProvidedStartupCache(target,NO);
+                        StampStartupCaches(root,kernelPath,YES,dests);
                     }
                     Checkpoint(attempt);
                     if(nativeHFSCache||sierra) {
@@ -3694,6 +4059,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
                 if(splitAPFS) {
                     Progress(attempt,@"apfs",@"Preparing Catalina’s System and Data volumes…",.91,.95,-1,420);
                     projected=StageCatalinaGroup(image,target,firmlinks,group,base,recoverySource,runtime,mounts,preboot,attempt,&groupAttached);
+                    apfsEFI=Read(At(base,APFSEFI));
                 } else {
                     double start=apfs?.91:sierra?.90:nativeHFSCache?(nestedSystem?.885:splitMedia?.875:.89):nestedSystem?.87:.85;
                     double end=apfs?.925:sierra?.92:splitMedia?.89:.91;
@@ -3702,12 +4068,21 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
                     struct stat folder,efi;
                     Require(!stat(At(root,CoreServices).fileSystemRepresentation,&folder)&&!stat(At(root,BootEFI).fileSystemRepresentation,&efi),
                             @"The installed boot files are missing.");
-                    bootFolder=(uint32_t)folder.st_ino;bootFile=(uint32_t)efi.st_ino;
+                    if(singleAPFS) {
+                        apfsEFI=Read(At(base,APFSEFI));
+                        Run(@"/sbin/umount",@[root.path],nil,NO);
+                        apfsRootMounted=NO;
+                        Progress(attempt,@"apfs",@"Preparing APFS and Recovery…",.925,.96,-1,20);
+                        StageAPFSBootAssets(singleGroup,base,recoverySource,root,preboot,volume,NO);
+                    } else {
+                        bootFolder=(uint32_t)folder.st_ino;bootFile=(uint32_t)efi.st_ino;
+                    }
                 }
             } @catch(NSException *failure) {
                 stageFailure=failure;@throw;
             } @finally {
                 @try {
+                    if(apfsRootMounted){Run(@"/sbin/umount",@[root.path],nil,NO);apfsRootMounted=NO;}
                     Run(HDI,@[@"detach",device?:appleFiles.path],nil,NO);
                     targetAttached=NO;
                 } @catch(NSException *cleanup) {
@@ -3717,12 +4092,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
             }
             if(splitAPFS) {
                 Remove(appleFiles);Remove(preboot);Checkpoint(attempt);
-            } else if(apfs) {
-                Checkpoint(attempt);
-                NSError *error=nil;BOOL ready=VIMFinalizeHFSCatalog(image,partition,length,permissions,bootFolder,bootFile,&error);
-                Require(ready,error.localizedDescription);
-                Progress(attempt,@"apfs",@"Preparing APFS and Recovery…",.925,.96,-1,20);
-                StageAPFSVolumes(image,base,recoverySource,root,mounts,preboot,volume,attempt,&targetAttached);
+            } else if(singleAPFS) {
                 Remove(preboot);Checkpoint(attempt);
             } else if(splitMedia) {
                 Checkpoint(attempt);
@@ -3745,7 +4115,17 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
         if(apfs)RemoveRecoveryWork(attempt);
         Checkpoint(attempt);
         NSError *error=nil;
-        if(!apfs) {
+        if(singleAPFS) {
+            uint64_t apfsOffset=0,apfsLength=0;
+            BOOL located=VIMGetAPFSPartition(image,&apfsOffset,&apfsLength,&error);
+            Require(located,error.localizedDescription);
+            NSUUID *systemUUID=[[NSUUID alloc] initWithUUIDString:volume];
+            Require(systemUUID!=nil,@"The detached APFS disk is missing its volume identity.");
+            BOOL volumeReady=VIMFinalizeAPFSVolume(image,apfsOffset,apfsLength,systemUUID,0,nil,permissions,&error);
+            Require(volumeReady,error.localizedDescription);Checkpoint(attempt);
+            BOOL jumpstartReady=VIMPublishAPFSJumpstart(image,apfsEFI,&error);
+            Require(jumpstartReady,error.localizedDescription);Checkpoint(attempt);
+        } else if(!apfs) {
             BOOL finalized=VIMFinalizeHFSCatalog(image,partition,length,permissions,bootFolder,bootFile,&error);
             Require(finalized,error.localizedDescription);
             if(splitMedia) {
@@ -3757,7 +4137,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
         double conversionStart=apfs?.96:splitMedia?.94:.91;
         NSData *info=nil;
         if(splitAPFS) {
-            info=FinalizeCatalinaDisk(qemu,image,disk,attempt,group,projected,conversionStart);
+            info=FinalizeCatalinaDisk(qemu,image,disk,attempt,group,projected,apfsEFI,conversionStart);
         } else {
             Progress(attempt,@"convert",@"Finalizing the virtual disk…",conversionStart,.98,0,0);
             // HFS catalog finalization and APFS staging have already detached
@@ -3799,8 +4179,6 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
         @throw;
     } @finally {
         for(NSNumber *lease in leases)close(lease.intValue);
-        for(NSString *name in @[@"kextcache",@"dz.dylib",@"update_dyld_shared_cache",@"update_dyld_shared_cache_root_mode",@"hfs_convert"])
-            unlink(At(mounts,name).fileSystemRepresentation);
         // Never recursively remove a failed/busy mountpoint.
         rmdir(base.fileSystemRepresentation);rmdir(esdMount.fileSystemRepresentation);
         rmdir(media.fileSystemRepresentation);rmdir(root.fileSystemRepresentation);

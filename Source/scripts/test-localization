@@ -86,6 +86,50 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
         for key, fallback in calls:
             assert key in entries, f'{path.name}: missing key {key}'
             assert json.loads('"' + fallback + '"') == entries[key]['localizations']['en']['stringUnit']['value'], f'{path.name}: fallback differs for {key}'
+    # Visible text must come from the catalog. Catch English hard-coded into
+    # titles, labels, alerts, menus, tooltips and error descriptions, which
+    # the key checks above never see. Allow only text that is deliberately
+    # the same in every language or never shown in the app's UI.
+    literal = r'@"((?:[^"\\\n]|\\.)*[A-Za-z]{2}(?:[^"\\\n]|\\.)*)"'
+    hard_coded_ui = (
+        re.compile(r'\.(?:title|stringValue|messageText|informativeText|placeholderString|toolTip|label|paletteLabel|'
+                   r'accessibilityLabel|accessibilityTitle)\s*=\s*(?:\[NSString\s+(?:stringWithFormat|localizedStringWithFormat):\s*)?' + literal),
+        re.compile(r'\b(?:addButtonWithTitle|labelWithString|wrappingLabelWithString|checkboxWithTitle|radioButtonWithTitle|'
+                   r'buttonWithTitle|addItemWithTitle|insertItemWithTitle|initWithTitle|setTitle|setStringValue|setToolTip|'
+                   r'setMessageText|setInformativeText|setPlaceholderString)\s*:\s*' + literal),
+        re.compile(r'addItemsWithTitles\s*:\s*@\[\s*' + literal),
+        re.compile(r'\bNSLocalized(?:Description|RecoverySuggestion|FailureReason)(?:ErrorKey|Key)\s*:\s*' + literal),
+        re.compile(r'\b(?:[A-Z]\w*Error|Fail)\(\s*(?:error\s*,\s*)?@"([A-Z][a-z]+ (?:[^"\\\n]|\\.)*)"'),
+    )
+    same_in_every_language = {
+        'MB', 'GB', 'OpenGL:',                      # units and product names
+        'Control–Option', 'Command–Option',          # macOS shows key names in English
+        '-v debug=0x100',                            # example boot arguments
+        'true',                                      # installer XML values, not UI
+    }
+    never_in_app_ui = {
+        # Behind VIMEnablePerformanceHUD.
+        r'Display: %lu FPS%@\n%lux%lu (%.0f×) · %@%@', r'GPU: %@\n%@ · %@',
+        # Replies to automation commands.
+        'The selected USB device contains the app or a virtual Mac library.',
+        'Explicit normal-unmount confirmation is required.', 'This virtual Mac has stopped.',
+        # Developer-only modes and internal invariants.
+        'Headless OpenGL development requires an installed Mojave guest and an absolute QEMU executable path.',
+        'Installer assembly must run on a background worker.', 'Media preparation must run on a background worker.',
+    }
+    hard_coded = []
+    for path in sorted(app_source.glob('*.[mh]')):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith('//'):
+                continue
+            for pattern in hard_coded_ui:
+                for match in pattern.finditer(line):
+                    text = match[1]
+                    # Command-line usage errors are printed to Terminal.
+                    if text in same_in_every_language or text in never_in_app_ui or text.startswith('--'):
+                        continue
+                    hard_coded.append(f'{path.name}:{number}: {text}')
+    assert not hard_coded, 'Hard-coded UI text needs VIMLocalized:\n' + '\n'.join(hard_coded)
     session_code = (app_source / 'VIMSession.m').read_text()
     assert not re.search(r'(?:isEqual(?:ToString)?|containsString|containsObject|hasPrefix|hasSuffix|rangeOfString):\s*VIMLocalized\(', session_code), 'Session protocol parsing depends on translated display text'
     # Every visible Base menu title needs a Chinese translation, including
@@ -124,7 +168,5 @@ with tempfile.TemporaryDirectory(prefix='vim-localization-') as work:
                         '-I', str(app_source), str(source / 'probes/localization-integration-tests.m'),
                         *inputs, '-o', str(integration)], check=True)
         for language in ('en', 'zh-Hans'):
-            for experimental in ('NO', 'YES'):
-                subprocess.run([str(integration), '-AppleLanguages', f'({language})',
-                                '-VIMEnableExperimentalModernGuests', experimental, work, language], check=True)
+            subprocess.run([str(integration), '-AppleLanguages', f'({language})', work, language], check=True)
 print('Localization checks passed: translations, formats, XIB coverage, language selection and stable identifiers.')

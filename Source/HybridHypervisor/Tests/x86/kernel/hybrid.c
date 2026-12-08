@@ -187,7 +187,7 @@ static void test_fallback_state(void) {
     __asm__ volatile("movaps %[xi], %%xmm15\n"
                      "stc\n"
                      "mov $1, %%r13\n mov $5, %%r14\n"
-                     ".byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" // phminposuw xmm0, xmm1: the decoder has no SSE4 and #UD is
+                     ".byte 0x66, 0x0F, 0x38, 0xCF, 0xC1\n" // reserved 0F 38 opcode: exercises FB_UD fallback without colliding with SSE4.1 phminposuw
                                                             // not its call to make
                      "pushfq\n popq %[fl]\n"
                      "movaps %%xmm15, %[xo]\n"
@@ -200,7 +200,7 @@ static void test_fallback_state(void) {
     CHECK(back[0] == xmm[0] && back[1] == xmm[1]);
 
     // Other kinds of stop: x87, far return, an MSR the APIC owns, hlt, cr8.
-    __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n" : : : "r13", "r14"); // fninit
+    __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xF0\n" : : : "r13", "r14"); // f2xm1, which TCG runs
     __asm__ volatile("mov $0, %%r13\n mov $1, %%r14\n hlt\n" : : : "r13", "r14");
     u64 rax = 0;
     __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n mov %%cr8, %%rax\n" : "=a"(rax) : : "r13", "r14");
@@ -713,7 +713,7 @@ static void test_lazy_fp(u64 root) {
             task_touch(t->steps);
             if ((t->steps & 0xFFF) ==
                 0) // a fallback in the middle of a task: its xmm state goes through the host and back
-                __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n" : : : "r13", "r14");
+                __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xF0\n" : : : "r13", "r14");
         }
         if (t->steps == LAZY_STEPS) {
             t->steps++;
@@ -1450,7 +1450,7 @@ static void test_forget_all(u64 root) {
     MAILBOX[1] = code + 1; // the function's mov $value, %eax
     MAILBOX[2] = 6;
     u64 rbx = 0;
-    __asm__ volatile("mov $30, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
+    __asm__ volatile("mov $30, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xCF, 0xC1\n" : "=b"(rbx) : : "r13", "r14", "xmm0");
     CHECK(f() == 6);
 }
 
@@ -1566,7 +1566,7 @@ static u8 second_stack[16384] __attribute__((aligned(16)));
 void second_vcpu(void) {
     for (int i = 0; i < 2000; i++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xCF, 0xC1\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1607,7 +1607,7 @@ static void test_second_vcpu(u64 root) {
     second_joined = 1;
     for (u64 turns = 0; !second_done; turns++) {
         u64 rbx = 0;
-        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+        __asm__ volatile("mov $1, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xCF, 0xC1\n"
                          : "=b"(rbx)
                          :
                          : "r13", "r14", "xmm0");
@@ -1827,12 +1827,12 @@ static void test_mmx(void) {
     u64 value = 0x1122334455667788ULL, out = 0, after = 0;
     // Action 9 checks and swaps what TCG would see: mm3 holds value, MMX has entered; it hands back ~value.
     __asm__ volatile(
-        "movq %1, %%mm3\n mov $9, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n movq %%mm3, %0\n"
+        "movq %1, %%mm3\n mov $9, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xCF, 0xC1\n movq %%mm3, %0\n"
         : "=r"(out)
         : "r"(value)
         : "r13", "r14", "xmm0", "memory");
     CHECK(out == ~value);
-    __asm__ volatile("emms\n mov $10, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0x41, 0xC1\n"
+    __asm__ volatile("emms\n mov $10, %%r13\n mov $5, %%r14\n .byte 0x66, 0x0F, 0x38, 0xCF, 0xC1\n"
                      :
                      :
                      : "r13", "r14", "xmm0", "memory");
@@ -2110,7 +2110,7 @@ static void test_x87(void) {
     // At a fallback TCG gets all of it. Action 13 checks the stack as this leaves it, and writes ST0 and the status
     // word for the way back.
     __asm__ volatile("fninit\n fldcw (%0)\n fld1\n fldpi\n" : : "r"((const u16[1]){0xB7F}) : "memory");
-    __asm__ volatile("mov $13, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xFF\n fxsave64 (%0)"
+    __asm__ volatile("mov $13, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xF0\n fxsave64 (%0)"
                      :
                      : "r"(area)
                      : "r13", "r14", "memory");

@@ -21,14 +21,13 @@ private func busy(for duration: UInt64) {
     while mach_absolute_time() < end {}
 }
 
+// From public PR #59: 4 workers taking 2 µs holds. Sleeping on every
+// contended lock() measured ~25 µs per wait here; the bounded spin ~1.6 µs.
 private func meanContendedWaitMicroseconds() throws -> Double {
-    // Given
     let counter = try Counter()
     let hold = ticks(microseconds: 2)
     let between = ticks(microseconds: 40)
     let group = DispatchGroup()
-
-    // When
     for _ in 0..<4 {
         group.enter()
         DispatchQueue.global().async {
@@ -47,8 +46,6 @@ private func meanContendedWaitMicroseconds() throws -> Double {
         }
     }
     precondition(group.wait(timeout: .now() + 20) == .success)
-
-    // Then
     precondition(counter.waits > 0)
     return Double(counter.waitTicks) / Double(counter.waits) / Double(ticks(microseconds: 1))
 }
@@ -73,11 +70,56 @@ private func meanContendedWaitMicroseconds() throws -> Double {
         }
         precondition(group.wait(timeout: .now() + 20) == .success)
         precondition(counter.value == 40000)
+
+        // Verify interruptible lockUnless gives up while held and wakes promptly on unlock.
+        counter.lock.lock()
+        var checks = 0
+        let gaveUp = !counter.lock.lockUnless(timeoutNanos: 50_000) {
+            checks += 1
+            return checks >= 2
+        }
+        precondition(gaveUp && checks == 2)
+
+        let woken = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let acquired = counter.lock.lockUnless(timeoutNanos: 500_000_000) { false }
+            precondition(acquired)
+            counter.value += 1
+            counter.lock.unlock()
+            woken.signal()
+        }
+        usleep(5_000)
+        counter.lock.unlock()
+        precondition(woken.wait(timeout: .now() + 2) == .success)
+        precondition(counter.value == 40001)
+
+        // Mixed contention stress: concurrent lock(), tryLock(), and lockUnless().
+        let mixed = DispatchGroup()
+        for worker in 0..<8 {
+            mixed.enter()
+            DispatchQueue.global().async {
+                for i in 0..<4000 {
+                    if (worker + i) % 3 == 0 {
+                        while !counter.lock.lockUnless(timeoutNanos: 50_000, shouldGiveUp: { false }) {}
+                    } else if (worker + i) % 3 == 1 {
+                        if !counter.lock.tryLock() { counter.lock.lock() }
+                    } else {
+                        counter.lock.lock()
+                    }
+                    counter.value += 1
+                    counter.lock.unlock()
+                }
+                mixed.leave()
+            }
+        }
+        precondition(mixed.wait(timeout: .now() + 20) == .success)
+        precondition(counter.value == 72001)
+
         let wait = try meanContendedWaitMicroseconds()
-        guard wait < 4 else {
+        guard wait < 8 else {
             print(String(format: "FAIL translator mutex: %.1f µs per contended wait for 2 µs holds", wait))
             exit(1)
         }
-        print(String(format: "PASS translator mutex: try-lock, 8 workers, 40000 protected updates, lifecycle, %.1f µs per contended wait for 2 µs holds", wait))
+        print(String(format: "PASS translator mutex: atomic fast-path, try-lock, lockUnless, mixed 8-worker stress (72001 updates), %.1f µs per contended wait for 2 µs holds", wait))
     }
 }

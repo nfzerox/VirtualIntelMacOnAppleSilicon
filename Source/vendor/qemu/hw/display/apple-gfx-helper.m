@@ -1,15 +1,18 @@
-/* Local Intel PVG helper bringup. SPDX-License-Identifier: GPL-2.0-or-later */
+/* Local Intel PVG helper bringup. SPDX-License-Identifier: MIT */
 /* Build standalone for x86_64; do not link system PVG (load donor explicitly). */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <servers/bootstrap.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -18,16 +21,117 @@
 #include "apple-gfx-app-wire.h"
 #include "apple-gfx-oop-timing.h"
 #include "apple-gfx-packed422.h"
+#if defined(__arm64__)
+#include "apple-gfx-arm64-bridge.h"
+#endif
+
+/* Wire-compatible with Source/PassthroughOpenGL/display-surface-message.h. */
+#define HELPER_SURFACE_MSG_ID 0x56494d53u
+#define HELPER_SURFACE_SLOTS 3
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t surface;
+    uint64_t generation, ticket;
+    uint32_t slot, width, height, version;
+} HelperSurfaceFrameMsg;
+typedef struct {
+    mach_msg_header_t header;
+    uint64_t generation, ticket;
+    uint32_t slot, status;
+} HelperSurfaceReleaseMsg;
+typedef struct {
+    IOSurfaceRef surface;
+    id<MTLTexture> texture;
+    uint32_t width, height;
+    mach_port_t reply_port;
+    dispatch_source_t reply_source;
+    BOOL in_flight;
+} HelperSurfaceSlot;
+typedef struct {
+    mach_port_t service_port;
+    uint64_t generation;
+    uint64_t ticket;
+    HelperSurfaceSlot slots[HELPER_SURFACE_SLOTS];
+} HelperSurfaceRing;
+
+static kern_return_t helper_surface_send(mach_port_t destination, mach_port_t reply,
+                                         IOSurfaceRef surface, uint64_t generation,
+                                         uint64_t ticket, uint32_t slot,
+                                         uint32_t width, uint32_t height,
+                                         mach_msg_timeout_t timeout)
+{
+    HelperSurfaceFrameMsg m;
+    memset(&m, 0, sizeof(m));
+    mach_port_t capability = IOSurfaceCreateMachPort(surface);
+    if (!capability) { return KERN_INVALID_ARGUMENT; }
+    m.header.msgh_bits = MACH_MSGH_BITS_COMPLEX |
+        MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+    m.header.msgh_size = sizeof(m);
+    m.header.msgh_remote_port = destination;
+    m.header.msgh_local_port = reply;
+    m.header.msgh_id = HELPER_SURFACE_MSG_ID;
+    m.body.msgh_descriptor_count = 1;
+    m.surface.name = capability;
+    m.surface.disposition = MACH_MSG_TYPE_COPY_SEND;
+    m.surface.type = MACH_MSG_PORT_DESCRIPTOR;
+    m.generation = generation;
+    m.ticket = ticket;
+    m.slot = slot;
+    m.width = width;
+    m.height = height;
+    m.version = 1;
+    kern_return_t kr = mach_msg(&m.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                                sizeof(m), 0, MACH_PORT_NULL, timeout, MACH_PORT_NULL);
+    mach_port_deallocate(mach_task_self(), capability);
+    return kr;
+}
+
+static BOOL helper_surface_ensure_slot(HelperSurfaceSlot *slot, id<MTLDevice> device,
+                                       MTLTextureUsage usage, uint32_t width, uint32_t height)
+{
+    if (slot->surface && slot->texture && slot->width == width && slot->height == height) {
+        return YES;
+    }
+    [slot->texture release]; slot->texture = nil;
+    if (slot->surface) { CFRelease(slot->surface); slot->surface = NULL; }
+    slot->width = 0; slot->height = 0;
+    size_t bpr = ((size_t)width * 4 + 63) & ~(size_t)63;
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(width),
+        (id)kIOSurfaceHeight: @(height),
+        (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @(bpr),
+        (id)kIOSurfaceAllocSize: @(bpr * height),
+        (id)kIOSurfacePixelFormat: @(0x42475241u), /* 'BGRA' */
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((CFDictionaryRef)props);
+    if (!surf) { return NO; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:width height:height mipmapped:NO];
+    td.usage = usage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td iosurface:surf plane:0];
+    if (!tex) { CFRelease(surf); return NO; }
+    slot->surface = surf;
+    slot->texture = tex;
+    slot->width = width;
+    slot->height = height;
+    return YES;
+}
 void apple_gfx_legacy_shadow_install(void);
 typedef struct {
     AppleGFXOOPRAMWire wire;
     uint8_t *host;
 } HelperRAM;
+#if !defined(__arm64__)
 struct PGTask_s {
     mach_vm_address_t address;
     uint64_t length;
     pthread_mutex_t lock;
 };
+#endif
 static void *helper_resolve(HelperRAM *ram, uint32_t count,
                             uint64_t address, uint64_t length)
 {
@@ -41,6 +145,7 @@ static void *helper_resolve(HelperRAM *ram, uint32_t count,
     }
     return NULL;
 }
+#if !defined(__arm64__)
 static PGTask_t *helper_task_create(uint64_t length, void **base)
 {
     *base = NULL;
@@ -92,6 +197,7 @@ static bool helper_task_map(PGTask_t *task, uint64_t offset, bool read_only,
     pthread_mutex_unlock(&task->lock);
     return true;
 }
+#endif
 /* Optional app presentation endpoint. The app creates a private directory and
  * listener before launching QEMU. Fail closed if explicitly requested. */
 static int helper_app_connect(int frame_fd)
@@ -164,6 +270,20 @@ static int helper_main(int argc, char **argv)
         VIMInstallPacked422Backing();
         if (!getenv("PVG_LEGACY_SHADOW")) setenv("PVG_LEGACY_SHADOW", "1", 1);
         if (!getenv("PVG_SHADOW_PRIVATE_PAGING")) setenv("PVG_SHADOW_PRIVATE_PAGING", "1", 1);
+#if defined(__arm64__)
+        if (!getenv("PVG_SHADOW_TEXTURE_PAGING")) setenv("PVG_SHADOW_TEXTURE_PAGING", "1", 1);
+        id<MTLDevice> mtl_device = MTLCreateSystemDefaultDevice();
+        AppleGFXArm64RAMRegion *arm_ram = calloc(hello.count, sizeof(*arm_ram));
+        if (!arm_ram) { return 2; }
+        for (uint32_t i = 0; i < hello.count; i++) {
+            arm_ram[i].guest = ram[i].wire.guest;
+            arm_ram[i].length = ram[i].wire.length;
+            arm_ram[i].host = ram[i].host;
+        }
+        apple_gfx_arm64_register_ram(hello.count, arm_ram, mtl_device);
+        free(arm_ram);
+        apple_gfx_arm64_bridge_install();
+#endif
         /* Install after donor classes exist and before any PVG resources. */
         apple_gfx_legacy_shadow_install();
         id<PGDevice> (*create)(PGDeviceDescriptor *) =
@@ -181,6 +301,21 @@ static int helper_main(int argc, char **argv)
             if (!source) { return false; }
             memcpy(out, source, size); return true;
         };
+#if defined(__arm64__)
+        desc.createTask = ^PGTask_t *(uint64_t length, void **base) {
+            return apple_gfx_arm64_task_create(length, base);
+        };
+        desc.destroyTask = ^(PGTask_t *task) {
+            apple_gfx_arm64_task_destroy(task);
+        };
+        desc.mapMemory = ^bool(PGTask_t *task, uint32_t count, uint64_t off,
+                              bool ro, PGPhysicalMemoryRange_t *ranges) {
+            return apple_gfx_arm64_task_map(task, off, ro, ranges, count);
+        };
+        desc.unmapMemory = ^bool(PGTask_t *task, uint64_t off, uint64_t len) {
+            return apple_gfx_arm64_task_unmap(task, off, len);
+        };
+#else
         desc.createTask = ^PGTask_t *(uint64_t length, void **base) {
             return helper_task_create(length, base);
         };
@@ -204,6 +339,7 @@ static int helper_main(int argc, char **argv)
             pthread_mutex_unlock(&task->lock);
             return kr == KERN_SUCCESS;
         };
+#endif
         dispatch_queue_t output = dispatch_queue_create("pvg.helper.output", DISPATCH_QUEUE_SERIAL);
         dispatch_suspend(output); /* Readiness header must precede all events. */
         desc.raiseInterrupt = ^(uint32_t vector) {
@@ -237,6 +373,9 @@ static int helper_main(int argc, char **argv)
         __block BOOL power_sleeping = NO;
         __block BOOL frame_busy = NO;
         __block BOOL frame_dirty = NO;
+        HelperSurfaceRing *surface_ring = (HelperSurfaceRing *)calloc(1, sizeof(HelperSurfaceRing));
+        surface_ring->generation = 1;
+        BOOL disable_iosurface = getenv("PVG_OOP_DISABLE_IOSURFACE") != NULL;
         BOOL timing = getenv("PVG_OOP_TIMING") != NULL;
         __block AppleGFXOOPTiming render_time = {}, ack_time = {};
         __block uint64_t frame_sent = 0;
@@ -254,6 +393,14 @@ static int helper_main(int argc, char **argv)
         CGSize host_mm = CGDisplayScreenSize(host_display);
         size_t host_pixels = host_mode ? CGDisplayModeGetPixelWidth(host_mode) : 0;
         size_t host_points = host_mode ? CGDisplayModeGetWidth(host_mode) : 0;
+        double host_hz = host_mode ? CGDisplayModeGetRefreshRate(host_mode) : 0.0;
+        const char *refresh_env = getenv("PVG_OOP_REFRESH_RATE");
+        if (refresh_env && *refresh_env) {
+            long parsed = strtol(refresh_env, NULL, 10);
+            if (parsed >= 30 && parsed <= 240) { host_hz = (double)parsed; }
+        }
+        uint16_t refresh_hz = (host_hz >= 60.0 && host_hz <= 120.0) ? (uint16_t)llround(host_hz)
+                            : (host_hz > 120.0 ? 120 : 60);
         if (host_points && host_pixels > host_points) {
             frame_width = 2560; frame_height = 1600;
         }
@@ -288,6 +435,7 @@ static int helper_main(int argc, char **argv)
             if (size.x < 320 || size.y < 200 ||
                 size.x > APPLE_GFX_OOP_MAX_DIMENSION || size.y > APPLE_GFX_OOP_MAX_DIMENSION) { return; }
             frame_width = size.x; frame_height = size.y;
+            surface_ring->generation++;
             /* Existing submitted commands retain their old texture. Shared
              * buffer writes remain barred by frame_busy until consumer ACK. */
             [texture release]; texture = nil;
@@ -382,8 +530,48 @@ static int helper_main(int argc, char **argv)
         }
         display_desc.newFrameEventHandler = ^{
             display_power(NO, NO);
-            if (frame_busy) { frame_dirty = YES; return; }
             if (!display) { return; }
+            if (surface_ring->service_port != MACH_PORT_NULL) {
+                int chosen = -1;
+                for (int i = 0; i < HELPER_SURFACE_SLOTS; i++) {
+                    if (!surface_ring->slots[i].in_flight) { chosen = i; break; }
+                }
+                if (chosen < 0) { frame_dirty = YES; return; }
+                uint32_t width = frame_width, height = frame_height;
+                HelperSurfaceSlot *slot = &surface_ring->slots[chosen];
+                if (!helper_surface_ensure_slot(slot, desc.device, display.minimumTextureUsage, width, height)) {
+                    return;
+                }
+                uint64_t started = timing ? apple_gfx_oop_now() : 0;
+#if defined(__arm64__)
+                apple_gfx_arm64_sync_efi_framebuffers();
+#endif
+                id<MTLCommandBuffer> command = [metal_queue commandBuffer];
+                if (![display encodeCurrentFrameToCommandBuffer:command texture:slot->texture
+                      region:MTLRegionMake2D(0, 0, width, height)]) {
+                    return;
+                }
+                slot->in_flight = YES;
+                uint64_t gen = surface_ring->generation;
+                uint64_t ticket = ++surface_ring->ticket;
+                uint32_t slot_idx = (uint32_t)chosen;
+                [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                    if (completed.status != MTLCommandBufferStatusCompleted) { _exit(39); }
+                    dispatch_async(frames, ^{
+                        if (timing) { apple_gfx_oop_timing(&render_time, "helper-iosurface-render", started); }
+                        if (surface_ring->service_port == MACH_PORT_NULL ||
+                            helper_surface_send(surface_ring->service_port, slot->reply_port,
+                                                slot->surface, gen, ticket, slot_idx,
+                                                width, height, 1000) != KERN_SUCCESS) {
+                            slot->in_flight = NO;
+                            if (frame_dirty) { frame_dirty = NO; display_desc.newFrameEventHandler(); }
+                        }
+                    });
+                }];
+                [command commit];
+                return;
+            }
+            if (frame_busy) { frame_dirty = YES; return; }
             if (!texture) {
                 MTLTextureDescriptor *td = [MTLTextureDescriptor
                     texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -397,6 +585,9 @@ static int helper_main(int argc, char **argv)
             uint32_t frame_power_epoch = power_epoch;
             size_t stride = ((size_t)width * 4 + 255) & ~(size_t)255;
             uint64_t started = timing ? apple_gfx_oop_now() : 0;
+#if defined(__arm64__)
+            apple_gfx_arm64_sync_efi_framebuffers();
+#endif
             id<MTLCommandBuffer> command = [metal_queue commandBuffer];
             if (![display encodeCurrentFrameToCommandBuffer:command texture:texture
                   region:MTLRegionMake2D(0, 0, width, height)]) {
@@ -440,7 +631,7 @@ static int helper_main(int argc, char **argv)
         display = [device newDisplayWithDescriptor:display_desc port:0 serialNum:1];
         PGDisplayCoord_t resolution = {frame_width, frame_height};
         PGDisplayMode *mode = [[NSClassFromString(@"PGDisplayMode") alloc]
-            initWithSizeInPixels:resolution refreshRateInHz:60];
+            initWithSizeInPixels:resolution refreshRateInHz:refresh_hz];
         display.modeList = @[mode];
         AppleGFXOOPReady ready = {APPLE_GFX_OOP_MAGIC, device ? 0 : 1, desc.mmioLength};
         if (!apple_gfx_oop_io(channel, &ready, sizeof(ready), true)) { return 7; }
@@ -478,10 +669,61 @@ static int helper_main(int argc, char **argv)
                         dispatch_async(frames, ^{
                             PGDisplayCoord_t size = {message.width, message.height};
                             PGDisplayMode *new_mode = [[NSClassFromString(@"PGDisplayMode") alloc]
-                                initWithSizeInPixels:size refreshRateInHz:60];
+                                initWithSizeInPixels:size refreshRateInHz:refresh_hz];
                             display.modeList = @[new_mode];
                             [new_mode release];
                         });
+                    } else if (message.operation == APPLE_GFX_APP_SURFACE_SERVICE && !message.sequence &&
+                               message.width >= 1 && message.width <= 255 && !message.height) {
+                        char service_name[256] = {0};
+                        if (!apple_gfx_oop_io(app_channel, service_name, message.width, false)) { _exit(50); }
+                        service_name[message.width] = '\0';
+                        if (!disable_iosurface) {
+                            mach_port_t service_port = MACH_PORT_NULL;
+                            if (bootstrap_look_up(bootstrap_port, service_name, &service_port) == KERN_SUCCESS &&
+                                service_port != MACH_PORT_NULL) {
+                                dispatch_async(frames, ^{
+                                    if (surface_ring->service_port != MACH_PORT_NULL) {
+                                        mach_port_deallocate(mach_task_self(), service_port);
+                                        return;
+                                    }
+                                    BOOL ports_ok = YES;
+                                    for (int i = 0; i < HELPER_SURFACE_SLOTS; i++) {
+                                        mach_port_t rp = MACH_PORT_NULL;
+                                        if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &rp) != KERN_SUCCESS) {
+                                            ports_ok = NO; break;
+                                        }
+                                        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_RECV, rp, 0, frames);
+                                        if (!src) {
+                                            mach_port_destroy(mach_task_self(), rp);
+                                            ports_ok = NO; break;
+                                        }
+                                        HelperSurfaceSlot *slot = &surface_ring->slots[i];
+                                        slot->reply_port = rp;
+                                        slot->reply_source = src;
+                                        dispatch_source_set_event_handler(src, ^{
+                                            struct { HelperSurfaceReleaseMsg m; mach_msg_max_trailer_t t; } pkt;
+                                            while (mach_msg(&pkt.m.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                                                            0, sizeof(pkt), rp, 0, MACH_PORT_NULL) == KERN_SUCCESS) {
+                                                mach_msg_destroy(&pkt.m.header);
+                                            }
+                                            slot->in_flight = NO;
+                                            if (frame_dirty) {
+                                                frame_dirty = NO;
+                                                display_desc.newFrameEventHandler();
+                                            }
+                                        });
+                                        dispatch_resume(src);
+                                    }
+                                    if (!ports_ok) {
+                                        mach_port_deallocate(mach_task_self(), service_port);
+                                        return;
+                                    }
+                                    surface_ring->service_port = service_port;
+                                    if (display) { display_desc.newFrameEventHandler(); }
+                                });
+                            }
+                        }
                     } else { _exit(48); }
                 }
                 _exit(50);
@@ -514,7 +756,7 @@ static int helper_main(int argc, char **argv)
                     PGDisplayCoord_t size = {request.offset, request.value};
                     dispatch_async(frames, ^{
                         PGDisplayMode *mode = [[NSClassFromString(@"PGDisplayMode") alloc]
-                            initWithSizeInPixels:size refreshRateInHz:60];
+                            initWithSizeInPixels:size refreshRateInHz:refresh_hz];
                         display.modeList = @[mode];
                         [mode release];
                     });

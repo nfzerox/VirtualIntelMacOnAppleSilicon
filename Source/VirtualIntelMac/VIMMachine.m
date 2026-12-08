@@ -10,6 +10,7 @@
 #import "VIMInstallerAssembly.h"
 #import "VIMAutomaticSetup.h"
 #import "VIMOSNaming.h"
+#import "VIMFeatureFlags.h"
 #import "VIMPackagePublication.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -93,7 +94,7 @@ static BOOL SettingsValid(NSDictionary *c) {
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || [c[key] doubleValue] != [c[key] integerValue]))return NO;
     NSInteger cpu=[c[@"CPUCount"] integerValue], memory=[c[@"MemoryMiB"] integerValue];
     if(cpu<1||cpu>64||memory<1024||memory>1048576)return NO;
-    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled"])
+    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"TLSFixEnabled"])
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || ([c[key] doubleValue]!=0 && [c[key] doubleValue]!=1)))return NO;
     for(NSString *key in @[@"SSHPort",@"FileSharingPort"])
         if(c[key] && ([c[key] integerValue]<1024||[c[key] integerValue]>65535))return NO;
@@ -102,6 +103,14 @@ static BOOL SettingsValid(NSDictionary *c) {
     if([c[@"SSHEnabled"] boolValue] && [c[@"FileSharingEnabled"] boolValue] &&
         [c[@"SSHPort"] isEqual:c[@"FileSharingPort"]])return NO;
     if(c[@"Description"]&&(![c[@"Description"] isKindOfClass:NSString.class]||[c[@"Description"] length]>4096))return NO;
+    if(c[@"CustomBootArguments"]) {
+        if(![c[@"CustomBootArguments"] isKindOfClass:NSString.class]||[c[@"CustomBootArguments"] length]>512)return NO;
+        NSString *bootArgs=c[@"CustomBootArguments"];
+        for(NSUInteger i=0;i<bootArgs.length;i++) {
+            unichar ch=[bootArgs characterAtIndex:i];
+            if(ch<0x20||ch>0x7e)return NO;
+        }
+    }
     if(c[@"OpticalMedia"]&&(![c[@"OpticalMedia"] isKindOfClass:NSString.class]||([c[@"OpticalMedia"] length]&&![c[@"OpticalMedia"] isAbsolutePath])))return NO;
     if(c[@"AdditionalMedia"]) {
         if(![c[@"AdditionalMedia"] isKindOfClass:NSArray.class]||[c[@"AdditionalMedia"] count]>=VIMImageSlotCount)return NO;
@@ -111,6 +120,18 @@ static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"MACAddress"]&&(![c[@"MACAddress"] isKindOfClass:NSString.class]||([c[@"MACAddress"] length]&&!VIMNetworkMACAddressIsValid(c[@"MACAddress"]))))return NO;
     if(c[@"DisplayMode"]&&![@[@"retina",@"scaled",@"space"] containsObject:c[@"DisplayMode"]])return NO;
     if(c[@"DisplayScalingFilter"]&&![@[@"linear",@"nearest"] containsObject:c[@"DisplayScalingFilter"]])return NO;
+    if(c[@"DisplayColorSpace"]&&![@[@"auto",@"p3",@"hdr",@"srgb"] containsObject:c[@"DisplayColorSpace"]])return NO;
+    if(c[@"DisplayAutoResize"]&&(![c[@"DisplayAutoResize"] isKindOfClass:NSNumber.class]||([c[@"DisplayAutoResize"] doubleValue]!=0&&[c[@"DisplayAutoResize"] doubleValue]!=1)))return NO;
+    if(c[@"TrackpadGesturesEnabled"]&&(![c[@"TrackpadGesturesEnabled"] isKindOfClass:NSNumber.class]||([c[@"TrackpadGesturesEnabled"] doubleValue]!=0&&[c[@"TrackpadGesturesEnabled"] doubleValue]!=1)))return NO;
+    if(c[@"DisplayCount"]&&(![c[@"DisplayCount"] isKindOfClass:NSNumber.class]||[c[@"DisplayCount"] integerValue]<1||[c[@"DisplayCount"] integerValue]>2))return NO;
+    if(c[@"SharedFolders"]) {
+        if(![c[@"SharedFolders"] isKindOfClass:NSArray.class]||[c[@"SharedFolders"] count]>32)return NO;
+        for(id item in c[@"SharedFolders"]) {
+            if(![item isKindOfClass:NSDictionary.class])return NO;
+            if(![item[@"Name"] isKindOfClass:NSString.class]||![item[@"Name"] length]||[item[@"Name"] length]>128)return NO;
+            if(![item[@"Path"] isKindOfClass:NSString.class]||![item[@"Path"] isAbsolutePath])return NO;
+        }
+    }
     for(NSString *key in @[@"AudioOutputDevice",@"AudioInputDevice",@"CameraDevice"])
         if(c[key]&&(![c[key] isKindOfClass:NSString.class]||[c[key] length]>1024))return NO;
     if(c[@"CameraChimesEnabled"]&&![c[@"CameraChimesEnabled"] isKindOfClass:NSNumber.class])return NO;
@@ -121,7 +142,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"CameraDevice",@"CameraMode",@"CameraChimesEnabled",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"MouseRegionAccommodation",@"InputReleaseShortcut"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DisplayColorSpace",@"DisplayAutoResize",@"DisplayCount",@"TrackpadGesturesEnabled",@"SharedFolders",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"TLSFixEnabled",@"CPUBackend",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"CustomBootArguments"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -259,6 +280,7 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     id choice=self.configuration[@"PassthroughOpenGLEnabled"]?:self.configuration[@"LegacyDirectGLBridge"];
     return choice?[choice boolValue]:[self.guest isEqual:@"mojave"];
 }
+- (BOOL)tlsFixEnabled { return VIMTLSFixEnabled(self.editableConfiguration); }
 - (BOOL)openGLResearchGuest { return self.preMetalGuest&&OpenGLResearchEnabled(); }
 - (uint64_t)diskCapacityBytes {
     if(self.cachedDiskCapacity)return self.cachedDiskCapacity.unsignedLongLongValue;
@@ -648,10 +670,10 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if(profile[@"AutomaticLogin"]) [allowed addObject:@"AutomaticLogin"];
     // Development test installs only.
     if(profile[@"ScreenSaverDisabled"]){
-        if(![profile[@"ScreenSaverDisabled"] isEqual:@YES])return Fail(error,@"Automatic setup contains an unsupported option.");
+        if(![profile[@"ScreenSaverDisabled"] isEqual:@YES])return Fail(error,VIMLocalized(@"ui.automatic-setup-contains-an-unsupported-option", @"Automatic setup contains an unsupported option."));
         [allowed addObject:@"ScreenSaverDisabled"];
     }
-    if(![allowed isEqual:[NSSet setWithArray:profile.allKeys]])return Fail(error,@"Automatic setup contains an unsupported option.");
+    if(![allowed isEqual:[NSSet setWithArray:profile.allKeys]])return Fail(error,VIMLocalized(@"ui.automatic-setup-contains-an-unsupported-option", @"Automatic setup contains an unsupported option."));
     if(![VIMAutomaticSetup validateUsername:profile[@"Username"] error:error]||
        ![profile[@"CredentialIdentifier"] isKindOfClass:NSString.class]||![[NSUUID alloc] initWithUUIDString:profile[@"CredentialIdentifier"]])
         return Fail(error,VIMLocalized(@"ui.check-the-virtual-mac-s-account-and-setup-credential", @"Check the virtual Mac’s account and setup credential."));
@@ -965,7 +987,7 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
            ![receipt[@"MachineIdentifier"] isEqual:fresh.configuration[@"Identifier"]])return Fail(error,VIMLocalized(@"ui.installer-cleanup-is-not-yet-authorized-for-this-mac", @"Installer cleanup is not yet authorized for this Mac."));
         NSDictionary *owner=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"Installation/Ownership.plist"]];
         if(!owner){[fresh retireVerifiedHostInstallDownload];return YES;}
-        if(![owner[@"MachineIdentifier"] isEqual:fresh.configuration[@"Identifier"]])return Fail(error,@"Installer ownership changed. Its files were retained.");
+        if(![owner[@"MachineIdentifier"] isEqual:fresh.configuration[@"Identifier"]])return Fail(error,VIMLocalized(@"ui.installer-ownership-changed-its-files-were-retained", @"Installer ownership changed. Its files were retained."));
         BOOL removed=RemovePreparedMedia(owner[@"Media"],self.URL);
         NSDictionary *profile=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/AutomaticSetup.plist"]];
         if(profile[@"CredentialIdentifier"]&&![VIMAutomaticSetup removePasswordForIdentifier:profile[@"CredentialIdentifier"] error:error])return NO;
@@ -1118,8 +1140,9 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 + (instancetype)createGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
     bootMedia:(NSURL *)bootMedia installer:(NSURL *)installer qemuImage:(NSURL *)qemuImage error:(NSError **)error {
-    if(!Supported(guest)||!NameValid(name)||diskGiB<40||diskGiB>2048||!library.isFileURL) {
-        Fail(error,VIMLocalized(@"ui.choose-a-supported-macos-version-a-name-and-a-disk-size-from", @"Choose a supported macOS version, a name, and a disk size from 40 to 2048 GB."));return nil;
+    NSUInteger minDisk=VIMMinimumDiskGiBForGuest(guest);
+    if(!Supported(guest)||!NameValid(name)||diskGiB<minDisk||diskGiB>2048||!library.isFileURL) {
+        Fail(error,[NSString stringWithFormat:VIMLocalized(@"ui.choose-a-supported-macos-version-a-name-and-a-disk-size-minimum", @"Choose a supported macOS version, a name, and a disk size from %lu to 2048 GB."),(unsigned long)minDisk]);return nil;
     }
     NSFileManager *fm=NSFileManager.defaultManager;
     library=[VIMLibraryLocation machinesURLForLibrary:library];
@@ -1140,8 +1163,9 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     uint64_t free=[space[NSFileSystemFreeSize] unsignedLongLongValue];
     // Installer media is shared in place, not copied into every VM. The disk
     // is sparse: require room for an installed system, not its full capacity.
-    uint64_t diskSize=MIN((uint64_t)diskGiB,24ULL)<<30;
-    if(!imageSize||free<diskSize+(2ULL<<30)) {
+    uint64_t guestBudget=VIMRequiredFreeSpaceGiBForGuest(guest,NO,NO,YES,YES,NO);
+    uint64_t diskSize=MIN((uint64_t)diskGiB,guestBudget)<<30;
+    if(!imageSize||free<diskSize+(1ULL<<30)) {
         Fail(error,VIMLocalized(@"ui.the-library-needs-enough-free-space-for-the-requested-disk", @"The library needs enough free space for the requested disk."));return nil;
     }
     NSString *identifier=NSUUID.UUID.UUIDString;
@@ -1296,5 +1320,29 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
            !Save(publishedReceipt,receiptURL,error)||!PublishPreparedPackage(stage,destination,error))return nil;
         return [self loadURL:destination error:error];
     } @finally {close(fd);}
+}
+- (NSURL *)savedStateURL {
+    return [self.URL URLByAppendingPathComponent:@"State/saved-state.bin"];
+}
+- (NSURL *)savedStateMetadataURL {
+    return [self.URL URLByAppendingPathComponent:@"State/saved-state.plist"];
+}
+- (BOOL)hasSavedState {
+    return VIMSuspendResumeEnabled()&&self.hasSavedStateOnDisk;
+}
+- (BOOL)hasSavedStateOnDisk {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSDictionary *attrs=[fm attributesOfItemAtPath:self.savedStateURL.path error:nil];
+    return attrs && [attrs[NSFileSize] unsignedLongLongValue]>0 &&
+           [fm fileExistsAtPath:self.savedStateMetadataURL.path];
+}
+- (BOOL)discardSavedState:(NSError **)error {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSURL *tmp=[self.URL URLByAppendingPathComponent:@"State/saved-state.bin.tmp"];
+    [fm removeItemAtURL:tmp error:nil];
+    if([fm fileExistsAtPath:self.savedStateURL.path]&&![fm removeItemAtURL:self.savedStateURL error:error])return NO;
+    if([fm fileExistsAtPath:self.savedStateMetadataURL.path]&&![fm removeItemAtURL:self.savedStateMetadataURL error:error])return NO;
+    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
+    return YES;
 }
 @end

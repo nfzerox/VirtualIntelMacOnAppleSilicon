@@ -49,7 +49,7 @@ void tr_init(const TrConfig *config);
 
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.
-TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single);
+TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, bool has_avx, uint64_t rip, bool single);
 
 // Patches an exit stub: site is the guest VA reported in the request, kind the svc number, arm the linked target.
 void tr_link(uint64_t site, int kind, uint64_t arm, int key);
@@ -62,6 +62,7 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why);
 // Invalidates the blocks of one view at one x86 page (its mapping changed). unmoved: the page still maps the same frame.
 // keeper: this view holds the marks of a shared domain. Other views forget the domain's blocks here but do not kill them.
 int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, bool keeper);
+int tr_invalidate_view_va_batch(const uint64_t *vas, const uint64_t *metas, uint32_t count);
 // Empties a view's lookup table, leaving every block alive.
 void tr_view_forget(int view);
 // Forgets a view being reused for another address space: its own blocks and its lookup table.
@@ -116,4 +117,5 @@ typedef struct {
     uint64_t page_rep_enabled; // configuration state, global and repeated; not a counter or per-vCPU value
 } TrStats;
 TrStats tr_stats(void);
+void tr_set_timing(bool on);
 
