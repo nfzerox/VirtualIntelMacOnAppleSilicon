@@ -227,6 +227,7 @@ static volatile int apic_eoi_needed;
 static volatile u64 df_seen, df_resume_rsp;
 static u64 last_vector, last_err, last_cr2, last_rip, last_flags, last_rdi, last_rsi, last_rsp, last_rdx, last_rcx;
 static u32 fault_count;
+static u32 kernel_gp_skip; // nonzero: a #GP in ring 0 is expected, and execution goes on this many bytes later
 enum { M_EXIT_ON_FAULT, M_DEMAND, M_COW, M_RET_ADJ };
 static int fault_mode;
 static u64 current_root, demand_lo, demand_hi;
@@ -283,6 +284,10 @@ void trap_dispatch(Frame *f) {
         __asm__ volatile("swapgs"); // the stub did this on entry, undo for the path below: return_from_user reads gs
         __asm__ volatile("swapgs");
         return_from_user();
+    }
+    if (f->vector == 13 && kernel_gp_skip) {
+        f->rip += kernel_gp_skip;
+        return;
     }
     kprintf("kernel fault vector %d err %x rip %x cr2 %x\n", f->vector, f->err, f->rip, read_cr2());
     kexit(91);
@@ -1040,11 +1045,19 @@ static void test_tsc_aux(void) {
     CHECK(aux == 0x12345678ULL, "rdtscp aux %x", aux);
     CHECK(t1 >= t0, "rdtscp went backwards");
 
+    // Bits 63:32 are reserved: the write takes #GP(0) and changes nothing.
+    u32 faults = fault_count;
+    last_vector = last_err = 0;
+    kernel_gp_skip = 2; // wrmsr is two bytes
     wrmsr(0xC0000103, 0xAABBCCDD87654321ULL);
-    CHECK(rdmsr(0xC0000103) == 0xAABBCCDD87654321ULL, "rdmsr tsc_aux 64b %x", rdmsr(0xC0000103));
+    wrmsr(0xC0000103, 0x100000000ULL);
+    kernel_gp_skip = 0;
+    CHECK(fault_count - faults == 2 && last_vector == 13 && last_err == 0, "wrmsr tsc_aux reserved bits: %d faults, vector %d err %x", fault_count - faults, last_vector, last_err);
+    CHECK(rdmsr(0xC0000103) == 0x12345678ULL, "tsc_aux after a refused write %x", rdmsr(0xC0000103));
+    wrmsr(0xC0000103, 0xFFFFFFFFULL);
     aux = 0xFFFFFFFFFFFFFFFFULL;
     __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
-    CHECK(aux == 0x87654321ULL, "rdtscp aux low32 %x", aux);
+    CHECK(aux == 0xFFFFFFFFULL && fault_count - faults == 2, "rdtscp aux, all 32 bits %x", aux);
 
     wrmsr(0xC0000103, 0);
     kprintf("PASS IA32_TSC_AUX and rdtscp\n");

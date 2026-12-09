@@ -5081,6 +5081,8 @@ static bool wrmsr(u32 m, u64 v) {
             c->kernel_gs_base = v;
             return true;
         case MSR_TSC_AUX:
+            if (v >> 32)
+                return false; // bits 63:32 are reserved: #GP(0), SDM volume 4 table 2-2. QEMU's TCG takes them, so one written there can still come back
             c->tsc_aux = v;
             return true;
         case MSR_SYSENTER_CS:
