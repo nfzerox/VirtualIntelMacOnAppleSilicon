@@ -121,6 +121,17 @@ t("rep_movsb_256", "leaq 0x240(%r15),%rsi\nleaq 0x240(%r13),%rdi\nmovl $256,%ecx
 t("rep_movsq_32", "leaq 0x240(%r15),%rsi\nleaq 0x240(%r13),%rdi\nmovl $32,%ecx\nrep movsq", unroll=1)
 t("rep_stosb_16", "leaq 0x240(%r13),%rdi\nmovl $16,%ecx\nrep stosb", unroll=1)
 t("rep_stosq_32", "leaq 0x240(%r13),%rdi\nmovl $32,%ecx\nrep stosq", unroll=1)
+# Short runs, as older compilers write struct copies and small memsets: the bulk stub takes 32 bytes at a time, and these are what is left.
+for n in (1, 3, 8, 32, 64):
+    t(f"rep_movsb_{n}", f"leaq 0x240(%r15),%rsi\nleaq 0x240(%r13),%rdi\nmovl ${n},%ecx\nrep movsb", unroll=1)
+    t(f"rep_stosb_{n}", f"leaq 0x240(%r13),%rdi\nmovl ${n},%ecx\nrep stosb", unroll=1)
+for suffix in "wlq":
+    for n in (1, 4, 8, 16):
+        if (suffix, n) != ("q", 32):
+            t(f"rep_movs{suffix}_{n}", f"leaq 0x240(%r15),%rsi\nleaq 0x240(%r13),%rdi\nmovl ${n},%ecx\nrep movs{suffix}", unroll=1)
+            t(f"rep_stos{suffix}_{n}", f"leaq 0x240(%r13),%rdi\nmovl ${n},%ecx\nrep stos{suffix}", unroll=1)
+t("rep_movsb_overlap_64", "leaq 0x240(%r13),%rsi\nleaq 0x241(%r13),%rdi\nmovl $64,%ecx\nrep movsb", unroll=1)
+t("rep_movsb_back_16", "std\nleaq 0x24f(%r15),%rsi\nleaq 0x24f(%r13),%rdi\nmovl $16,%ecx\nrep movsb\ncld", unroll=1)
 t("lodsb_stosb", "leaq 0x240(%r15),%rsi\nleaq 0x240(%r13),%rdi\nlodsb\nstosb")
 t("movsb_single", "leaq 0x240(%r15),%rsi\nleaq 0x240(%r13),%rdi\nmovsb")
 t("scasb_single", "leaq 0x200(%r15),%rdi\nscasb")

@@ -3185,6 +3185,10 @@ static void handle_data_abort(bool lower) {
     Walk w = x86_walk(c->cr3, far, access, true);
     mmu_walk_end(false, walk_sample);
     if (!w.ok) {
+        if (in_rep_stub(c->elr)) { // the fault is one element's, and the frame must show the registers there: on with the plain loop, which stops at it
+            c->elr = c->x[R_LR];
+            return;
+        }
         raise_pf(far, w.fault_err, rip_here(c->elr));
         return;
     }

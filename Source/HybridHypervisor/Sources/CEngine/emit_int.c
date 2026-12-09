@@ -1739,6 +1739,9 @@ static void emit_string(const Insn *in) {
     u32 *skip = 0;
     if (in->rep && !tr_no_bulk_rep && (sub == 0 || sub == 2)) {
         // Bulk first: a stub moves whole 32-byte chunks with exact registers between them. The plain loop below does what is left.
+        add_imm(1, 1, 0, S0, 1, (u32)(32 / sz)); // less than a chunk is nothing for the stub: most runs a compiler writes inline are that short
+        u32 *shorter = tr_cc;
+        tbz(1, S0, 63, 0);
         u32 *wraps[2] = {0, 0};
         if (tr_compat) { // the stub's sums are 64 bits wide: a run that would pass 4 GB takes the plain loop, which wraps
             add_reg(1, 0, 0, S0, 7, 1, ls);
@@ -1767,6 +1770,7 @@ static void emit_string(const Insn *in) {
         for (int i = 0; i < 2; i++)
             if (wraps[i])
                 *wraps[i] |= ((u32)(tr_cc - wraps[i]) & 0x7ffff) << 5;
+        *shorter |= ((u32)(tr_cc - shorter) & 0x3fff) << 5;
     }
     if (in->rep) {
         skip = tr_cc;
@@ -1775,6 +1779,7 @@ static void emit_string(const Insn *in) {
     E(0xF9400000u | (u32)(offsetof(EngineCtx, df) / 8) << 10 | CTX << 5 | S4);
     if (ls)
         lsl_imm(1, S4, S4, ls);
+    u32 *element = tr_cc;
     Addr rsi = {.base = 6}, rdi = {.base = 7};
     switch (sub) {
         case 0: // movs
@@ -1809,10 +1814,15 @@ static void emit_string(const Insn *in) {
     }
     if (in->rep) {
         add_imm(1, 1, 0, 1, 1, 1);
-        if (sub == 1 || sub == 4)
+        if (sub == 1 || sub == 4) {
             b_cond(in->rep == 0xF3 ? 0 : 1, (int)(start - tr_cc));
-        else
-            b_rel((int)(start - tr_cc));
+        } else {
+            // Registers are exact after every element, so a fault needs no more than that. An interrupt waits for the instruction's first word,
+            // which is its x86 boundary: back there every 16 elements, so that one is never stepped towards for longer.
+            and_imm_w(S0, 1, 15);
+            cbz(1, 0, S0, (int)(element - tr_cc));
+            cbz(1, 1, 1, (int)(start - tr_cc));
+        }
         *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
     }
 }

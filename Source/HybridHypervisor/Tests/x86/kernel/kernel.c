@@ -163,7 +163,7 @@ static struct {
 
 extern char isr0[], isr3[], isr6[], isr8[], isr13[], isr14[], isr32[], isr33[], isr128[], syscall_entry[];
 extern char user_blob[], user_blob_end[], u_syscalls[], u_touch[], u_touch_write[], u_spin[], u_cli[], u_ud2[], u_div0[], u_int3[], u_noncanon[],
-    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
+    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_rep_movsb_fault[], u_rep_movsb_back_fault[], u_rep_stosl_fault[], u_rep_movsw_fault[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
 extern u64 enter_user(u64 rip, u64 rsp, u64 rflags);
 extern __attribute__((noreturn)) void return_from_user(void);
 
@@ -220,7 +220,7 @@ typedef struct {
 static volatile u64 ticks;
 static volatile int apic_eoi_needed;
 static volatile u64 df_seen, df_resume_rsp;
-static u64 last_vector, last_err, last_cr2, last_rip, last_flags, last_rdi, last_rsp, last_rdx, last_rcx;
+static u64 last_vector, last_err, last_cr2, last_rip, last_flags, last_rdi, last_rsi, last_rsp, last_rdx, last_rcx;
 static u32 fault_count;
 enum { M_EXIT_ON_FAULT, M_DEMAND, M_COW, M_RET_ADJ };
 static int fault_mode;
@@ -247,6 +247,7 @@ void trap_dispatch(Frame *f) {
     last_rip = f->rip;
     last_flags = f->rflags;
     last_rdi = f->rdi;
+    last_rsi = f->rsi;
     last_rsp = f->rsp;
     last_rdx = f->rdx;
     last_rcx = f->rcx;
@@ -468,6 +469,41 @@ static void test_precise(void) {
     // The same load: rax must stay, CR2 the second page.
     r = run_user(u_load_cross, UDATA + 0x200000 + 4092, 0);
     CHECK(r == 0x10E && last_cr2 == UDATA + 0x201000 && !(last_err & 2), "crossing load status %x cr2 %x err %x", r, last_cr2, last_err);
+    // String runs that stop at a page with nothing mapped either side: the frame must name the faulting element, in both directions, whether
+    // the element loop took the whole run or the bulk stub took 32 bytes first. A source byte at offset o holds o * 7 + 1.
+    u64 mid = frame_alloc(), page = UDATA + 0x301000, from = page + 0x800;
+    u8 *held = (u8 *)phys(mid);
+    for (u64 i = 0; i < 4096; i++)
+        held[i] = (u8)(i * 7 + 1);
+    map4k(current_root, page, mid, P | W | U | NX);
+    *pte_slot(current_root, page - 4096, true) = 0;
+    *pte_slot(current_root, page + 4096, true) = 0;
+    invlpg(page - 4096);
+    invlpg(page + 4096);
+    static const struct { u64 count, fit; } runs[] = {{12, 5}, {16, 15}, {17, 16}, {44, 37}, {44, 20}, {3, 0}};
+    for (unsigned i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        u64 n = runs[i].count, fit = runs[i].fit, bad = 0;
+        r = run_user3(u_rep_movsb_fault, page + 4096 - fit, from, n);
+        for (u64 k = 0; k < fit; k++)
+            bad += held[4096 - fit + k] != (u8)((0x800 + k) * 7 + 1);
+        CHECK(r == 0x10E && last_cr2 == page + 4096 && (last_err & 2) && last_rip == user_rip(u_rep_movsb_fault) + 3 && last_rcx == n - fit &&
+              last_rdi == page + 4096 && last_rsi == from + fit && !bad,
+              "rep movsb %d of %d status %x cr2 %x rcx %x rdi %x rsi %x bad %d", fit, n, r, last_cr2, last_rcx, last_rdi, last_rsi, bad);
+        bad = 0;
+        r = run_user3(u_rep_movsb_back_fault, page + fit - 1, from + n - 1, n);
+        for (u64 k = 0; k < fit; k++)
+            bad += held[k] != (u8)((0x800 + n - fit + k) * 7 + 1);
+        CHECK(r == 0x10E && last_cr2 == page - 1 && (last_err & 2) && (last_flags & 0x400) && last_rip == user_rip(u_rep_movsb_back_fault) + 4 &&
+              last_rcx == n - fit && last_rdi == page - 1 && last_rsi == from + n - 1 - fit && !bad,
+              "rep movsb backward %d of %d status %x cr2 %x rcx %x rdi %x rsi %x bad %d", fit, n, r, last_cr2, last_rcx, last_rdi, last_rsi, bad);
+    }
+    r = run_user3(u_rep_stosl_fault, page + 4096 - 8, 0, 6);
+    CHECK(r == 0x10E && last_cr2 == page + 4096 && last_rcx == 4 && last_rdi == page + 4096 && *(u64 *)(held + 4088) == 0x5a5a5a5a5a5a5a5aULL,
+          "rep stosl status %x cr2 %x rcx %x rdi %x", r, last_cr2, last_rcx, last_rdi);
+    // Two words fit and the third straddles the end of the page: it is the element that faults.
+    r = run_user3(u_rep_movsw_fault, page + 4096 - 5, from, 6);
+    CHECK(r == 0x10E && last_cr2 == page + 4096 && last_rcx == 4 && last_rdi == page + 4096 - 1 && last_rsi == from + 4,
+          "rep movsw status %x cr2 %x rcx %x rdi %x rsi %x", r, last_cr2, last_rcx, last_rdi, last_rsi);
     kprintf("PASS precise frames\n");
 }
 
