@@ -567,6 +567,8 @@ for name, body in {
     "fldcw rc up": ["movw $0xB7F,32(%r15)", "fldcw 32(%r15)", "fld1", "fldpi", "fdivrp", "fldl2t"],
     "fldcw pc single": ["movw $0x07F,32(%r15)", "fldcw 32(%r15)", "fld1", "fldpi", "fdivrp"],
     "fldcw unmasked": ["movw $0x340,32(%r15)", "fldcw 32(%r15)", "fnstsw %ax"],
+    # Rosetta keeps no ES or B, so only the masked end of this compares: hybrid.c checks the word in between.
+    "fldcw masks a raised flag again": ["fld1", "fldz", "fdivrp", "movw $0x340,32(%r15)", "fldcw 32(%r15)", "movw $0x37F,32(%r15)", "fldcw 32(%r15)", "fnstsw 40(%r15)"],
     "fnclex after flags": ["fld1", "fldz", "fdivrp", "fnclex"],
     "fwait": ["fwait"],
     "fstcw fstsw": ["fstcw 32(%r15)", "fstsw 34(%r15)"],

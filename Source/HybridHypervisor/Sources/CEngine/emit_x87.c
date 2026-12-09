@@ -495,16 +495,51 @@ static u32 *fist_inline(const Insn *in, int bits, bool chop, bool pop) {
     return finish(in, true, false, slow, n);
 }
 
+// fnstcw and fnstsw, which only TS and EM stop. Leaves S0 the word, and S3 the state word as the stores expect it.
+static u32 *control_store_inline(bool status) {
+    u32 *slow[1];
+    modes(slow, true);
+    if (status) {
+        lsr_imm(0, S0, S3, 16);
+        ubfx(0, S5, S3, 0, 3);
+        logic_sh(0, 1, 0, S0, S0, S5, 0, 11); // TOP is kept apart from the rest of the status word
+    } else
+        ldst(1, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+    u32 *done=tr_cc; b_rel(0);
+    x87_land(slow[0]);
+    return done;
+}
+
+// fldcw of a word (in S0) that unmasks no flag already raised: the word, with ES and B clear as x87_one leaves
+// them. One that would make a flag pending is the monitor's.
+static void fldcw_inline(const Insn *in) {
+    u32 *slow[2];
+    unsigned n = modes(slow, true);
+    lsr_imm(0, S1, S3, 16);
+    logic_reg(0, 0, 1, S1, S1, S0);
+    ubfx(0, S1, S1, 0, 6);
+    slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+    ldst(0, 2, S0, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+    bfi(0, S3, XZR, 23, 1);
+    bfi(0, S3, XZR, 31, 1);
+    ldst(0, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+    u32 *done=tr_cc; b_rel(0);
+    x87_land(slow[0]); x87_land(slow[1]);
+    call_monitor(in);
+    x87_land(done);
+}
+
 void emit_x87(const Insn *in) {
     if (in->rm_reg) {
-        if (in->sub == 1 && in->opc == 0xFC) { // frndint
-            u32 *done = rndint_inline(in);
-            call_monitor(in);
-            x87_land(done);
-            return;
-        }
+        u32 *done = NULL;
+        if (in->sub == 1 && in->opc == 0xFC) // frndint
+            done = rndint_inline(in);
+        else if (in->sub == 7 && in->opc == 0xE0) // fnstsw ax
+            done = control_store_inline(true);
         call_monitor(in);
-        if (in->sub == 7 && in->opc == 0xE0) // fnstsw ax
+        if (done)
+            x87_land(done);
+        if (in->sub == 7 && in->opc == 0xE0)
             gpr_write(0, 2, false, S0);
         return;
     }
@@ -557,6 +592,10 @@ void emit_x87(const Insn *in) {
         load_inline(in, true, 0);
         return;
     }
+    if(in->sub==1 && reg==5) {
+        fldcw_inline(in);
+        return;
+    }
     if((in->sub==3 && reg==0) || (in->sub==7 && (reg==0 || reg==5))) { // fild m32, m16, m64
         load_inline(in, false, in->sub==3 ? 4 : reg==0 ? 2 : 8);
         return;
@@ -570,6 +609,8 @@ void emit_x87(const Insn *in) {
         fast = fist_inline(in, in->sub==3 ? 32 : 16, reg==1, reg!=2);
     else if((in->sub==5 && reg==1) || (in->sub==7 && reg==7)) // fisttp, fistp m64
         fast = fist_inline(in, 64, reg==1, true);
+    else if((in->sub==1 || in->sub==5) && reg==7) // fnstcw, fnstsw
+        fast = control_store_inline(in->sub==5);
     call_monitor(in);
     if (fast)
         *fast|=(u32)(tr_cc-fast)&0x3FFFFFFu;
