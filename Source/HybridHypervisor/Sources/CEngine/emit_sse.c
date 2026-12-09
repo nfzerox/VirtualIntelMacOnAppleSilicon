@@ -101,10 +101,17 @@ static void ins_elem(int rd, int di, int rn, int si, int bytes) {
 
 // Legacy scalar SSE replaces only the low lane. On hosts without FEAT_AFP
 // (including M1), NEP reads as zero and a scalar ARM result clears upper lanes.
-static void scalar_fp_result(u32 opcode, int dest, int src, int bytes) {
-    RR(opcode, tr_fpcr_merges_scalar ? dest : V_S0, src);
-    if (!tr_fpcr_merges_scalar)
-        ins_elem(dest, 0, V_S0, 0, bytes);
+// With NEP a scalar result written straight to dest waits for dest's old value, so a run of them into one register runs one after another
+// at the full latency of the operation. Into a zeroed scratch register first, as Rosetta does, only the insert waits. In place costs nothing.
+static void scalar_fp_result(u32 opcode, int dest, int src, int bytes, bool src_vec) {
+    if (tr_fpcr_merges_scalar && src_vec && src == dest) {
+        RR(opcode, dest, src);
+        return;
+    }
+    if (tr_fpcr_merges_scalar)
+        E(0x6F00E400u | V_S0); // movi #0
+    RR(opcode, V_S0, src);
+    ins_elem(dest, 0, V_S0, 0, bytes);
 }
 
 static void umov_d(int rd, int rn, int lane) { E(0x4E083C00u | (u32)lane << 20 | rn << 5 | rd); }
@@ -293,6 +300,16 @@ static void shuffle32(int rd, int a, int b, int imm) {
         }
         if (imm == 0xB1) {
             RR(0x4EA00800u, rd, a); // rev64
+            return;
+        }
+        int idx[4] = {i0, i1, i2, i3}, kept = 0;
+        for (int k = 0; k < 4; k++)
+            kept += idx[k] == k;
+        if (rd != a && kept >= 2) { // a copy and an insert per lane that moved, as Rosetta does it: three at most
+            vmov(rd, a);
+            for (int k = 0; k < 4; k++)
+                if (idx[k] != k)
+                    ins_elem(rd, k, a, idx[k], 4);
             return;
         }
     }
@@ -1036,7 +1053,11 @@ static void logic_imm_w(u32 op, int rd, int rn, u32 imm) { // op: 0x12000000 and
 static void emit_recip(int d, int s, bool rsqrt, bool scalar) {
     enum { BODY = V_S0, EXP = V_S1, A = V_S2, B = 27 };
     if (tr_fpcr_merges_scalar && !tr_recip_tables) {
-        RR((scalar ? 0x5EA1D800u : 0x4EA1D800u) | (rsqrt ? 1u << 29 : 0), d, s);
+        u32 op = (scalar ? 0x5EA1D800u : 0x4EA1D800u) | (rsqrt ? 1u << 29 : 0);
+        if (scalar && d != s)
+            scalar_fp_result(op, d, s, 4, true);
+        else
+            RR(op, d, s);
         return;
     }
     int lsb = rsqrt ? 13 : 12;
@@ -1288,7 +1309,7 @@ void emit_sse(const Insn *in, int live) {
                 s = S0;
             }
             bool dbl = pfx == 0xF2;
-            scalar_fp_result((x ? 0x9E220000u : 0x1E220000u) | (dbl ? 1u << 22 : 0), d, s, dbl ? 8 : 4);
+            scalar_fp_result((x ? 0x9E220000u : 0x1E220000u) | (dbl ? 1u << 22 : 0), d, s, dbl ? 8 : 4, false);
             break;
         }
         case 0x2B:
@@ -1372,7 +1393,7 @@ void emit_sse(const Insn *in, int live) {
             if (kind == 4)
                 RR(pfx == 0x66 ? 0x6EE1F800u : 0x6EA1F800u, d, s);
             else
-                scalar_fp_result(kind == 3 ? 0x1E61C000u : 0x1E21C000u, d, s, 1 << kind);
+                scalar_fp_result(kind == 3 ? 0x1E61C000u : 0x1E21C000u, d, s, 1 << kind, true);
             break;
         }
         case 0x52:
@@ -1412,10 +1433,10 @@ void emit_sse(const Insn *in, int live) {
         case 0x5A:
             if (pfx == 0xF3) {
                 int s = src_op(in, 2, false);
-                scalar_fp_result(0x1E22C000u, d, s, 8);
+                scalar_fp_result(0x1E22C000u, d, s, 8, true);
             } else if (pfx == 0xF2) {
                 int s = src_op(in, 3, false);
-                scalar_fp_result(0x1E624000u, d, s, 4);
+                scalar_fp_result(0x1E624000u, d, s, 4, true);
             } else if (pfx == 0) {
                 int s = src_op(in, 3, false);
                 RR(0x0E617800u, d, s); // fcvtl
