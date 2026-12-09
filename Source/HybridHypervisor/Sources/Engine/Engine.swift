@@ -241,6 +241,7 @@ public final class Engine {
         config.inline_shr8 = options.hybrid ? (environment["LC_HVDBT_INLINE_SHR8"] != "0") : (environment["LC_HVDBT_INLINE_SHR8"] == "1")
         config.retain_shared_dead = options.hybrid ? (environment["LC_HVDBT_RETAIN_SHARED_DEAD"] != "0") : (environment["LC_HVDBT_RETAIN_SHARED_DEAD"] == "1")
         config.profile_compile_inputs = environment["LC_HVDBT_PROFILE_COMPILE_INPUTS"] == "1"
+        config.recip_tables = environment["ENGINE_RECIP_TABLES"] == "1"
         config.page_rep = environment["LC_HVDBT_PAGE_REP"] == "1"
         config.no_return_prediction = options.hybrid && environment["LC_HVDBT_NO_RETURN_PREDICTION"] == "1"
         config.all_flags_live = options.hybrid && environment["LC_HVDBT_ALL_FLAGS"] == "1"
@@ -330,6 +331,7 @@ public final class Engine {
             memcpy(priv + Int(sOff), priv + Int(kOffStubsImg), stubCopyBytes)
             sys_icache_invalidate(priv + Int(sOff), stubCopyBytes)
         }
+        memcpy(priv + Int(kOffConst), engine_recip_table_ptr(), 2 * Int(RECIP_ENTRIES) * MemoryLayout<UInt32>.size)
 
         // Static tables for the private slots, 2 MB blocks, shared by every shadow root.
         var next = kOffPT
@@ -373,7 +375,8 @@ public final class Engine {
             case kOffMonText..<kOffMonData: attrs = apEL1RO | uxn  // monitor text: EL1 execute
             case kOffCC..<(kOffCC + kCC0Size), kOffCC2..<(kOffCC2 + kCCSize): attrs = apEL1RW | pxn  // stubs, islands and code: EL0 execute-only
             case kOffCtx..<kOffCtxEnd: attrs = apRW | uxn | pxn
-            case kOffHash..<kOffRStacks, kOffSharedHash..<(kOffSharedHash + kSharedHashBytes): attrs = apRO | uxn | pxn
+            case kOffHash..<kOffRStacks, kOffSharedHash..<(kOffSharedHash + kSharedHashBytes), kOffConst..<(kOffConst + (2 << 20)):
+                attrs = apRO | uxn | pxn
             default: attrs = apEL1RW | uxn | pxn
             }
             if allStubOffsets.contains(where: { off >= $0 && off < $0 + kStubsBytes }) {

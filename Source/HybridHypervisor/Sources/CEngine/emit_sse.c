@@ -1,6 +1,7 @@
 // SSE and SSE2 to NEON. Where supported, FPCR.AH selects alternate FP behavior for min/max and NaNs.
 // MXCSR status lives in FPSR. Unmasked FP exceptions cannot be trapped on this hardware, so the monitor stops on them.
 #include "engine_api.h"
+#include "recip.h"
 #include "tr_internal.h"
 
 // kind: 2 s, 3 d, 4 q
@@ -1018,6 +1019,85 @@ static void emit_mmx(const Insn *in, int live) {
     mmx_enter();
 }
 
+static void movi32(int rd, u32 imm8, int lsl) { E(0x4F000400u | (u32)(lsl / 8) << 13 | (imm8 >> 5) << 16 | (imm8 & 31) << 5 | (u32)rd); } // movi v.4s
+static void logic_imm_w(u32 op, int rd, int rn, u32 imm) { // op: 0x12000000 and, 0x52000000 eor. imm must encode
+    u32 enc;
+    logimm(imm, 0, &enc);
+    E(op | enc | (u32)rn << 5 | (u32)rd);
+}
+
+// rcpps, rsqrtps and their scalar forms as recip.h has them, which is as Rosetta does. With FEAT_AFP that is what frecpe and frsqrte compute
+// under FPCR.AH, raising nothing, and NEP keeps a scalar's other lanes. A host without it, an M1, gets the same from the tables: all integer
+// work, so FPSR is not touched, the mantissa by a load a lane, then the exponent and every special case for all four lanes at once.
+static void emit_recip(int d, int s, bool rsqrt, bool scalar) {
+    enum { BODY = V_S0, EXP = V_S1, A = V_S2, B = 27 };
+    if (tr_fpcr_merges_scalar && !tr_recip_tables) {
+        RR((scalar ? 0x5EA1D800u : 0x4EA1D800u) | (rsqrt ? 1u << 29 : 0), d, s);
+        return;
+    }
+    int lsb = rsqrt ? 13 : 12;
+    movimm(S5, PRIV_VA + OFF_CONST + (rsqrt ? RECIP_ENTRIES * 4 : 0));
+    if (scalar) {
+        RR(0x1E260000u, S0, s); // fmov w, s
+        ubfx(0, S1, S0, lsb, 11);
+        E(0xB8607800u | S1 << 16 | S5 << 5 | S1); // ldr w, [table, index, lsl #2]
+        RR(0x1E270000u, BODY, S1); // fmov s, w
+    } else {
+        for (int half = 0; half < 2; half++) {
+            umov_d(S0, s, half);
+            ubfx(0, S1, S0, lsb, 11);
+            ubfx(1, S2, S0, 32 + lsb, 11);
+            E(0xB8607800u | S1 << 16 | S5 << 5 | S1);
+            E(0xB8607800u | S2 << 16 | S5 << 5 | S2);
+            logic_sh(1, 1, 0, S1, S1, S2, 0, 32);
+            if (half)
+                E(0x4E081C00u | 1u << 20 | S1 << 5 | BODY); // ins v.d[1], x
+            else
+                RR(0x9E670000u, BODY, S1); // fmov d, x
+        }
+    }
+    E(0x4F215400u | (u32)s << 5 | EXP); // shl #1, ushr #24: the exponent
+    E(0x6F280400u | EXP << 5 | EXP);
+    if (rsqrt) {
+        E(0x6F3F2400u | EXP << 5 | A); // urshr #1: 190 - (e + 1) / 2 is (380 - e) / 2
+        movi32(B, 190, 0);
+        RRR(0x6EA08400u, A, B, A);
+    } else {
+        movi32(A, 253, 0);
+        RRR(0x6EA08400u, A, A, EXP); // 253 - e
+    }
+    E(0x4F375400u | A << 5 | A); // shl #23
+    RRR(0x4EA01C00u, BODY, BODY, A);
+    movi32(A, rsqrt ? 254 : 252, 0); // infinity, and for rcp any result too small for a normal number: zero
+    RRR(0x6EA03400u, A, EXP, A); // cmhi
+    RRR(0x4E601C00u, BODY, BODY, A); // bic
+    E(0x4EA09800u | EXP << 5 | A); // cmeq #0. Zero and denormals: infinity, 7f800000 out of the mask
+    RRR(0x4E601C00u, BODY, BODY, A);
+    E(0x4F385400u | A << 5 | B); // shl #24
+    E(0x6F3F0400u | B << 5 | B); // ushr #1
+    RRR(0x4EA01C00u, BODY, BODY, B);
+    movi32(B, 0x80, 24); // the sign
+    RRR(0x4E201C00u, B, B, s);
+    RRR(0x4EA01C00u, BODY, BODY, B);
+    if (rsqrt) { // below zero: the default NaN, ffc00000 out of the mask
+        E(0x4EA0A800u | (u32)s << 5 | B); // cmlt #0
+        RRR(0x4E601C00u, B, B, A); // but not the zeros
+        RRR(0x4E601C00u, BODY, BODY, B);
+        E(0x4F365400u | B << 5 | B); // shl #22
+        RRR(0x4EA01C00u, BODY, BODY, B);
+    }
+    E(0x4F215400u | (u32)s << 5 | A); // a NaN comes back quiet, with its sign and payload
+    movi32(B, 0xff, 24);
+    RRR(0x6EA03400u, A, A, B); // cmhi: above infinity once the sign is shifted out
+    movi32(B, 0x40, 16);
+    RRR(0x4EA01C00u, B, B, s);
+    RRR(0x6EA01C00u, BODY, B, A); // bit
+    if (scalar)
+        ins_elem(d, 0, BODY, 0, 4);
+    else
+        vmov(d, BODY);
+}
+
 void emit_sse(const Insn *in, int live) {
     int opc = in->opc, pfx = in->pfx, d = in->reg;
     if (in->op == OP_SSE && in->sub >= 3) {
@@ -1028,15 +1108,61 @@ void emit_sse(const Insn *in, int live) {
         emit_ssse3(in);
         return;
     }
+    // MXCSR as the monitor's mxcsr_apply and mxcsr_read keep it: control bits in the context, status in FPSR, rounding and the flush bits in FPCR.
+    // Under CR0.TS the first mrs or msr of those here traps as any FP instruction does, which is #NM, and nothing has changed by then.
+    Addr control = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mxcsr)};
     if (in->op == OP_LDMXCSR) {
         ldst(1, 4, S0, addr_prepare(in, 4));
+        // Here: every exception masked and no reserved bit, as nearly every load has it. The rest is the monitor's: #GP, and what an unmasked one means.
+        logic_imm_w(0x52000000u, S1, S0, 0x1F80);
+        logic_imm_w(0x12000000u, S2, S1, 0x1F80);
+        logic_sh(0, 1, 0, S2, S2, S1, 1, 16);
+        u32 *slow = tr_cc;
+        cbz(1, 0, S2, 0);
+        ldst(1, 4, S1, control); // FPCR only when rounding, FZ or DAZ change: writing it costs as much as the rest together
+        logic_reg(0, 2, 0, S1, S1, S0);
+        logic_imm_w(0x12000000u, S2, S1, 0xE000);
+        logic_imm_w(0x12000000u, S1, S1, 0x40);
+        logic_reg(0, 1, 0, S2, S2, S1);
+        u32 *same = tr_cc;
+        cbz(0, 0, S2, 0);
+        movimm(S2, 2 | 4); // AH and NEP, then FIZ from DAZ, FZ, and RMode, whose two bits are RC's the other way round
+        ubfx(0, S1, S0, 6, 1);
+        logic_reg(0, 1, 0, S2, S2, S1);
+        ubfx(0, S1, S0, 15, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 24);
+        ubfx(0, S1, S0, 13, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 23);
+        ubfx(0, S1, S0, 14, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 22);
+        E(0xD51B4400u | S2); // msr fpcr
+        *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
+        lsr_imm(0, S2, S0, 1); // FPSR: ZE, OE, UE and PE one place down, IE where it is, DE in bit 7
+        logic_imm_w(0x12000000u, S2, S2, 0x1E);
+        logic_imm_w(0x12000000u, S1, S0, 1);
+        logic_reg(0, 1, 0, S2, S2, S1);
+        ubfx(0, S1, S0, 1, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 7);
+        E(0xD51B4420u | S2); // msr fpsr
+        logic_imm_w(0x12000000u, S1, S0, 0xFFC0);
+        ldst(0, 4, S1, control);
+        u32 *done = tr_cc;
+        b_rel(0);
+        *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
         svc(SVC_LDMXCSR);
+        *done |= (u32)(tr_cc - done) & 0x3ffffff;
         return;
     }
     if (in->op == OP_STMXCSR) {
         Addr a = addr_prepare(in, 4);
-        // The monitor returns the value in x16: compute the address first, so a fault here is precise.
-        svc(SVC_STMXCSR);
+        E(0xD53B4420u | S0); // mrs fpsr, before the store: #NM comes first, as it did through the monitor
+        ldst(1, 4, S1, control);
+        logic_imm_w(0x12000000u, S2, S0, 0x1F); // IE stays, the four above it go one place up: x + (x & 0x1e)
+        logic_imm_w(0x12000000u, S3, S0, 0x1E);
+        add_reg(0, 0, 0, S2, S2, S3, 0);
+        ubfx(0, S3, S0, 7, 1); // IDC is DE
+        logic_sh(0, 1, 0, S2, S2, S3, 0, 1);
+        logic_reg(0, 1, 0, S0, S1, S2);
         ldst(0, 4, S0, a);
         return;
     }
@@ -1247,27 +1373,11 @@ void emit_sse(const Insn *in, int live) {
         }
         case 0x52:
         case 0x53: {
-            // What TCG computes, Intel's tables being reproduced nowhere here: 1/x and 1/sqrt(x) exact, with the MXCSR flags left as they were.
             if (pfx != 0 && pfx != 0xF3) {
                 svc(SVC_UD);
                 break;
             }
-            bool scalar = pfx == 0xF3;
-            int s = src_op(in, scalar ? 2 : 4, !scalar);
-            E(0xD53B4420u | S0); // mrs x, fpsr
-            E(0x4F03F600u | V_S1); // fmov v.4s, #1.0
-            if (scalar) {
-                if (opc == 0x52)
-                    RR(0x1E21C000u, V_S2, s); // fsqrt s
-                RRR(0x1E201800u, V_S2, V_S1, opc == 0x52 ? V_S2 : s); // fdiv s
-                ins_elem(d, 0, V_S2, 0, 4);
-            } else if (opc == 0x52) {
-                RR(0x6EA1F800u, V_S2, s); // fsqrt .4s
-                RRR(0x6E20FC00u, d, V_S1, V_S2); // fdiv .4s
-            } else {
-                RRR(0x6E20FC00u, d, V_S1, s);
-            }
-            E(0xD51B4420u | S0); // msr fpsr, x
+            emit_recip(d, src_op(in, pfx == 0xF3 ? 2 : 4, pfx != 0xF3), opc == 0x52, pfx == 0xF3);
             break;
         }
         case 0x54:
