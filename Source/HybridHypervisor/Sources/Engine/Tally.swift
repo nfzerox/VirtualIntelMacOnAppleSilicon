@@ -563,7 +563,7 @@ public final class Tally: @unchecked Sendable {
         o +=
             "shared user blocks: \(t.shared_blocks) translated, \(t.shared_found) found by another view, under \(c.shared_dir_count) directories\n"
         o +=
-            "view lookup tables emptied: \(t.hash_refills) as full, \(t.hash_forgets) forgetting a shared directory. Code cache resets: \(t.cache_resets), and of its private part \(t.cache_private_resets)\n"
+            "view lookup tables emptied: \(t.hash_refills) as full, \(t.hash_forgets) forgetting a shared directory. Code cache resets: \(t.cache_resets), and of its private part \(t.cache_private_resets). Block map rebuilds: \(t.map_rebuilds)\n"
         o += "stopped for another vCPU's exclusive section: \(exclusiveStops.pointee)\n"
         o += String(format: "dead blocks reused: %llu. Direct calls between keys given a lookup: %llu\n", t.reused, t.call_tails)
         o += String(format: "this vCPU waited for the translator lock %llu times, %.2f s\n\n", engine.translatorWaits, seconds(engine.translatorWaitTicks))
@@ -578,7 +578,8 @@ public final class Tally: @unchecked Sendable {
             "the shadow pool ran out", "its view was reused", "device memory left the VM"
         ]
         for (i, kind) in kinds.enumerated() {
-            o += String(format: "%12llu %12llu %12llu  ", killed[i], unmoved[i], calls[i]) + kind + "\n"
+            let kk = withUnsafeBytes(of: t.killed_kernel) { $0.bindMemory(to: UInt64.self)[i] }
+            o += String(format: "%12llu %12llu %12llu  ", killed[i], unmoved[i], calls[i]) + kind + " (kernel \(kk))\n"
         }
         o += "\n"
 
@@ -600,6 +601,27 @@ public final class Tally: @unchecked Sendable {
                 format: "%12llu, %8.0f/s  %d\n", count,
                 Double(count) / max(seconds(mach_absolute_time() &- startTicks), 1), n)
         }
+        o += "time in the monitor by SVC_ number, ranked: count, total s, us each\n"
+        let svcTicks = withUnsafeBytes(of: c.prof_svc_ticks) { Array($0.bindMemory(to: UInt64.self)) }
+        var monitorTicks: UInt64 = 0
+        for (n, ticks) in svcTicks.enumerated().sorted(by: { $0.element > $1.element }).prefix(20) where ticks != 0 {
+            let total = seconds(ticks)
+            o += String(format: "%12llu %10.2f %10.2f  %d\n", svc[n], total, total * 1e6 / Double(max(svc[n], 1)), n)
+        }
+        for t in svcTicks { monitorTicks &+= t }
+        let abortTicks = withUnsafeBytes(of: c.prof_abort_ticks) { Array($0.bindMemory(to: UInt64.self)) }
+        let abortN = withUnsafeBytes(of: c.prof_abort_n) { Array($0.bindMemory(to: UInt64.self)) }
+        o += "time in the monitor for data aborts: count, total s, us each, kind\n"
+        for (k, name) in ["page-table store", "shadow fill", "device memory", "other (guest #PF and the rest)"].enumerated() {
+            let total = seconds(abortTicks[k])
+            monitorTicks &+= abortTicks[k]
+            o += String(format: "%12llu %10.2f %10.2f  %@\n", abortN[k], total, total * 1e6 / Double(max(abortN[k], 1)), name)
+        }
+        monitorTicks &+= c.prof_irq_ticks
+        o += String(format: "%12llu %10.2f %10.2f  interrupts\n", c.prof_irq_n, seconds(c.prof_irq_ticks), seconds(c.prof_irq_ticks) * 1e6 / Double(max(c.prof_irq_n, 1)))
+        o += String(format: "monitor total %.2f s\n", seconds(monitorTicks))
+        let fk = withUnsafeBytes(of: c.prof_fill_kind) { Array($0.bindMemory(to: UInt64.self)) }
+        o += "shadow fills by region: user private \(fk[0]), user shared region \(fk[1]), kernel \(fk[2]), user under 4 GB \(fk[3])\n"
         o += "\n"
 
         o += "== other counters ==\n"

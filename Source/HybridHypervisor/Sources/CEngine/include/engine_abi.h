@@ -1,5 +1,7 @@
 // Layout and calling conventions shared by the translator, the EL1 monitor (Monitor/) and the Swift control plane.
 #pragma once
+#define SHARE_NO_KERNEL 2u // in EngineCtx.share_user: kernel views do not share kernel shadow tables
+#define SHARE_FORCE_KERNEL 4u // in EngineCtx.share_user: they do, on any host
 #include <stdint.h>
 #include <stdbool.h>
 #include "note-rescan-profile.h"
@@ -68,6 +70,11 @@ static inline bool engine_shared_user_address(uint64_t rip) {
 #define SHARED_USER_PT_TAG (1ULL << 61)
 static inline bool engine_shared_user_pt_address(uint64_t rip) {
     return rip >= SHARED_USER_BASE && rip < SHARED_USER_END && (rip & ((1ULL << 21) - 1)) < (1ULL << 21) - 4096;
+}
+// A 32-bit (compat) domain carries rip bits 21..31 in bits 51..61, so one for code at or above 2 GB (Lion's
+// and Snow Leopard's 32-bit system libraries) also has bit 61 set: test the 64-bit 2 MB PT kind with this, never the bit alone.
+static inline bool engine_shared_is_user_pt_domain(uint64_t domain) {
+    return (domain & (SHARED_COMPAT_TAG | SHARED_USER_PT_TAG)) == SHARED_USER_PT_TAG;
 }
 static inline uint64_t engine_shared_user_pt_domain(uint64_t rip, uint64_t table) {
     return SHARED_USER_PT_TAG | (((rip - SHARED_USER_BASE) >> 21) << 44) | table;
@@ -336,7 +343,7 @@ typedef struct {
     uint32_t tr_flushed; // the translator reset the code cache; every return stack is stale
     uint64_t shared_dirs[SHARED_USER_DIRS]; // witnessed 64-bit directories or tagged 32-bit table/virtual-slot identities
     uint32_t shared_dir_count;
-    uint32_t share_user; // 0: LC_HVDBT_NO_SHARE, or not hybrid
+    uint32_t share_user; // 0: LC_HVDBT_NO_SHARE, or not hybrid; else 1, | SHARE_NO_KERNEL for LC_HVDBT_NO_KSHARE, | SHARE_FORCE_KERNEL for LC_HVDBT_KSHARE
     uint32_t direct_flush; // device memory left the VM: shadows may still point at it, drop them before running on
     // x87 and MMX state, by physical register. mm holds the significands, and translated code loads and stores them.
     uint64_t mm[8];
@@ -461,6 +468,10 @@ typedef struct {
     // Entry value: ((uint64_t)((epoch << 14) | slot_2mb) << 32) | domain_key.
     uint32_t shared_pt_epoch, shared_pt_pad;
     uint64_t shared_pt_cache[256];
+    // Profile, read by the host: counter ticks spent in mon_sync by SVC number, and by what a data abort turned out to be
+    // (0 a page-table store, 1 a shadow fill, 2 device memory, 3 anything else, such as a #PF for the guest), with counts.
+    uint64_t prof_svc_ticks[128], prof_abort_ticks[4], prof_abort_n[4], prof_irq_ticks, prof_irq_n;
+    uint64_t prof_fill_kind[4]; // shadow fills: 0 user private, 1 user shared region, 2 kernel, 3 user under 4 GB
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.

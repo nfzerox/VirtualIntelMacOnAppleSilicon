@@ -42,6 +42,9 @@
 #include "ui/console.h"
 #include "ui/qemu-pixman.h"
 #include "engine_api.h"
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "compat_segments.h"
 #include "hvdbt-write-span.h"
 #include "vim-video-hc.h"
@@ -1320,6 +1323,18 @@ static void hvdbt_run(CPUState *cs)
 {
     HvCpu *cpu = HV(cs);
     EngineRunResult result;
+#ifdef __APPLE__
+    /*
+     * The vCPUs share one monitor lock. At the default QoS macOS runs some of them on efficiency cores, where a vCPU holding
+     * that lock makes the others wait several times longer: on an M3 with four of each, four vCPUs got less done than one.
+     */
+    static __thread bool qos_set;
+    if (!qos_set) {
+        if (!getenv("LC_HVDBT_NO_QOS")) /* for A/B runs: the default QoS */
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        qos_set = true;
+    }
+#endif
 
     if (!cpu->engine && !(hv.engine ? hvdbt_create_secondary(cs) : hvdbt_create(cs))) {
         hv.dead = true;

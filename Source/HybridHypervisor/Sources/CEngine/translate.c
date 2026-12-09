@@ -140,10 +140,21 @@ static u32 map_find(int view, u64 rip) {
             return e->block;
     }
 }
+// Live and deleted entry counts. Deleted entries only go away on a flush, and
+// a long-running guest that kills millions of blocks (Sequoia's first boot)
+// fills the table with them until every miss probes thousands of slots, so
+// rebuild once live plus deleted passes half the table.
+static u32 map_live, map_dead;
+static void map_rebuild(void);
 static void map_insert(int view, u64 rip, u32 block) {
+    if (map_live + map_dead >= MAP_SIZE / 2 && map_dead >= MAP_SIZE / 8)
+        map_rebuild();
     for (u32 h = map_hash(view, rip);; h = (h + 1) & (MAP_SIZE - 1)) {
         MapEntry *e = &block_map[h];
         if (!e->block || e->block == ~0u) {
+            if (e->block)
+                map_dead--;
+            map_live++;
             e->rip = rip;
             e->view = (u32)view;
             e->block = block;
@@ -158,9 +169,32 @@ static void map_remove(int view, u64 rip) {
             return;
         if (e->block != ~0u && e->rip == rip && e->view == (u32)view) {
             e->block = ~0u;
+            map_live--;
+            map_dead++;
             return;
         }
     }
+}
+static void map_rebuild(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < MAP_SIZE; i++)
+        n += block_map[i].block && block_map[i].block != ~0u;
+    MapEntry *keep = malloc((size_t)(n ? n : 1) * sizeof(MapEntry));
+    n = 0;
+    for (u32 i = 0; i < MAP_SIZE; i++)
+        if (block_map[i].block && block_map[i].block != ~0u)
+            keep[n++] = block_map[i];
+    memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+    map_live = map_dead = 0;
+    stats.map_rebuilds++;
+    for (u32 i = 0; i < n; i++)
+        for (u32 h = map_hash((int)keep[i].view, keep[i].rip);; h = (h + 1) & (MAP_SIZE - 1))
+            if (!block_map[h].block) {
+                block_map[h] = keep[i];
+                map_live++;
+                break;
+            }
+    free(keep);
 }
 
 static u8 *ram_at(u64 gpa) { return cfg.ram + (cfg.ram_below_4g && gpa >= 1ULL << 32 ? gpa - (1ULL << 32) + cfg.ram_below_4g : gpa); }
@@ -2344,7 +2378,9 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
         bool here = first == page || (hb->frame[1] != ~0ULL && first + 4096 == page);
         if (here && (hb->view & KEY_DOMAIN) && !keeper) { // only this view's sight of it changed: the block stands for the others
             hash_remove(view, hb->rip);
-        } else if (here && ((int)hb->view == view || (hb->view & KEY_DOMAIN))) {
+        } else if (here && (view == MAX_VIEWS - 1 || (int)hb->view == view || (hb->view & KEY_DOMAIN))) { // MAX_VIEWS - 1: the kernel views' shared tables, any view's block
+            if (hb->rip >> 47)
+                stats.killed_kernel[why]++;
             kill_block(*link - 1);
             n++;
             hb->on_page = false;
@@ -2465,6 +2501,7 @@ void tr_flush_parked(bool everything) {
     memset(page_head, 0, PAGE_HEADS * sizeof(u32));
     memset(view_head, 0, sizeof view_head);
     memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+    map_live = map_dead = 0;
     flush_dead_slots(everything);
     for (int v = 0; v <= view_high; v++)
         if (hash_slots_used[v])

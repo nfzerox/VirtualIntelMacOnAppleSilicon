@@ -231,7 +231,17 @@ public final class Engine {
         config.hybrid = options.hybrid
         let environment = ProcessInfo.processInfo.environment
         config.no_bulk_rep = options.hybrid && environment["LC_HVDBT_NO_BULK"] == "1"
-        config.no_reuse = environment["LC_HVDBT_NO_REUSE"] == "1"
+        // A host with little RAM beside the guest's (an 8 GB Mac running a 4 GB guest) can't hold the engine's
+        // caches too: they push guest RAM into the host's compressor and swap, and a busy guest (Sequoia's first
+        // login) then spends its time waiting on decompressions. There, keep no copies of dead blocks' code bytes
+        // and keep the code cache small: translating again is far cheaper than paging.
+        let tight: Bool
+        if let forced = environment["LC_HVDBT_TIGHT"] {
+            tight = forced == "1"
+        } else {
+            tight = ProcessInfo.processInfo.physicalMemory < options.ramBytes * 2 + (4 << 30)
+        }
+        config.no_reuse = environment["LC_HVDBT_NO_REUSE"].map { $0 == "1" } ?? tight
         config.profile_invalidations = environment["LC_HVDBT_PROFILE_INVALIDATION"] == "1"
         // Track which views actually contain a shared block's lookup. The
         // translator retains its full scan if allocation/tracking is uncertain.
@@ -248,6 +258,11 @@ public final class Engine {
         config.precise_flags = options.preciseFlags
         config.has_tzcnt_lzcnt = options.tzcntLzcnt
         config.code_cache_bytes = options.codeCacheBytes
+        if let mb = environment["LC_HVDBT_CC_MB"].flatMap({ UInt64($0) }) {
+            config.code_cache_bytes = mb << 20
+        } else if tight && options.codeCacheBytes == 0 {
+            config.code_cache_bytes = 160 << 20
+        }
         let stubs = kPrivVA + kOffStubs
         config.stub_lookup = stubs
         config.stub_ret_miss = stubs + 0x80
@@ -465,6 +480,8 @@ public final class Engine {
         ctx.pointee.nobody_home_flood_writes = options.hybrid ? 16 : 0
         // ENGINE_SHARE: the keeper rule in a test with no fallbacks, as --smp is, so that it runs with vCPUs really side by side.
         ctx.pointee.share_user = (options.hybrid && environment["LC_HVDBT_NO_SHARE"] != "1") || environment["ENGINE_SHARE"] == "1" ? 1 : 0
+        if ctx.pointee.share_user != 0 && environment["LC_HVDBT_NO_KSHARE"] == "1" { ctx.pointee.share_user |= SHARE_NO_KERNEL }
+        if ctx.pointee.share_user != 0 && environment["LC_HVDBT_KSHARE"] == "1" { ctx.pointee.share_user |= SHARE_FORCE_KERNEL }
         ctx.pointee.clts_on_host = options.hybrid && ProcessInfo.processInfo.environment["LC_HVDBT_CLTS_TCG"] == "1" ? 1 : 0
         ctx.pointee.tsc_den = 1
         ctx.pointee.resume_mxcsr = 0x1F80
