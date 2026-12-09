@@ -28,31 +28,35 @@ static void align16(int r) {
 }
 
 // Alignments this block has checked already, by address form, kept while nothing can have written a general register: see tr_alignment_keeps and the
-// block loop in translate.c. A later operand whose displacement differs by a multiple of 16 is aligned too and needs no check of its own. Unrolled
-// vector loops are mostly these, and each check is a branch.
+// block loop in translate.c. A later operand whose displacement differs by a multiple of the alignment is aligned too and needs no check of its
+// own. Unrolled vector loops are mostly these, and each check is a branch.
 static struct {
-    u8 base, index, scale, seg, form, low;
+    u8 base, index, scale, seg, form, low, bits; // low: the displacement's low five bits. bits: 4 after a 16-byte check, 5 after a 32-byte one
 } aligned_seen[4];
 static int aligned_count;
 
 void tr_alignment_forget(void) { aligned_count = 0; }
 
-// Plain vector instructions of the 0F map, none of which writes a general register or a segment base.
+// Plain vector instructions, none of which writes a general register or a segment base.
 bool tr_alignment_keeps(const Insn *in) {
     int o = in->opc;
-    if (in->op != OP_SSE || in->sub)
+    if (in->op == OP_VEX && in->vex_map != 1) // of the 0F38 and 0F3A maps only the extracts and the string compares write one
+        return in->vex_map == 2 || !((o >= 0x14 && o <= 0x17) || (o >= 0x60 && o <= 0x63));
+    if (in->op != OP_VEX && (in->op != OP_SSE || in->sub))
         return false;
     return (o >= 0x10 && o <= 0x17) || o == 0x28 || o == 0x29 || o == 0x2B || (o >= 0x51 && o <= 0x7D) || o == 0x7F || o == 0xC2 || o == 0xC6 ||
            (o >= 0xD0 && o != 0xD7);
 }
 
-static bool aligned_already(const Insn *in) {
-    u8 form = (u8)(in->no_base | in->no_index << 1 | in->addr32 << 2 | in->addr16 << 3), low = (u8)(in->disp & 15);
+// bits: 4 for a 16-byte alignment, 5 for 32. A 32-byte check answers for 16 as well.
+static bool aligned_already(const Insn *in, int bits) {
+    u8 form = (u8)(in->no_base | in->no_index << 1 | in->addr32 << 2 | in->addr16 << 3), low = (u8)(in->disp & 31);
     for (int i = 0; i < aligned_count && i < 4; i++)
         if (aligned_seen[i].base == in->base && aligned_seen[i].index == in->index && aligned_seen[i].scale == in->scale &&
-            aligned_seen[i].seg == in->seg && aligned_seen[i].form == form && aligned_seen[i].low == low)
+            aligned_seen[i].seg == in->seg && aligned_seen[i].form == form && aligned_seen[i].bits >= bits &&
+            !((aligned_seen[i].low ^ low) & ((1 << bits) - 1)))
             return true;
-    aligned_seen[aligned_count++ & 3] = (typeof(aligned_seen[0])){in->base, in->index, in->scale, in->seg, form, low};
+    aligned_seen[aligned_count++ & 3] = (typeof(aligned_seen[0])){in->base, in->index, in->scale, in->seg, form, low, (u8)bits};
     return false;
 }
 
@@ -61,7 +65,7 @@ static Addr mem16(const Insn *in, bool check) {
     // RIP-relative addresses without FS/GS have known low bits. Address-size
     // truncation preserves them, so an aligned constant cannot take #GP here.
     bool aligned_constant = in->riprel && !in->seg && !((in->next + (u64)in->disp) & 15);
-    if (check && !aligned_constant && (in->riprel || !aligned_already(in)))
+    if (check && !aligned_constant && (in->riprel || !aligned_already(in, 4)))
         align16(r);
     Addr a = {.base = r};
     return a;
@@ -2102,7 +2106,7 @@ void emit_vex(const Insn *in, int live) {
                 return;
             }
             int r = addr_reg(in);
-            if (aligned) {
+            if (aligned && (in->riprel || !aligned_already(in, L ? 5 : 4))) {
                 if (L) align32(r);
                 else align16(r);
             }
@@ -2485,13 +2489,16 @@ void emit_vex(const Insn *in, int live) {
         if (opc == 0x2A) {
             if (in->rm_reg) { svc(SVC_UD); return; }
             int r = addr_reg(in);
+            bool checked = !in->riprel && aligned_already(in, L ? 5 : 4);
             if (L) {
                 int h = ymm_hi_at(d, V_VA);
-                align32(r);
+                if (!checked)
+                    align32(r);
                 E(0xAD400000u | (u32)h << 10 | (u32)r << 5 | (u32)d);
                 ymm_hi_ldst(false, h, d);
             } else {
-                align16(r);
+                if (!checked)
+                    align16(r);
                 vldst(4, true, d, (Addr){.base = r});
                 ymm_hi_zero(d);
             }
