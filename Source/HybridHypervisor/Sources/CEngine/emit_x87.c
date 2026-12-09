@@ -108,11 +108,12 @@ static void load_inline(const Insn *in, bool raw80) {
     *done|=(u32)(tr_cc-done);
 }
 
-// fst/fstp m64 and fstp m80 without the monitor, when that changes nothing but the value: modes as for loads, ST0
-// valid, and for m64 a normal value the 53-bit format holds exactly (the low 11 significand bits zero, exponent in
-// range), so no rounding, flag or C1. libm's floor results and fldl'd values are such. Leaves S0 (and S1 for m80)
-// the value and S3 the state word, as the monitor does; returns the branch over the monitor call to patch.
+// fst/fstp m32 and m64 and fstp m80 without the monitor: modes as for loads, ST0 valid, and for m32 and m64 a
+// normal value whose exponent the format holds, rounded to nearest as to_fp does with its PE and C1. Every i386
+// function returning a float or double ends in one. Leaves S0 (and S1 for m80) the value and S3 the state word,
+// as the monitor does; returns the branch over the monitor call to patch.
 static u32 *store_inline(const Insn *in, bool m80, bool pop) {
+    int fraction = in->sub == 1 ? 23 : 52, exponent = in->sub == 1 ? 8 : 11, drop = 63 - fraction;
     u32 *slow[12];
     unsigned n = 0;
     ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
@@ -139,30 +140,30 @@ static u32 *store_inline(const Insn *in, bool m80, bool pop) {
     ldst(1, 2, S4, (Addr){.base=S5,.imm=offsetof(EngineCtx, fp_exp)});
     if (!m80) {
         slow[n++]=tr_cc; tbz(0, S0, 63, 0); // unnormal, denormal, zero, pseudo forms
-        // Exponent within binary64's normal range, one short of the top so that rounding up cannot overflow,
-        // without touching NZCV (guest EFLAGS): e-15361 below 2048 and below 2045.
+        // Exponent within the format's normal range, one short of the top so that rounding up cannot overflow,
+        // without touching NZCV (guest EFLAGS): for binary64, e-15361 below 2048 and below 2045.
         ubfx(0, S5, S4, 0, 15);
-        movimm(S1, 16383-1022);
+        movimm(S1, 16383-((1<<(exponent-1))-2));
         add_reg(0, 1, 0, S5, S5, S1, 0);
-        lsr_imm(0, S1, S5, 11);
+        lsr_imm(0, S1, S5, exponent);
         slow[n++]=tr_cc; cbz(1, 0, S1, 0);
         add_imm(0, 0, 0, S1, S5, 3);
-        lsr_imm(0, S1, S1, 11);
+        lsr_imm(0, S1, S1, exponent);
         slow[n++]=tr_cc; cbz(1, 0, S1, 0);
-        // Round the 64-bit significand to 53 bits, ties to even, as to_fp does under RC nearest.
+        // Round the 64-bit significand to the format's bits, ties to even, as to_fp does under RC nearest.
         // S4 ends as the flags: bit 0 inexact (PE), bit 1 rounded up (C1).
-        ubfx(1, S1, S0, 0, 11); // dropped bits
+        ubfx(1, S1, S0, 0, drop); // dropped bits
         lsl_imm(1, S0, S0, 1);
-        lsr_imm(1, S0, S0, 12); // 52-bit fraction
+        lsr_imm(1, S0, S0, drop+1); // the fraction
         u32 *exact=tr_cc; cbz(0, 1, S1, 0);
-        u32 *noinc=tr_cc; tbz(0, S1, 10, 0); // below one half
-        ubfx(1, S1, S1, 0, 10);
+        u32 *noinc=tr_cc; tbz(0, S1, drop-1, 0); // below one half
+        ubfx(1, S1, S1, 0, drop-1);
         u32 *inc1=tr_cc; cbz(1, 1, S1, 0); // above one half
         u32 *noinc2=tr_cc; tbz(0, S0, 0, 0); // exactly one half, even: stays
         x87_land(inc1);
         add_imm(1, 0, 0, S0, S0, 1);
-        u32 *nocarry=tr_cc; tbz(0, S0, 52, 0);
-        movimm(S1, 1ULL<<52);
+        u32 *nocarry=tr_cc; tbz(0, S0, fraction, 0);
+        movimm(S1, 1ULL<<fraction);
         logic_reg(1, 0, 1, S0, S0, S1);
         add_imm(0, 0, 0, S5, S5, 1);
         x87_land(nocarry);
@@ -175,9 +176,9 @@ static u32 *store_inline(const Insn *in, bool m80, bool pop) {
         movimm(S1, 0);
         x87_land(packed); x87_land(packed2);
         add_imm(0, 0, 0, S5, S5, 1);
-        bfi(1, S0, S5, 52, 11);
+        bfi(1, S0, S5, fraction, exponent);
         ubfx(0, S5, S4, 15, 1);
-        bfi(1, S0, S5, 63, 1);
+        bfi(1, S0, S5, fraction+exponent, 1);
         mov_reg(0, S4, S1);
     }
     movimm(S5, 1u<<25); // C1
@@ -385,7 +386,7 @@ void emit_x87(const Insn *in) {
         return;
     }
     u32 *fast = NULL;
-    if(in->sub==5 && (reg==2 || reg==3)) // fst, fstp m64
+    if((in->sub==1 || in->sub==5) && (reg==2 || reg==3)) // fst, fstp m32 and m64
         fast = store_inline(in, false, reg==3);
     else if(in->sub==3 && reg==7) // fstp m80
         fast = store_inline(in, true, true);
