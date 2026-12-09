@@ -7,7 +7,7 @@
  * engine takes (to 16-bit code, say, or a segment with a base) just means TCG goes on running until a TB miss finds the state acceptable again. Since a
  * normal TB is never generated for an acceptable state, there is always a miss to catch.
  *
- * The APIC stays QEMU's, for both halves: the engine's in-VM one is off. So APIC accesses go through the host here, which DESIGN.md's rates don't assume.
+ * The APIC stays QEMU's, for both halves: the engine's in-VM one is off, so APIC accesses go through the host here.
  * Device models, timers and vCPU stop and start remain QEMU's. SMP uses the engine's bounded vCPU set.
  *
  * SPDX-License-Identifier: MIT

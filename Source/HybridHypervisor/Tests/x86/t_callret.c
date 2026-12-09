@@ -1,4 +1,4 @@
-// One callee called from N direct call sites: real ret versus pop + indirect jump. The experiment from research-rosetta.md.
+// One callee called from N direct call sites: real ret versus pop + indirect jump.
 #include "flatlibc.h"
 
 __asm__(".text\n_leaf_ret:\n ret\n_leaf_jmp:\n pop %rcx\n jmp *%rcx\n");

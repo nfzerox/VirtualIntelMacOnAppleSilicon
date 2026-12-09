@@ -84,7 +84,7 @@ int flat_main(unsigned long a0, unsigned long a1) {
     __asm__ volatile("fildl %1\n fistpl %0" : "=m"(*(int32_t *)(code + 1)) : "m"(patched));
     printf("after x87 store %llu\n", (unsigned long long)((fn)code)());
 
-    // Timing, Rosetta's table in research-rosetta.md.
+    // Timing: code patch, same-page data store, and neighbour-page data store.
     emit_ret_imm(code + 4096 * 2, 3);
     uint64_t n = 2000;
     double t = now();
