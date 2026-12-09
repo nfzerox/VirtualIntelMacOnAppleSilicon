@@ -1,5 +1,5 @@
 /*
- * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/Engine, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
+ * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/HybridHypervisor, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
  *
  * Off unless LC_HVDBT=1, on a build configured with -Dhvdbt_engine. TCG runs the firmware and the boot loaders. On the first TB miss in the high half in
  * 64-bit mode, which is XNU's vstart, this file loads the engine's state from CPUX86State and runs it on the vCPU thread. Whatever the engine can't do
