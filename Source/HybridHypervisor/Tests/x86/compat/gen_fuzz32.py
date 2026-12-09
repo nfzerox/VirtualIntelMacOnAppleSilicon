@@ -138,6 +138,66 @@ form("bt 16 index m", ["movw $-5,%cx", "btw %cx,16(%ebp)"], F_C)
 head = [".text", ".p2align 4"]
 
 
+# VEX in 32-bit code. Upper halves come from the buffer for the first source and copy the low half for the second, which the driver
+# keeps free of NaNs, so no form has two NaN inputs: TCG takes the x87 rule there. The whole result goes to the hashed buffer.
+def vex(name, op, mask=ALL, ymm=True):
+    pre = ["vinsertf128 $1,0x40(%ebp),%ymm0,%ymm0", "vinsertf128 $1,0x50(%ebp),%ymm1,%ymm1", "vinsertf128 $1,%xmm2,%ymm2,%ymm2",
+           "vinsertf128 $1,0x60(%ebp),%ymm3,%ymm3"]
+    post = ["vmovdqu %ymm0,0x100(%ebp)", "vmovdqu %ymm1,0x120(%ebp)", "vmovdqu %ymm3,0x140(%ebp)", "vzeroupper"]
+    form("vex " + name, pre + (op if isinstance(op, list) else [op]) + post, mask, FP)
+
+
+for mn in ("vaddps", "vaddpd", "vsubps", "vmulps", "vmulpd", "vdivps", "vandps", "vandnpd", "vorps", "vxorps", "vunpcklps", "vunpckhpd",
+           "vhaddps", "vaddsubpd", "vpaddb", "vpaddd", "vpaddq", "vpsubw", "vpmullw", "vpmulld", "vpmuludq", "vpmaddwd", "vpcmpeqb", "vpcmpgtd",
+           "vpand", "vpxor", "vpshufb", "vpunpcklbw", "vpunpckhdq", "vpacksswb", "vpackuswb", "vpminsd", "vpmaxub", "vpavgb", "vpsadbw",
+           "vpsllvd", "vpsrlvq", "vpermd", "vpermps", "vpsubusb", "vpaddsw"):
+    vex(mn + " ymm", f"{mn} %ymm2,%ymm1,%ymm0")
+    vex(mn + " xmm", f"{mn} %xmm2,%xmm1,%xmm0")
+    vex(mn + " m", f"{mn} 0x20(%ebp),%ymm1,%ymm3")
+for mn in ("vaddss", "vmulsd", "vsubsd", "vdivss", "vsqrtsd"):
+    vex(mn, f"{mn} %xmm2,%xmm1,%xmm0")
+    vex(mn + " m", f"{mn} 0x20(%ebp),%xmm1,%xmm3")
+for mn in ("vsqrtps", "vcvtdq2ps", "vcvtps2dq", "vcvttps2dq", "vmovaps", "vmovups", "vmovdqu", "vmovshdup", "vmovddup", "vpabsb", "vpabsd"):
+    vex(mn + " ymm", f"{mn} %ymm2,%ymm0")
+    vex(mn + " xmm", f"{mn} %xmm1,%xmm3")
+for mn, imm in (("vshufps", "$0x1b"), ("vshufpd", "$5"), ("vblendps", "$0x5a"), ("vpblendd", "$0xa5"), ("vpalignr", "$5"),
+                ("vperm2f128", "$0x21"), ("vperm2i128", "$0x30"), ("vcmpps", "$1"), ("vmpsadbw", "$2")):
+    vex(f"{mn} {imm}", f"{mn} {imm},%ymm2,%ymm1,%ymm0")
+for mn, imm in (("vpermilps", "$0x1b"), ("vpermq", "$0x4e"), ("vpshufd", "$0x39"), ("vpshufhw", "$0x1b"), ("vroundps", "$1")):
+    vex(f"{mn} {imm}", f"{mn} {imm},%ymm1,%ymm0")
+vex("vpsrlq imm", "vpsrlq $7,%ymm1,%ymm0")
+vex("vpslldq imm", "vpslldq $5,%ymm1,%ymm0")
+vex("vpsraw xmm count", "vpsraw %xmm3,%ymm1,%ymm0")
+vex("vinsertf128", "vinsertf128 $1,%xmm2,%ymm1,%ymm0")
+vex("vextractf128", ["vextractf128 $1,%ymm1,%xmm0"])
+vex("vextracti128 m", ["vextracti128 $1,%ymm1,0x160(%ebp)"])
+vex("vbroadcastss m", "vbroadcastss 0x20(%ebp),%ymm0")
+vex("vpbroadcastw", "vpbroadcastw %xmm1,%ymm0")
+vex("vpmovzxbw", "vpmovzxbw %xmm1,%ymm0")
+vex("vpmovsxdq", "vpmovsxdq %xmm1,%ymm0")
+vex("vcvtps2pd", "vcvtps2pd %xmm1,%ymm0")
+vex("vcvtpd2ps", "vcvtpd2ps %ymm1,%xmm0")
+vex("vcvtph2ps", "vcvtph2ps %xmm1,%ymm0")
+vex("vfmadd231ps", "vfmadd231ps %ymm2,%ymm1,%ymm0")
+vex("vfmadd213pd", "vfmadd213pd %ymm2,%ymm1,%ymm0")
+vex("vfnmsub231ss", "vfnmsub231ss %xmm2,%xmm1,%xmm0")
+vex("vfmaddsub231ps", "vfmaddsub231ps %ymm2,%ymm1,%ymm0")
+vex("vmovups store", "vmovups %ymm1,0x161(%ebp)")
+vex("vmaskmovps load", "vmaskmovps 0x20(%ebp),%ymm2,%ymm0")
+vex("vmovmskps", ["vmovmskps %ymm1,%eax"])
+vex("vpmovmskb", ["vpmovmskb %ymm1,%ecx"])
+vex("vmovd to gpr", ["vmovd %xmm1,%eax"])
+vex("vmovd from gpr", ["vmovd %ebx,%xmm0"])
+vex("vpextrd", ["vpextrd $2,%xmm1,%edx"])
+vex("vpinsrd", ["vpinsrd $3,%ebx,%xmm1,%xmm0"])
+vex("vcvttsd2si", ["vcvttsd2si %xmm1,%eax"])
+vex("vcvtsi2ss", ["vcvtsi2ss %ebx,%xmm1,%xmm0"])
+vex("vptest", ["vptest %ymm2,%ymm1"], F_Z | F_C)
+vex("vtestps", ["vtestps %ymm2,%ymm1"], F_Z | F_C)
+vex("vucomiss", ["vucomiss %xmm2,%xmm1"], F_Z | F_C | F_P)
+vex("vzeroall", ["vzeroall"])
+
+
 def emit(forms):
     out = list(head)
     lines = []  # line number to form index

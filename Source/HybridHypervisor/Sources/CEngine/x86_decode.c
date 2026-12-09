@@ -626,8 +626,8 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             p += 2;
             in->sub = *p++ & 31;
             w = stack_w;
-        } else if (!tr_compat && tr_has_tzcnt && (opc == 0xC4 || opc == 0xC5)) {
-            // VEX 2-byte (0xC5) and 3-byte (0xC4) prefix in 64-bit mode.
+        } else if (tr_has_tzcnt && (opc == 0xC4 || opc == 0xC5)) {
+            // VEX 2-byte (0xC5) and 3-byte (0xC4) prefix. In 32-bit code les and lds took the memory forms above, so these are VEX too.
             if (p66 || in->rep || in->lock || has_rex) {
                 BADUD("legacy prefix before VEX");
             } else {
@@ -668,7 +668,14 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                     u8 vop = *p++;
                     in->opc = vop;
                     bool is_bmi = false;
-                    if (vmap == 2) {
+                    // 32-bit code reaches xmm0-7 and eight general registers. TCG keeps what the encodings beyond that do, and what W means for a
+                    // general register there, gathers, whose element addresses would need wrapping at 4 GB, and BMI's 32-bit forms: none matters to speed.
+                    bool compat_tcg = tr_compat && (vb || vvvv >= 8 || (vmap == 2 && (vop >= 0xF0 || (vop >= 0x90 && vop <= 0x93))) || (vmap == 3 && vop == 0xF0) ||
+                                                    (vw && ((vmap == 1 && (vop == 0x6E || vop == 0x7E || vop == 0x2A || vop == 0x2C || vop == 0x2D)) ||
+                                                            (vmap == 3 && (vop == 0x16 || vop == 0x22)))));
+                    if (compat_tcg) {
+                        set_bad(in, "VEX in 32-bit code beyond eight registers, W on a general register, a gather or BMI");
+                    } else if (vmap == 2) {
                         if (vop == 0xF2 && mand == 0) {
                             is_bmi = true;
                             if (vl) BADUD("andn L=1");
@@ -717,7 +724,7 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                         if (vl) BADUD("rorx L=1");
                         else { MODRM(); in->op = OP_BMI; in->sub = BMI_RORX; in->has_imm = true; in->imm = *p++; }
                     }
-                    if (!is_bmi) {
+                    if (!is_bmi && !compat_tcg) {
                         if (!tr_has_avx) {
                             set_bad(in, "VEX AVX without XCR0.AVX");
                         } else if (vmap == 1) {
