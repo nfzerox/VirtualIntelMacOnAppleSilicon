@@ -486,13 +486,16 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
 
 static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
                            uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer,
-                           uint32_t cpl, uint32_t out[4])
+                           uint64_t xcr0, uint32_t cpl, uint32_t out[4])
 {
     CPUState *cs = opaque;
+    CPUX86State *env = cpu_env(cs);
     if (vim_video_hc_cpuid(cs, leaf, subleaf, args_va, cr3, cr0, cr4, efer, cpl, out)) {
         return;
     }
-    cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    env->cr[4] = cr4;
+    env->xcr0 = xcr0;
+    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
 }
 
 static bool hvdbt_has_interrupt(void *opaque)

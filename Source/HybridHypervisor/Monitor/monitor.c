@@ -156,7 +156,7 @@ typedef struct {
         u64 stamp;
         u32 leaf, sub, r[4];
     } cpuid_seen[8];
-    u64 cpuid_stamp;
+    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -5900,6 +5900,11 @@ void mon_sync(void) {
                 // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
                 // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
                 u32 leaf = (u32)c->x[0], sub = (u32)c->x[1];
+                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                    me->cpuid_stamp++;
+                    me->cpuid_cr4 = c->cr4;
+                    me->cpuid_xcr0 = c->xcr0;
+                }
                 __typeof__(me->cpuid_seen[0]) *seen = &me->cpuid_seen[(leaf ^ leaf >> 29 ^ sub) & 7];
                 bool keep = leaf >> 28 != 4;
                 if (!keep)
@@ -6145,7 +6150,7 @@ void mon_sync(void) {
                     x86_ud();
                     break;
                 }
-                if ((u32)c->x[1] != 0 || !(val & 1ULL) || (val & ~7ULL) || ((val & 4ULL) && !(val & 2ULL))) {
+                if (c->cpl != 0 || (u32)c->x[1] != 0 || !(val & 1ULL) || (val & ~7ULL) || ((val & 4ULL) && !(val & 2ULL))) {
                     x86_gp0();
                     break;
                 }

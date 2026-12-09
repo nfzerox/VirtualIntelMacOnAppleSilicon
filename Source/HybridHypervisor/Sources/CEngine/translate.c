@@ -1300,10 +1300,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 break;
             }
             case OP_XSETBV:
-                if (tr_cpl != 0)
-                    svc(SVC_GP0);
-                else
-                    svc(SVC_XSETBV);
+                svc(SVC_XSETBV);
                 break;
             default:
                 emit_int(in, live_after[i]);

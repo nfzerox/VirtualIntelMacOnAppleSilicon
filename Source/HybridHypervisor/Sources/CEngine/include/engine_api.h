@@ -34,9 +34,9 @@ typedef struct {
     void (*apic_icr)(void *opaque, uint64_t icr);
     // Optional single-lock poll+ack for Hybrid HC_IRQ: returns vector or -1 and sets *still_waiting.
     int (*poll_and_ack_interrupt)(void *opaque, bool can_ack, bool *still_waiting);
-    // Optional extended CPUID callback with guest pointer (EDX:EBX) and live MMU state (used for paravirt hypercalls).
+    // Optional extended CPUID callback with guest pointer (EDX:EBX) and live MMU/XCR0 state (used for paravirt hypercalls and CR4/XCR0-dependent leaves).
     void (*cpuid_ex)(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
-                     uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer, uint32_t cpl,
+                     uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer, uint64_t xcr0, uint32_t cpl,
                      uint32_t out[4]);
 } EngineMachineOps;
 

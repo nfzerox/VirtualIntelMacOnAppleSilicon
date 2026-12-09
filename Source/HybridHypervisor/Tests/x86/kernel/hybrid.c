@@ -214,6 +214,32 @@ static void test_fallback_state(void) {
     __asm__ volatile("rdmsr" : "=a"(tsc_lo), "=d"(tsc_hi) : "c"(0xC0000103u));
     CHECK(tsc_lo == 0xCAFE0042u && tsc_hi == 0u);
     __asm__ volatile("wrmsr" : : "c"(0xC0000103u), "a"(0u), "d"(0u));
+
+    // CPUID leaf 1 (OSXSAVE) and leaf 0xD (XSAVE size) must track in-engine CR4 and XSETBV changes without a host exit.
+    {
+        u64 cr4_saved;
+        __asm__ volatile("mov %%cr4, %0" : "=r"(cr4_saved));
+        u64 cr4_no_osx = cr4_saved & ~(1ULL << 18);
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4_no_osx));
+        u32 eax, ebx, ecx, edx;
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+        CHECK((ecx & (1u << 27)) == 0);
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0xDu), "c"(0u));
+        CHECK(ebx == 576u);
+
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4_no_osx | (1ULL << 18)));
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+        CHECK((ecx & (1u << 27)) != 0);
+
+        __asm__ volatile("xsetbv" : : "c"(0u), "a"(7u), "d"(0u));
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0xDu), "c"(0u));
+        CHECK(ebx == 832u);
+
+        __asm__ volatile("xsetbv" : : "c"(0u), "a"(1u), "d"(0u));
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0xDu), "c"(0u));
+        CHECK(ebx == 576u);
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4_saved));
+    }
     __asm__ volatile("mov $0, %%r13\n mov $1, %%r14\n hlt\n" : : : "r13", "r14");
     u64 rax = 0;
     __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n mov %%cr8, %%rax\n" : "=a"(rax) : : "r13", "r14");

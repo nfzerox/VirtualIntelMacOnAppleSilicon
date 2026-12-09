@@ -13,7 +13,7 @@ public protocol EngineMachine: AnyObject {
     func writeMSR(_ msr: UInt32, value: UInt64) -> Bool
     func cpuid(leaf: UInt32, subleaf: UInt32) -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32)
     func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
-                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, cpl: UInt32)
+                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
         -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32)
     /// Returns the next external interrupt vector the local APIC model would deliver, if any.
     func acknowledgeInterrupt() -> UInt8?
@@ -37,7 +37,7 @@ public protocol EngineMachine: AnyObject {
 extension EngineMachine {
     public var shouldStopRun: Bool { false }
     public func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
-                        cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, cpl: UInt32)
+                        cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
         -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
         cpuid(leaf: leaf, subleaf: subleaf)
     }
@@ -842,22 +842,18 @@ public final class Engine {
         case Int(HC_CPUID):
             let leaf = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
             let subleaf = UInt32(truncatingIfNeeded: c.pointee.req_a.1)
-            if leaf == 0x4000_0560 {
-                let v =
-                    machine?.cpuidEx(
-                        leaf: leaf,
-                        subleaf: subleaf,
-                        argsVA: c.pointee.req_a.2,
-                        cr3: c.pointee.cr3,
-                        cr0: c.pointee.cr0,
-                        cr4: c.pointee.cr4,
-                        efer: c.pointee.efer,
-                        cpl: c.pointee.cpl) ?? (0, 0, 0, 0)
-                c.pointee.req_r = (UInt64(v.0), UInt64(v.1), UInt64(v.2), UInt64(v.3))
-            } else {
-                let v = machine?.cpuid(leaf: leaf, subleaf: subleaf) ?? (0, 0, 0, 0)
-                c.pointee.req_r = (UInt64(v.0), UInt64(v.1), UInt64(v.2), UInt64(v.3))
-            }
+            let v =
+                machine?.cpuidEx(
+                    leaf: leaf,
+                    subleaf: subleaf,
+                    argsVA: c.pointee.req_a.2,
+                    cr3: c.pointee.cr3,
+                    cr0: c.pointee.cr0,
+                    cr4: c.pointee.cr4,
+                    efer: c.pointee.efer,
+                    xcr0: c.pointee.xcr0,
+                    cpl: c.pointee.cpl) ?? (0, 0, 0, 0)
+            c.pointee.req_r = (UInt64(v.0), UInt64(v.1), UInt64(v.2), UInt64(v.3))
         case Int(HC_HLT):
             if options.hybrid && c.pointee.apic_enabled != 0 {
                 // In-engine HLT sleep with zero BQL, zero TCG fallback, and microsecond wakeup on MSI, IPI, timer, or boundary stop.

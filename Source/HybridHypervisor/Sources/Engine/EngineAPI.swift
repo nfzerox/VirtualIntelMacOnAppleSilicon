@@ -21,11 +21,11 @@ final class CMachine: EngineMachine {
         return (out[0], out[1], out[2], out[3])
     }
     func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
-                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, cpl: UInt32)
+                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
         -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
         if let fn = ops.cpuid_ex {
             var out: [UInt32] = [0, 0, 0, 0]
-            fn(ops.opaque, leaf, subleaf, argsVA, cr3, cr0, cr4, efer, cpl, &out)
+            fn(ops.opaque, leaf, subleaf, argsVA, cr3, cr0, cr4, efer, xcr0, cpl, &out)
             return (out[0], out[1], out[2], out[3])
         }
         return cpuid(leaf: leaf, subleaf: subleaf)
