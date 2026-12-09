@@ -89,6 +89,7 @@ python3 "$here/test-align-checks.py" > /dev/null && echo "pass alignment faults 
 python3 "$here/test-rcl-popf.py" > /dev/null && echo "pass rcl and rcr at every count, popfq with every flag" || { echo "FAIL rcl, rcr or popfq"; fail=1; }
 python3 "$here/recip-tables.py" > /dev/null && echo "pass the rcpps and rsqrtps model is Rosetta for all 2^32 inputs" || { echo "FAIL rcpps and rsqrtps model against Rosetta"; fail=1; }
 python3 "$here/test-recip.py" > /dev/null && echo "pass rcpps and rsqrtps against the model, by instruction and by table" || { echo "FAIL rcpps and rsqrtps"; fail=1; }
+python3 "$here/test-x87-arith.py" > /dev/null && echo "pass x87 add, subtract and multiply at 64-bit precision, every form" || { echo "FAIL x87 arithmetic"; fail=1; }
 python3 "$here/test-vex-forms.py" > /dev/null && echo "pass every VEX form, registers of both halves and every aliasing" || { echo "FAIL VEX forms"; fail=1; }
 python3 "$here/test-ymm-survives.py" > /dev/null && ENGINE_RECIP_TABLES=1 python3 "$here/test-ymm-survives.py" > /dev/null && echo "pass ymm upper halves through every other inline path" || { echo "FAIL ymm upper halves clobbered"; fail=1; }
 python3 "$here/audit-isa-completeness.py" --strict --skip-corpus > /dev/null && echo "pass ISA completeness audit (Haswell-noTSX/Penryn)" || { echo "FAIL ISA completeness audit"; fail=1; }

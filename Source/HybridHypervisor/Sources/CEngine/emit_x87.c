@@ -648,6 +648,247 @@ static u32 *compare_inline(const Insn *in, bool eflags, bool pop) {
     return finish(in, false, true, slow, n);
 }
 
+// ---- fadd, fsub, fsubr and fmul of two normal numbers at 64-bit precision, rounded to nearest: what x87 code under
+// Mac OS X's control word does. f_add, f_mul and round_pack's 64-bit branch, in integers and without NZCV. Every check
+// that can send the instruction to the monitor comes before the first change to the context or to a register the
+// monitor reads. Zero, denormals, infinities, NaNs, other precisions or rounding, exponents within 8000 of the ends of
+// the range, and sums whose exponents differ by 64 or more are the monitor's.
+enum { ARITH_ADD, ARITH_MUL, ARITH_SUB, ARITH_SUBR };
+
+// PC 64 bits and RC nearest.
+static void pc64_nearest(u32 **slow, unsigned *n) {
+    ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+    ubfx(0, S1, S1, 8, 4);
+    movimm(S5, 3);
+    logic_reg(0, 2, 0, S1, S1, S5);
+    slow[(*n)++]=tr_cc; cbz(1, 0, S1, 0);
+}
+
+// A sign-and-exponent whose unbiased exponent is within 8000 of zero: products and sums stay normal, with room to
+// round. Uses LR.
+static void exp_band(int se, int t, u32 **slow, unsigned *n) {
+    ubfx(0, t, se, 0, 15);
+    movimm(LR, 16383 - 8000);
+    add_reg(0, 1, 0, t, t, LR, 0);
+    slow[(*n)++]=tr_cc; tbz(1, t, 31, 0);
+    movimm(LR, 16000);
+    add_reg(0, 1, 0, t, t, LR, 0);
+    slow[(*n)++]=tr_cc; tbz(0, t, 31, 0);
+}
+
+// For a sum: exponents no more than 63 apart. t1 ends as ea - eb.
+static void exp_near(int sa, int sb, int t1, int t2, u32 **slow, unsigned *n) {
+    ubfx(0, t1, sa, 0, 15);
+    ubfx(0, t2, sb, 0, 15);
+    add_reg(0, 1, 0, t1, t1, t2, 0);
+    add_imm(0, 0, 0, t2, t1, 63); // d + 63 and d + 64 both under 128: -63 to 63, as shifts by 64 wrap
+    lsr_imm(0, t2, t2, 7);
+    slow[(*n)++]=tr_cc; cbz(1, 0, t2, 0);
+    add_imm(0, 0, 0, t2, t1, 64);
+    lsr_imm(0, t2, t2, 7);
+    slow[(*n)++]=tr_cc; cbz(1, 0, t2, 0);
+}
+
+// Rounds hi:lo at bit 64 to nearest, ties to even, into hi and se, with PE and C1 ORed into the state word, as
+// round_pack does: C1 when the value changed.
+static void round64(int hi, int lo, int se, int t) {
+    u32 *exact=tr_cc; cbz(0, 1, lo, 0);
+    movimm(t, 1u<<21);
+    logic_reg(0, 1, 0, S3, S3, t); // PE
+    u32 *down=tr_cc; tbz(0, lo, 63, 0);
+    lsl_imm(1, t, lo, 1);
+    u32 *up=tr_cc; cbz(1, 1, t, 0);
+    u32 *even=tr_cc; tbz(0, hi, 0, 0); // a tie, and even already
+    x87_land(up);
+    add_imm(1, 0, 0, hi, hi, 1);
+    u32 *nocarry=tr_cc; cbz(1, 1, hi, 0);
+    movimm(hi, 1ULL<<63);
+    add_imm(0, 0, 0, se, se, 1);
+    x87_land(nocarry);
+    movimm(t, 1u<<25);
+    logic_reg(0, 1, 0, S3, S3, t); // C1
+    x87_land(exact); x87_land(down); x87_land(even);
+}
+
+// mA op mB into mA and sA. For a sum, d = ea - eb in t1, checked. Temporaries t1, t2, t3; mB and sB are lost.
+static void arith_core(int op, int ma, int sa, int mb, int sb, int t1, int t2, int t3) {
+    if (op == ARITH_MUL) {
+        logic_reg(0, 2, 0, t3, sa, sb);
+        ubfx(0, t1, sa, 0, 15);
+        ubfx(0, t2, sb, 0, 15);
+        add_reg(0, 0, 0, t1, t1, t2, 0);
+        movimm(t2, 16383 - 1);
+        add_reg(0, 1, 0, sa, t1, t2, 0); // ea + eb - BIAS + 1
+        lsr_imm(0, t3, t3, 15);
+        bfi(0, sa, t3, 15, 1); // the sign
+        mul(1, t1, ma, mb);
+        umulh(ma, ma, mb);
+        u32 *top=tr_cc; tbz(1, ma, 63, 0);
+        lsl_imm(1, ma, ma, 1);
+        logic_sh(1, 1, 0, ma, ma, t1, 1, 63);
+        lsl_imm(1, t1, t1, 1);
+        add_imm(0, 1, 0, sa, sa, 1);
+        x87_land(top);
+        round64(ma, t1, sa, t2);
+        return;
+    }
+    if (op == ARITH_SUB) {
+        movimm(t2, 0x8000);
+        logic_reg(0, 2, 0, sb, sb, t2);
+    }
+    // The larger exponent first.
+    u32 *ordered=tr_cc; tbz(0, t1, 31, 0);
+    logic_reg(1, 2, 0, ma, ma, mb); logic_reg(1, 2, 0, mb, mb, ma); logic_reg(1, 2, 0, ma, ma, mb);
+    logic_reg(0, 2, 0, sa, sa, sb); logic_reg(0, 2, 0, sb, sb, sa); logic_reg(0, 2, 0, sa, sa, sb);
+    add_reg(0, 1, 0, t1, XZR, t1, 0);
+    x87_land(ordered);
+    // y = mb shifted right by d, as hi (mb) and lo (t3).
+    movimm(t3, 0);
+    u32 *same_exp=tr_cc; cbz(0, 0, t1, 0);
+    add_reg(0, 1, 0, t2, XZR, t1, 0);
+    var_shift(1, 0, t3, mb, t2);
+    x87_land(same_exp);
+    var_shift(1, 1, mb, mb, t1);
+    logic_reg(0, 2, 0, t2, sa, sb);
+    u32 *differ=tr_cc; tbz(1, t2, 15, 0);
+    // Like signs: ma + y, with the carry out at the top.
+    add_reg(1, 0, 0, t2, ma, mb, 0);
+    logic_reg(1, 0, 0, sb, ma, mb); // carry = (a & b | (a | b) & ~sum) >> 63
+    logic_reg(1, 1, 0, ma, ma, mb);
+    logic_reg(1, 0, 1, ma, ma, t2);
+    logic_reg(1, 1, 0, ma, ma, sb);
+    mov_reg(1, mb, t2);
+    u32 *nocarry=tr_cc; tbz(0, ma, 63, 0);
+    ubfx(1, t2, t3, 0, 1); // sticky
+    lsr_imm(1, t3, t3, 1);
+    logic_reg(1, 1, 0, t3, t3, t2);
+    logic_sh(1, 1, 0, t3, t3, mb, 0, 63);
+    lsr_imm(1, mb, mb, 1);
+    movimm(t2, 1ULL<<63);
+    logic_reg(1, 1, 0, mb, mb, t2);
+    add_imm(0, 0, 0, sa, sa, 1);
+    x87_land(nocarry);
+    mov_reg(1, ma, mb);
+    u32 *rounding=tr_cc; b_rel(0);
+    // Unlike signs: ma - y, positive unless the exponents are equal.
+    x87_land(differ);
+    u32 *apart=tr_cc; cbz(1, 0, t1, 0);
+    add_reg(1, 1, 0, ma, ma, mb, 0);
+    u32 *zero=tr_cc; cbz(0, 1, ma, 0);
+    u32 *positive=tr_cc; tbz(0, ma, 63, 0);
+    add_reg(1, 1, 0, ma, XZR, ma, 0);
+    movimm(t2, 0x8000);
+    logic_reg(0, 2, 0, sa, sa, t2);
+    x87_land(positive);
+    u32 *normalise=tr_cc; b_rel(0);
+    x87_land(apart);
+    add_reg(1, 1, 0, ma, ma, mb, 0);
+    u32 *noborrow=tr_cc; cbz(0, 1, t3, 0);
+    add_imm(1, 1, 0, ma, ma, 1);
+    add_reg(1, 1, 0, t3, XZR, t3, 0);
+    x87_land(noborrow);
+    u32 *upper=tr_cc; cbz(1, 1, ma, 0); // a gap of one can cancel the upper word: 2^63 - (2^64 - 1) / 2 is lo's top bit alone
+    mov_reg(1, ma, t3);
+    movimm(t3, 0);
+    add_imm(0, 1, 0, sa, sa, 64);
+    x87_land(upper);
+    x87_land(normalise);
+    clz(1, t1, ma);
+    var_shift(1, 0, ma, ma, t1);
+    lsr_imm(1, t2, t3, 1); // lo >> (64 - n), as (lo >> 1) >> (63 - n), right at n = 0 too
+    movimm(mb, 63);
+    add_reg(0, 1, 0, mb, mb, t1, 0);
+    var_shift(1, 1, t2, t2, mb);
+    logic_reg(1, 1, 0, ma, ma, t2);
+    var_shift(1, 0, t3, t3, t1);
+    add_reg(0, 1, 0, sa, sa, t1, 0);
+    x87_land(rounding);
+    round64(ma, t3, sa, t2);
+    u32 *done=tr_cc; b_rel(0);
+    x87_land(zero); // exact cancellation: +0 under RC nearest
+    movimm(sa, 0);
+    x87_land(done);
+}
+
+// D8 and DC register forms, and DE with a pop: ST0 op ST(i) into ST0 for D8, ST(i) op ST0 into ST(i) otherwise.
+static u32 *arith_st_inline(const Insn *in, int op) {
+    int i = in->opc & 7;
+    bool to_st0 = in->sub == 0, pop = in->sub == 6;
+    u32 *slow[16];
+    unsigned n = modes(slow, false);
+    pc64_nearest(slow, &n);
+    st_index(S2, 0);
+    slow[n++]=tag_test(S2, false);
+    st_index(S1, i);
+    slow[n++]=tag_test(S1, false);
+    st_reg(1, S0, S4, S2, S4);
+    st_reg(1, AD, S5, S1, S5);
+    slow[n++]=tr_cc; tbz(0, S0, 63, 0);
+    slow[n++]=tr_cc; tbz(0, AD, 63, 0);
+    exp_band(S4, S1, slow, &n);
+    exp_band(S5, S1, slow, &n);
+    int ma = to_st0 ? S0 : AD, sa = to_st0 ? S4 : S5, mb = to_st0 ? AD : S0, sb = to_st0 ? S5 : S4;
+    if (op == ARITH_SUBR) {
+        int t = ma; ma = mb; mb = t;
+        t = sa; sa = sb; sb = t;
+        op = ARITH_SUB;
+    }
+    if (op != ARITH_MUL)
+        exp_near(sa, sb, S1, S2, slow, &n);
+    bfi(0, S3, XZR, 25, 1); // C1
+    arith_core(op, ma, sa, mb, sb, S1, S2, LR);
+    st_index(S1, to_st0 ? 0 : i);
+    st_reg(0, ma, sa, S1, S2);
+    if (pop) {
+        st_index(S2, 0);
+        st_pop();
+    }
+    return finish(in, false, true, slow, n);
+}
+
+// D8 m32 and DC m64: ST0 op the operand, which stays in S0, with its address in AD, until nothing can go to the monitor.
+static u32 *arith_mem_inline(const Insn *in, int op) {
+    int fraction = in->sub == 0 ? 23 : 52, exponent = in->sub == 0 ? 8 : 11;
+    u32 *slow[16];
+    unsigned n = modes(slow, false);
+    pc64_nearest(slow, &n);
+    st_index(S2, 0);
+    slow[n++]=tag_test(S2, false);
+    ubfx(1, S1, S0, fraction, exponent); // the operand normal: neither zero nor all ones
+    slow[n++]=tr_cc; cbz(0, 0, S1, 0);
+    movimm(S5, (1u<<exponent)-1);
+    logic_reg(0, 2, 0, S5, S5, S1);
+    slow[n++]=tr_cc; cbz(0, 0, S5, 0);
+    movimm(S5, 16383-((1<<(exponent-1))-1)); // its sign and exponent at 80 bits
+    add_reg(0, 0, 0, S1, S1, S5, 0);
+    ubfx(1, S5, S0, fraction+exponent, 1);
+    bfi(0, S1, S5, 15, 1);
+    st_reg(1, S4, S5, S2, S5);
+    slow[n++]=tr_cc; tbz(0, S4, 63, 0);
+    exp_band(S5, S2, slow, &n);
+    int ma = S4, sa = S5, mb = AD, sb = S1;
+    if (op == ARITH_SUBR) {
+        ma = AD; sa = S1; mb = S4; sb = S5;
+        op = ARITH_SUB;
+    }
+    if (op != ARITH_MUL)
+        exp_near(sa, sb, S2, LR, slow, &n);
+    // Committed: the pointers x87_one would record, then the operand's significand where its address was.
+    ldst(0, 8, AD, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fdp)});
+    int segment=in->seg==1 ? 4 : in->seg==2 ? 5 : 3;
+    ldst(1, 2, LR, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+segment*2});
+    ldst(0, 2, LR, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fds)});
+    lsl_imm(1, AD, S0, 63-fraction);
+    movimm(LR, 1ULL<<63);
+    logic_reg(1, 1, 0, AD, AD, LR);
+    mov_reg(0, S0, S2); // exp_near's difference, where the core wants it
+    bfi(0, S3, XZR, 25, 1); // C1
+    arith_core(op, ma, sa, mb, sb, S0, S2, LR);
+    st_index(S2, 0);
+    st_reg(0, ma, sa, S2, S0);
+    return finish(in, false, true, slow, n);
+}
+
 // fnstcw and fnstsw, which only TS and EM stop. Leaves S0 the word, and S3 the state word as the stores expect it.
 static u32 *control_store_inline(bool status) {
     u32 *slow[1];
@@ -702,6 +943,13 @@ void emit_x87(const Insn *in) {
             done = compare_inline(in, true, in->sub == 7);
         else if ((in->sub == 0 && m >= 0xD0 && m < 0xE0) || (in->sub == 5 && m >= 0xE0 && m < 0xF0)) // fcom, fcomp, fucom, fucomp
             done = compare_inline(in, false, m & 8);
+        else if (in->sub == 0 || in->sub == 4 || (in->sub == 6 && m != 0xD9)) { // D8: ST0 op ST(i); DC and DE: ST(i) op ST0
+            int reg = (m >> 3) & 7, op = reg == 0 ? ARITH_ADD : reg == 1 ? ARITH_MUL : reg == 4 ? ARITH_SUB : reg == 5 ? ARITH_SUBR : -1;
+            if (in->sub != 0 && (op == ARITH_SUB || op == ARITH_SUBR)) // DC and DE swap them: arith(reg ^ 1, ...)
+                op = op == ARITH_SUB ? ARITH_SUBR : ARITH_SUB;
+            if (op >= 0)
+                done = arith_st_inline(in, op);
+        }
         call_monitor(in);
         if (done)
             x87_land(done);
@@ -777,6 +1025,8 @@ void emit_x87(const Insn *in) {
         fast = fist_inline(in, 64, reg==1, true);
     else if((in->sub==1 || in->sub==5) && reg==7) // fnstcw, fnstsw
         fast = control_store_inline(in->sub==5);
+    else if((in->sub==0 || in->sub==4) && (reg==0 || reg==1 || reg==4 || reg==5)) // fadd, fmul, fsub, fsubr m32 and m64
+        fast = arith_mem_inline(in, reg==0 ? ARITH_ADD : reg==1 ? ARITH_MUL : reg==4 ? ARITH_SUB : ARITH_SUBR);
     call_monitor(in);
     if (fast)
         *fast|=(u32)(tr_cc-fast)&0x3FFFFFFu;
