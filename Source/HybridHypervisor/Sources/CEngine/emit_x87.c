@@ -364,8 +364,9 @@ static unsigned modes(u32 **slow, bool control) {
 
 // The physical register of ST(i).
 static void st_index(int rd, int i) {
-    add_imm(0, 0, 0, rd, S3, (u32)i);
-    ubfx(0, rd, rd, 0, 3);
+    if (i)
+        add_imm(0, 0, 0, rd, S3, (u32)i);
+    ubfx(0, rd, i ? rd : S3, 0, 3);
 }
 
 // A branch taken when that register's tag is not what the operation needs: in use, or empty for a push.
@@ -495,6 +496,158 @@ static u32 *fist_inline(const Insn *in, int bits, bool chop, bool pop) {
     return finish(in, true, false, slow, n);
 }
 
+// fld st(i): a copy pushed, when the source is in use and there is room.
+static u32 *fld_st_inline(const Insn *in) {
+    u32 *slow[5];
+    unsigned n = modes(slow, false);
+    st_index(S1, in->opc & 7);
+    slow[n++]=tag_test(S1, false);
+    st_index(S2, 7); // the new TOP
+    slow[n++]=tag_test(S2, true);
+    st_reg(1, S0, S4, S1, S5);
+    st_reg(0, S0, S4, S2, S5);
+    tag_set(S2, true);
+    bfi(0, S3, S2, 0, 3);
+    bfi(0, S3, XZR, 25, 1);
+    return finish(in, false, true, slow, n);
+}
+
+// fxch: two registers in use change places.
+static u32 *fxch_inline(const Insn *in) {
+    u32 *slow[5];
+    unsigned n = modes(slow, false);
+    st_index(S2, 0);
+    slow[n++]=tag_test(S2, false);
+    st_index(S1, in->opc & 7);
+    slow[n++]=tag_test(S1, false);
+    Addr a = {.base=S4,.imm=offsetof(EngineCtx, mm)}, b = {.base=S5,.imm=offsetof(EngineCtx, mm)};
+    add_reg(1, 0, 0, S4, CTX, S2, 3);
+    add_reg(1, 0, 0, S5, CTX, S1, 3);
+    ldst(1, 8, S0, a);
+    ldst(1, 8, AD, b);
+    ldst(0, 8, AD, a);
+    ldst(0, 8, S0, b);
+    a.imm = b.imm = offsetof(EngineCtx, fp_exp);
+    add_reg(1, 0, 0, S4, CTX, S2, 1);
+    add_reg(1, 0, 0, S5, CTX, S1, 1);
+    ldst(1, 2, S0, a);
+    ldst(1, 2, AD, b);
+    ldst(0, 2, AD, a);
+    ldst(0, 2, S0, b);
+    bfi(0, S3, XZR, 25, 1);
+    return finish(in, false, true, slow, n);
+}
+
+// fchs and fabs: the sign of a register in use, whatever it holds.
+static u32 *fchs_inline(const Insn *in) {
+    u32 *slow[4];
+    unsigned n = modes(slow, false);
+    st_index(S2, 0);
+    slow[n++]=tag_test(S2, false);
+    Addr se = {.base=S5,.imm=offsetof(EngineCtx, fp_exp)};
+    add_reg(1, 0, 0, S5, CTX, S2, 1);
+    ldst(1, 2, S0, se);
+    if (in->opc == 0xE0) {
+        movimm(S1, 0x8000);
+        logic_reg(0, 2, 0, S0, S0, S1);
+    } else
+        ubfx(0, S0, S0, 0, 15);
+    ldst(0, 2, S0, se);
+    bfi(0, S3, XZR, 25, 1);
+    return finish(in, false, true, slow, n);
+}
+
+// fst and fstp st(i): ST0, in use, copied over the other, and popped for fstp.
+static u32 *fst_st_inline(const Insn *in) {
+    u32 *slow[4];
+    unsigned n = modes(slow, false);
+    st_index(S2, 0);
+    slow[n++]=tag_test(S2, false);
+    st_index(S1, in->opc & 7);
+    st_reg(1, S0, S4, S2, S5);
+    st_reg(0, S0, S4, S1, S5);
+    tag_set(S1, true);
+    if (in->opc >= 0xD8)
+        st_pop();
+    bfi(0, S3, XZR, 25, 1);
+    return finish(in, false, true, slow, n);
+}
+
+// Lets through only zero or a normal finite number: the rest raise a flag or need the NaN rules.
+static unsigned ordinary(int m, int se, u32 **slow) {
+    u32 *clear=tr_cc; tbz(0, m, 63, 0);
+    add_imm(0, 0, 0, S1, se, 1);
+    ubfx(0, S1, S1, 1, 14);
+    slow[0]=tr_cc; cbz(0, 0, S1, 0); // exponent all ones, or zero: a pseudo-denormal
+    u32 *fine=tr_cc; b_rel(0);
+    x87_land(clear);
+    ubfx(0, S1, se, 0, 15);
+    logic_reg(1, 1, 0, S1, S1, m);
+    slow[1]=tr_cc; cbz(1, 1, S1, 0); // a denormal or an unsupported form
+    x87_land(fine);
+    return 2;
+}
+
+// The compares, as f_cmp orders two ordinary values: ST0 in S0 and S4 against the other in AD and S5 gives S0 one
+// when ST0 is less and AD one when they are equal. fucomi and its kin put those in CF and ZF with the other flags
+// clear, as set_rflags_cmp does; fcom and fucom put them in C0 and C3 and keep EFLAGS.
+static u32 *compare_inline(const Insn *in, bool eflags, bool pop) {
+    u32 *slow[9];
+    unsigned n = modes(slow, false);
+    st_index(S2, 0);
+    slow[n++]=tag_test(S2, false);
+    st_index(S1, in->opc & 7);
+    slow[n++]=tag_test(S1, false);
+    st_reg(1, S0, S4, S2, S5);
+    st_reg(1, AD, S5, S1, S5);
+    n += ordinary(S0, S4, slow + n);
+    n += ordinary(AD, S5, slow + n);
+    if (!eflags)
+        mrs_nzcv(S2);
+    logic_reg(0, 2, 0, S1, S4, S5);
+    u32 *differ=tr_cc; tbz(1, S1, 15, 0);
+    add_reg(1, 1, 1, XZR, S0, AD, 0); // signs alike: the 80-bit magnitudes, each way round
+    adc(0, 1, 1, XZR, S4, S5);
+    cset(S1, 3);
+    add_reg(1, 1, 1, XZR, AD, S0, 0);
+    adc(0, 1, 1, XZR, S5, S4);
+    cset(S0, 3);
+    logic_reg(0, 1, 0, AD, S1, S0);
+    E(0x52000000u | AD << 5 | AD); // eor #1: equal when neither is less
+    u32 *negative=tr_cc; tbz(1, S4, 15, 0); // where the greater magnitude is the lesser number
+    mov_reg(0, S0, S1);
+    x87_land(negative);
+    u32 *alike=tr_cc; b_rel(0);
+    x87_land(differ);
+    logic_reg(1, 1, 0, S0, S0, AD);
+    u32 *nonzero=tr_cc; cbz(1, 1, S0, 0);
+    movimm(AD, 1); // two zeros are equal whatever their signs, and S0 is zero already
+    u32 *zeros=tr_cc; b_rel(0);
+    x87_land(nonzero);
+    ubfx(0, S0, S4, 15, 1); // the negative one is less
+    movimm(AD, 0);
+    x87_land(alike); x87_land(zeros);
+    if (eflags) {
+        E(0x52000000u | S0 << 5 | S0); // the carry is kept inverted
+        lsl_imm(1, S0, S0, 29);
+        logic_sh(1, 1, 0, S0, S0, AD, 0, 30);
+        msr_nzcv(S0);
+        movimm(PFR, 1); // PF and AF clear, in their lazy forms
+        mov_reg(1, AFR, PFR);
+    } else {
+        msr_nzcv(S2);
+        movimm(S1, 0x45000000); // C0, C2, C3
+        logic_reg(0, 0, 1, S3, S3, S1);
+        logic_sh(0, 1, 0, S3, S3, S0, 0, 24);
+        logic_sh(0, 1, 0, S3, S3, AD, 0, 30);
+        st_index(S2, 0);
+    }
+    if (pop)
+        st_pop(); // TOP is in S2 again
+    bfi(0, S3, XZR, 25, 1);
+    return finish(in, false, true, slow, n);
+}
+
 // fnstcw and fnstsw, which only TS and EM stop. Leaves S0 the word, and S3 the state word as the stores expect it.
 static u32 *control_store_inline(bool status) {
     u32 *slow[1];
@@ -532,10 +685,23 @@ static void fldcw_inline(const Insn *in) {
 void emit_x87(const Insn *in) {
     if (in->rm_reg) {
         u32 *done = NULL;
-        if (in->sub == 1 && in->opc == 0xFC) // frndint
+        int m = in->opc;
+        if (in->sub == 1 && m == 0xFC) // frndint
             done = rndint_inline(in);
-        else if (in->sub == 7 && in->opc == 0xE0) // fnstsw ax
+        else if (in->sub == 7 && m == 0xE0) // fnstsw ax
             done = control_store_inline(true);
+        else if (in->sub == 1 && m < 0xC8)
+            done = fld_st_inline(in);
+        else if (in->sub == 1 && m < 0xD0)
+            done = fxch_inline(in);
+        else if (in->sub == 1 && (m == 0xE0 || m == 0xE1))
+            done = fchs_inline(in);
+        else if (in->sub == 5 && m >= 0xD0 && m < 0xE0)
+            done = fst_st_inline(in);
+        else if ((in->sub == 3 || in->sub == 7) && m >= 0xE8 && m < 0xF8) // fucomi, fcomi, fucomip, fcomip
+            done = compare_inline(in, true, in->sub == 7);
+        else if ((in->sub == 0 && m >= 0xD0 && m < 0xE0) || (in->sub == 5 && m >= 0xE0 && m < 0xF0)) // fcom, fcomp, fucom, fucomp
+            done = compare_inline(in, false, m & 8);
         call_monitor(in);
         if (done)
             x87_land(done);
