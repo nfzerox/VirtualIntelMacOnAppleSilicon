@@ -1020,6 +1020,12 @@ static void emit_mmx(const Insn *in, int live) {
 }
 
 static void movi32(int rd, u32 imm8, int lsl) { E(0x4F000400u | (u32)(lsl / 8) << 13 | (imm8 >> 5) << 16 | (imm8 & 31) << 5 | (u32)rd); } // movi v.4s
+static void logic_imm_w(u32 op, int rd, int rn, u32 imm) { // op: 0x12000000 and, 0x52000000 eor. imm must encode
+    u32 enc;
+    logimm(imm, 0, &enc);
+    E(op | enc | (u32)rn << 5 | (u32)rd);
+}
+
 // rcpps, rsqrtps and their scalar forms as recip.h has them, which is as Rosetta does. With FEAT_AFP that is what frecpe and frsqrte compute
 // under FPCR.AH, raising nothing, and NEP keeps a scalar's other lanes. A host without it, an M1, gets the same from the tables: all integer
 // work, so FPSR is not touched, the mantissa by a load a lane, then the exponent and every special case for all four lanes at once.
@@ -1102,15 +1108,61 @@ void emit_sse(const Insn *in, int live) {
         emit_ssse3(in);
         return;
     }
+    // MXCSR as the monitor's mxcsr_apply and mxcsr_read keep it: control bits in the context, status in FPSR, rounding and the flush bits in FPCR.
+    // Under CR0.TS the first mrs or msr of those here traps as any FP instruction does, which is #NM, and nothing has changed by then.
+    Addr control = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mxcsr)};
     if (in->op == OP_LDMXCSR) {
         ldst(1, 4, S0, addr_prepare(in, 4));
+        // Here: every exception masked and no reserved bit, as nearly every load has it. The rest is the monitor's: #GP, and what an unmasked one means.
+        logic_imm_w(0x52000000u, S1, S0, 0x1F80);
+        logic_imm_w(0x12000000u, S2, S1, 0x1F80);
+        logic_sh(0, 1, 0, S2, S2, S1, 1, 16);
+        u32 *slow = tr_cc;
+        cbz(1, 0, S2, 0);
+        ldst(1, 4, S1, control); // FPCR only when rounding, FZ or DAZ change: writing it costs as much as the rest together
+        logic_reg(0, 2, 0, S1, S1, S0);
+        logic_imm_w(0x12000000u, S2, S1, 0xE000);
+        logic_imm_w(0x12000000u, S1, S1, 0x40);
+        logic_reg(0, 1, 0, S2, S2, S1);
+        u32 *same = tr_cc;
+        cbz(0, 0, S2, 0);
+        movimm(S2, 2 | 4); // AH and NEP, then FIZ from DAZ, FZ, and RMode, whose two bits are RC's the other way round
+        ubfx(0, S1, S0, 6, 1);
+        logic_reg(0, 1, 0, S2, S2, S1);
+        ubfx(0, S1, S0, 15, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 24);
+        ubfx(0, S1, S0, 13, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 23);
+        ubfx(0, S1, S0, 14, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 22);
+        E(0xD51B4400u | S2); // msr fpcr
+        *same |= ((u32)(tr_cc - same) & 0x7ffff) << 5;
+        lsr_imm(0, S2, S0, 1); // FPSR: ZE, OE, UE and PE one place down, IE where it is, DE in bit 7
+        logic_imm_w(0x12000000u, S2, S2, 0x1E);
+        logic_imm_w(0x12000000u, S1, S0, 1);
+        logic_reg(0, 1, 0, S2, S2, S1);
+        ubfx(0, S1, S0, 1, 1);
+        logic_sh(0, 1, 0, S2, S2, S1, 0, 7);
+        E(0xD51B4420u | S2); // msr fpsr
+        logic_imm_w(0x12000000u, S1, S0, 0xFFC0);
+        ldst(0, 4, S1, control);
+        u32 *done = tr_cc;
+        b_rel(0);
+        *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
         svc(SVC_LDMXCSR);
+        *done |= (u32)(tr_cc - done) & 0x3ffffff;
         return;
     }
     if (in->op == OP_STMXCSR) {
         Addr a = addr_prepare(in, 4);
-        // The monitor returns the value in x16: compute the address first, so a fault here is precise.
-        svc(SVC_STMXCSR);
+        E(0xD53B4420u | S0); // mrs fpsr, before the store: #NM comes first, as it did through the monitor
+        ldst(1, 4, S1, control);
+        logic_imm_w(0x12000000u, S2, S0, 0x1F); // IE stays, the four above it go one place up: x + (x & 0x1e)
+        logic_imm_w(0x12000000u, S3, S0, 0x1E);
+        add_reg(0, 0, 0, S2, S2, S3, 0);
+        ubfx(0, S3, S0, 7, 1); // IDC is DE
+        logic_sh(0, 1, 0, S2, S2, S3, 0, 1);
+        logic_reg(0, 1, 0, S0, S1, S2);
         ldst(0, 4, S0, a);
         return;
     }

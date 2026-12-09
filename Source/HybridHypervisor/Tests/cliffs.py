@@ -140,6 +140,7 @@ t("xgetbv", "xorl %ecx,%ecx\nxgetbv")
 # ---- MXCSR, x87, MMX ----
 t("stmxcsr", "stmxcsr 0x1a0(%r15)")
 t("ldmxcsr", "ldmxcsr 0x1a0(%r15)", setup="stmxcsr 0x1a0(%r15)")
+t("ldmxcsr_toggle", "ldmxcsr 0x1a4(%r15)\nldmxcsr 0x1a0(%r15)", setup="movl $0x1f80,0x1a0(%r15)\nmovl $0x9fc0,0x1a4(%r15)")  # flush modes on and off, as DSP code does
 t("x87_fld_fstp_m64", "fldl 0x100(%r15)\nfstpl 0x108(%r15)")
 t("x87_fld_fstp_m32", "flds 0x184(%r15)\nfstps 0x188(%r15)")
 t("x87_fld_fstp_m80", "fldt 0x140(%r15)\nfstpt 0x160(%r15)")

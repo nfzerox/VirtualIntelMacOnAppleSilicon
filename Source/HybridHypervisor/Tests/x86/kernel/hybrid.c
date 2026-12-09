@@ -416,6 +416,15 @@ static void test_ts(void) {
     __asm__ volatile("mov $2, %%r13\n mov $2, %%r14\n .byte 0x0F, 0x06\n" : : : "r13", "r14");
     __asm__ volatile("movaps %%xmm1, %%xmm0" : : : "xmm0");
     CHECK(nm_count == 2);
+    // ldmxcsr with TS set: #NM before anything changes, then the load as written.
+    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | 8));
+    m = 0x7FA5;
+    __asm__ volatile("ldmxcsr %0" : : "m"(m));
+    CHECK(nm_count == 3);
+    __asm__ volatile("stmxcsr %0" : "=m"(m));
+    CHECK(m == 0x7FA5);
+    m = 0x1F80;
+    __asm__ volatile("ldmxcsr %0" : : "m"(m));
 }
 
 static void test_level_interrupts(void) {
