@@ -1119,6 +1119,88 @@ static void emit_shift(const Insn *in, int live) {
             return;
         }
     }
+    if (thru && sz >= 4 && !tr_profile_shift_helpers) {
+        // rcl and rcr rotate the operand and CF as one value of bits + 1. Only CF and OF change, as h_shift has them: CF the last bit out, OF from
+        // the result at every count. A count below the width is never 0 modulo bits + 1, so no round trips. S4 is free only until the store.
+        bool left = kind == SH_RCL;
+        int r = S2;
+        if (in->by_cl) {
+            and_imm_w(S5, 1, bits - 1);
+            mov_reg(sf, r, d); // a count of zero still writes: the operand as it was, and a 32-bit register's upper half cleared
+            u32 *zero = tr_cc;
+            cbz(0, 0, S5, 0);
+            cset(S1, 3); // CF: canonical C is its inverse
+            add_reg(0, 1, 0, S3, XZR, S5, 0); // -count: bits - count to a variable shift
+            var_shift(sf, left ? 0 : 1, r, d, S5);
+            if (left) {
+                lsr_imm(sf, S4, d, 1); // the bits wrapping round skip CF's place: one position, then bits - count more
+                var_shift(sf, 1, S4, S4, S3);
+                logic_reg(sf, 1, 0, r, r, S4);
+                add_imm(0, 1, 0, S4, S5, 1);
+                var_shift(sf, 0, S4, S1, S4); // CF lands at count - 1
+            } else {
+                logic_sh(sf, 1, 0, S4, S1, d, 0, 1); // CF below the operand, then both up by bits - count
+                var_shift(sf, 0, S4, S4, S3);
+            }
+            logic_reg(sf, 1, 0, r, r, S4);
+            *zero |= ((u32)(tr_cc - zero) & 0x7ffff) << 5;
+            if (mem)
+                ldst(0, sz, r, a);
+            if (live & (F_C | F_V)) {
+                u32 *skip = tr_cc;
+                cbz(0, 0, S5, 0);
+                if (!left)
+                    add_imm(0, 1, 0, S3, S5, 1);
+                var_shift(sf, 1, S3, d, S3); // bit 0: the last bit out, at bits - count going left and count - 1 going right
+                if (live & F_C) {
+                    rmif(S3, 63, 2);
+                    cfinv();
+                }
+                if (live & F_V) {
+                    if (left) {
+                        logic_sh(1, 2, 0, S3, S3, r, 1, bits - 1);
+                        rmif(S3, 0, 1);
+                    } else {
+                        logic_sh(1, 2, 0, S3, r, r, 1, 1);
+                        rmif(S3, bits - 2, 1);
+                    }
+                }
+                *skip |= ((u32)(tr_cc - skip) & 0x7ffff) << 5;
+            }
+        } else {
+            int n = (int)in->imm; // 1 to bits - 1: the decoder masked it and zero returned above
+            cset(S1, 3);
+            if (left) {
+                lsl_imm(sf, r, d, n);
+                if (n > 1)
+                    logic_sh(sf, 1, 0, r, r, d, 1, bits + 1 - n);
+                logic_sh(sf, 1, 0, r, r, S1, 0, n - 1);
+            } else {
+                lsr_imm(sf, r, d, n);
+                if (n > 1)
+                    logic_sh(sf, 1, 0, r, r, d, 0, bits + 1 - n);
+                logic_sh(sf, 1, 0, r, r, S1, 0, bits - n);
+            }
+            if (mem)
+                ldst(0, sz, r, a);
+            if (live & F_C) {
+                rmif(d, ((left ? bits - n : n - 1) - 1) & 63, 2);
+                cfinv();
+            }
+            if (live & F_V) {
+                if (left) {
+                    logic_sh(1, 2, 0, S3, r, d, 0, n - 1); // the result's top bit against the bit that went out
+                    rmif(S3, bits - 1, 1);
+                } else {
+                    logic_sh(1, 2, 0, S3, r, r, 1, 1);
+                    rmif(S3, bits - 2, 1);
+                }
+            }
+        }
+        if (!mem)
+            gpr_write(in->rm, sz, in->high_rm, r);
+        return;
+    }
     if (sz < 4 || thru || (tr_profile_shift_helpers && in->by_cl && rot && live)) {
         // Helper: exact semantics for the rare forms. Flags come back as data so a store can still fault first.
         if (d != S0)
@@ -2362,9 +2444,40 @@ void emit_int(const Insn *in, int live) {
         case OP_POPF: {
             Addr a = {.base = 4};
             ldst(1, sz, S0, a);
+            u32 *slow = NULL, *done = NULL;
+            if (sz != 2) {
+                // What pushf stored comes back with the system bits the context still holds, and do_popf would then change only the arithmetic
+                // flags and DF: do as its rflags_set does, here. A value with any other bit different goes to the monitor, wanted or masked alike.
+                // NZCV is spent on the comparison first, which do_popf never notices, as every bit it would take from the old flags it replaces.
+                Addr sys = {.base = CTX, .imm = offsetof(EngineCtx, rflags_sys)}, df = {.base = CTX, .imm = offsetof(EngineCtx, df)};
+                ldst(1, 8, S1, sys);
+                logic_reg(1, 2, 0, S1, S1, S0);
+                movimm(S2, 0xCD5); // CF PF AF ZF SF DF OF
+                logic_reg(1, 3, 1, XZR, S1, S2);
+                slow = tr_cc;
+                b_cond(1, 0);
+                rmif(S0, 4, 12); // SF and ZF
+                rmif(S0, 63, 2);
+                cfinv(); // canonical C is inverse x86 CF
+                rmif(S0, 11, 1);
+                logic_reg(1, 1, 1, S1, XZR, S0);
+                ubfx(1, R_PF, S1, 2, 1); // PF set is a low byte of even parity: 0
+                and_imm_w(S1, S0, 0x10);
+                logic_reg(1, 2, 0, R_AF, R_PF, S1);
+                ubfx(1, S1, S0, 10, 1);
+                movimm(S2, 1);
+                add_reg(1, 1, 0, S1, S2, S1, 1); // 1, or -1 with DF
+                ldst(0, 8, S1, df);
+                add_imm(1, 0, 0, 4, 4, sz);
+                done = tr_cc;
+                b_rel(0);
+                *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+            }
             add_imm(1, 0, 0, S1, 4, sz);
             movimm(S2, (u64)sz);
             svc(SVC_POPF);
+            if (done)
+                *done |= (u32)(tr_cc - done) & 0x3ffffff;
             break;
         }
         case OP_ENTER: {

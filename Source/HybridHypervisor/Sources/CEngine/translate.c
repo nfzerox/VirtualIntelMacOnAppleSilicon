@@ -1531,7 +1531,8 @@ static void emit_monitor_op(const Insn *in) {
         case OP_CPUID:
             svc(SVC_CPUID);
             break;
-        case OP_RDTSC: {
+        case OP_RDTSC:
+        case OP_RDTSCP: {
             // tsc_now(), in place. CNTKCTL lets EL0 read the virtual counter, and nothing else runs ARM at EL0.
             Addr a = {.base = CTX};
             E(0xD53BE040u | S0); // mrs x, cntvct_el0
@@ -1557,11 +1558,10 @@ static void emit_monitor_op(const Insn *in) {
             add_reg(1, 0, 0, S0, S0, S1, 0);
             mov_reg(0, 0, S0);
             lsr_imm(1, 2, S0, 32);
+            if (in->op == OP_RDTSCP)
+                mov_reg(0, 1, XZR); // IA32_TSC_AUX reads as zero here, as the monitor's SVC_RDTSCP had it
             break;
         }
-        case OP_RDTSCP:
-            svc(SVC_RDTSCP);
-            break;
         case OP_RDMSR:
             svc(SVC_RDMSR);
             break;

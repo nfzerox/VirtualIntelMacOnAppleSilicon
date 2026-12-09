@@ -151,6 +151,12 @@ typedef struct {
     u64 irq_rip, irq_arm, irq_cr3;
     u64 last_x_va, last_x_gpa;
     u8 fx_area[832] __attribute__((aligned(16))); // fxsave/xsave save formats, one at a time
+    // CPUID answers the host gave since this vCPU last called it for anything else: see SVC_CPUID. stamp is cpuid_stamp + 1 when it was taken.
+    struct {
+        u64 stamp;
+        u32 leaf, sub, r[4];
+    } cpuid_seen[8];
+    u64 cpuid_stamp;
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -262,6 +268,8 @@ static u64 pt_write_seq;
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 
 static inline void hostcall(u64 code) {
+    if (code != HC_CPUID)
+        me->cpuid_stamp++; // the host may change, in any other call, the state it answers CPUID from
     register u64 x0 __asm__("x0") = code;
     __asm__ volatile("hvc #1" : : "r"(x0) : "memory");
 }
@@ -5874,16 +5882,32 @@ void mon_sync(void) {
                 c->elr = translate_here(next, 0, 0, false);
                 break;
             }
-            case SVC_CPUID:
-                c->req_a[0] = c->x[0] & 0xffffffff;
-                c->req_a[1] = c->x[1] & 0xffffffff;
-                c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
-                hostcall(HC_CPUID);
-                c->x[0] = c->req_r[0];
-                c->x[3] = c->req_r[1];
-                c->x[1] = c->req_r[2];
-                c->x[2] = c->req_r[3];
+            case SVC_CPUID: {
+                // The host answers from state of its own for this vCPU, which only a call into it can change, and hostcall drops what is kept
+                // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
+                // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
+                u32 leaf = (u32)c->x[0], sub = (u32)c->x[1];
+                __typeof__(me->cpuid_seen[0]) *seen = &me->cpuid_seen[(leaf ^ leaf >> 29 ^ sub) & 7];
+                bool keep = leaf >> 28 != 4;
+                if (!keep)
+                    me->cpuid_stamp++;
+                if (!keep || seen->stamp != me->cpuid_stamp + 1 || seen->leaf != leaf || seen->sub != sub) {
+                    c->req_a[0] = leaf;
+                    c->req_a[1] = sub;
+                    c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
+                    hostcall(HC_CPUID);
+                    seen->stamp = keep ? me->cpuid_stamp + 1 : 0;
+                    seen->leaf = leaf;
+                    seen->sub = sub;
+                    for (int i = 0; i < 4; i++)
+                        seen->r[i] = (u32)c->req_r[i];
+                }
+                c->x[0] = seen->r[0];
+                c->x[3] = seen->r[1];
+                c->x[1] = seen->r[2];
+                c->x[2] = seen->r[3];
                 break;
+            }
             case SVC_RDTSC:
             case SVC_RDTSCP: {
                 u64 t = tsc_now();
