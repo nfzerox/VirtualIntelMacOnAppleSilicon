@@ -168,7 +168,7 @@ static struct {
 
 extern char isr0[], isr3[], isr6[], isr8[], isr13[], isr14[], isr32[], isr33[], isr128[], syscall_entry[];
 extern char user_blob[], user_blob_end[], u_syscalls[], u_touch[], u_touch_write[], u_spin[], u_cli[], u_ud2[], u_div0[], u_int3[], u_noncanon[],
-    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_rep_movsb_fault[], u_rep_movsb_back_fault[], u_rep_stosl_fault[], u_rep_movsw_fault[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
+    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_push_run_fault[], u_pr_1[], u_pr_2[], u_pr_3[], u_pr_4[], u_pr_5[], u_pop_run_fault[], u_pp_1[], u_pp_2[], u_pp_3[], u_pp_4[], u_pp_5[], u_rep_movsb_fault[], u_rep_movsb_back_fault[], u_rep_stosl_fault[], u_rep_movsw_fault[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
 extern u64 enter_user(u64 rip, u64 rsp, u64 rflags);
 extern __attribute__((noreturn)) void return_from_user(void);
 
@@ -514,6 +514,39 @@ static void test_precise(void) {
     r = run_user3(u_rep_movsw_fault, page + 4096 - 5, from, 6);
     CHECK(r == 0x10E && last_cr2 == page + 4096 && last_rcx == 4 && last_rdi == page + 4096 - 1 && last_rsi == from + 4,
           "rep movsw status %x cr2 %x rcx %x rdi %x rsi %x", r, last_cr2, last_rcx, last_rdi, last_rsi);
+    // Runs of pushes and pops go through offsets from rsp when the run stays in one page. fit of five fit before the page ends: none, where
+    // the whole run is in the unmapped page and the first one faults, some, where it crosses, and all five.
+    void *pushes[] = {u_pr_1, u_pr_2, u_pr_3, u_pr_4, u_pr_5}, *pops[] = {u_pp_1, u_pp_2, u_pp_3, u_pp_4, u_pp_5};
+    static const u64 pushed[] = {0x1111, 0x2222, 0x3333, 0x4444, 0x5555};
+    for (u64 fit = 0; fit <= 5; fit++) {
+        for (u64 k = 0; k < 64; k++)
+            held[k] = 0xEE;
+        r = run_user3(u_push_run_fault, page + 8 * fit, 0, 0);
+        u64 bad = 0;
+        for (u64 k = 0; k < fit; k++)
+            bad += *(u64 *)(held + 8 * (fit - 1 - k)) != pushed[k];
+        for (u64 k = 8 * fit; k < 64; k++)
+            bad += held[k] != 0xEE;
+        if (fit == 5)
+            CHECK(r == 0 && !bad, "push run, all fit: status %x bad %d", r, bad);
+        else
+            CHECK(r == 0x10E && last_cr2 == page - 8 && (last_err & 2) && last_rip == user_rip(pushes[fit]) && last_rsp == page && !bad,
+                  "push run, %d fit: status %x cr2 %x rip %x want %x rsp %x bad %d", fit, r, last_cr2, last_rip, user_rip(pushes[fit]), last_rsp, bad);
+        u64 top = page + 4096 - 8 * fit;
+        for (u64 k = 0; k < fit; k++)
+            *(u64 *)(held + 4096 - 8 * fit + 8 * k) = 0xA0 + k;
+        r = run_user3(u_pop_run_fault, top, 0, 0);
+        if (fit == 5) {
+            CHECK(r == 0, "pop run, all fit: status %x", r);
+        } else {
+            static const u64 before[] = {0x6666, 0x7777, 0x8888, 0x9999};
+            u64 got[] = {last_rcx, last_rdx, last_rsi, last_rdi};
+            for (u64 k = 0; k < 4; k++)
+                bad += got[k] != (k < fit ? 0xA0 + k : before[k]);
+            CHECK(r == 0x10E && last_cr2 == page + 4096 && !(last_err & 2) && last_rip == user_rip(pops[fit]) && last_rsp == page + 4096 && !bad,
+                  "pop run, %d fit: status %x cr2 %x rip %x want %x rsp %x bad %d", fit, r, last_cr2, last_rip, user_rip(pops[fit]), last_rsp, bad);
+        }
+    }
     kprintf("PASS precise frames\n");
 }
 
