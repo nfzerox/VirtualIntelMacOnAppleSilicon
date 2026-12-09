@@ -28,6 +28,9 @@ t("ctl_load_add_store", "addq %rax,8(%r15)")
 t("ctl_call_ret", "callq _cl_nop")
 t("ctl_call_ind", "callq *%r12", setup="leaq _cl_nop(%rip),%r12")
 t("ctl_push_pop", "pushq %rax\npopq %rdx")
+t("push4_pop4", "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp", unroll=2)
+t("prologue_epilogue", "pushq %rbp\nmovq %rsp,%rbp\npushq %r15\npushq %r14\npushq %r13\npushq %r12\npushq %rbx\npushq %rax\npopq %rax\npopq %rbx\npopq %r12\npopq %r13\npopq %r14\npopq %r15\npopq %rbp", unroll=2)
+t("call_frame", "callq _cl_frame", unroll=2)
 # ---- shifts and rotates; setc keeps a flag live ----
 t("shl64_cl_flags", "shlq %cl,%rax\nsetc %r8b\norq $1,%rax")
 t("shl64_cl_dead", "shlq %cl,%rax\norq $1,%rax")
@@ -325,7 +328,7 @@ for name, body in [
 
 
 def generate():
-    s = [".text", ".globl _cl_nop", "_cl_nop:", "    ret"]
+    s = [".text", ".globl _cl_nop", "_cl_nop:", "    ret", ".globl _cl_frame", ".p2align 4", "_cl_frame:", "    pushq %rbp", "    movq %rsp,%rbp", "    pushq %r15", "    pushq %r14", "    pushq %rbx", "    pushq %rax", "    movq %rdi,%rax", "    popq %rax", "    popq %rbx", "    popq %r14", "    popq %r15", "    popq %rbp", "    ret"]
     c = ['#include "flatlibc.h"', "typedef void (*fn)(unsigned long);", "unsigned char cl_buf[16384] __attribute__((aligned(64)));"]
     for name, body, setup, teardown, unroll in T:
         s += [f".globl _cl_{name}", ".p2align 4", f"_cl_{name}:"]
