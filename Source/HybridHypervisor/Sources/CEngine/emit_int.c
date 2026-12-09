@@ -2444,9 +2444,40 @@ void emit_int(const Insn *in, int live) {
         case OP_POPF: {
             Addr a = {.base = 4};
             ldst(1, sz, S0, a);
+            u32 *slow = NULL, *done = NULL;
+            if (sz != 2) {
+                // What pushf stored comes back with the system bits the context still holds, and do_popf would then change only the arithmetic
+                // flags and DF: do as its rflags_set does, here. A value with any other bit different goes to the monitor, wanted or masked alike.
+                // NZCV is spent on the comparison first, which do_popf never notices, as every bit it would take from the old flags it replaces.
+                Addr sys = {.base = CTX, .imm = offsetof(EngineCtx, rflags_sys)}, df = {.base = CTX, .imm = offsetof(EngineCtx, df)};
+                ldst(1, 8, S1, sys);
+                logic_reg(1, 2, 0, S1, S1, S0);
+                movimm(S2, 0xCD5); // CF PF AF ZF SF DF OF
+                logic_reg(1, 3, 1, XZR, S1, S2);
+                slow = tr_cc;
+                b_cond(1, 0);
+                rmif(S0, 4, 12); // SF and ZF
+                rmif(S0, 63, 2);
+                cfinv(); // canonical C is inverse x86 CF
+                rmif(S0, 11, 1);
+                logic_reg(1, 1, 1, S1, XZR, S0);
+                ubfx(1, R_PF, S1, 2, 1); // PF set is a low byte of even parity: 0
+                and_imm_w(S1, S0, 0x10);
+                logic_reg(1, 2, 0, R_AF, R_PF, S1);
+                ubfx(1, S1, S0, 10, 1);
+                movimm(S2, 1);
+                add_reg(1, 1, 0, S1, S2, S1, 1); // 1, or -1 with DF
+                ldst(0, 8, S1, df);
+                add_imm(1, 0, 0, 4, 4, sz);
+                done = tr_cc;
+                b_rel(0);
+                *slow |= ((u32)(tr_cc - slow) & 0x7ffff) << 5;
+            }
             add_imm(1, 0, 0, S1, 4, sz);
             movimm(S2, (u64)sz);
             svc(SVC_POPF);
+            if (done)
+                *done |= (u32)(tr_cc - done) & 0x3ffffff;
             break;
         }
         case OP_ENTER: {
