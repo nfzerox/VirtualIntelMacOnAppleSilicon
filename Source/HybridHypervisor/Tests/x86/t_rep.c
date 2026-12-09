@@ -20,6 +20,29 @@ static void rep_stosq(void *d, uint64_t v, uint64_t n) {
     __asm__ volatile("rep stosq" : "+D"(d), "+c"(n) : "a"(v) : "memory");
 }
 
+// One string instruction with every register it moves handed back, DF set for it when back is.
+#define SHORT(name, insn)                                                                                              \
+    static void name(uint8_t **d, uint8_t **s, uint64_t *n, uint64_t ax, int back) {                                   \
+        if (back)                                                                                                      \
+            __asm__ volatile("std\n " insn "\n cld" : "+D"(*d), "+S"(*s), "+c"(*n) : "a"(ax) : "memory");              \
+        else                                                                                                           \
+            __asm__ volatile(insn : "+D"(*d), "+S"(*s), "+c"(*n) : "a"(ax) : "memory");                                \
+    }
+SHORT(short_movsb, "rep movsb")
+SHORT(short_movsw, "rep movsw")
+SHORT(short_movsl, "rep movsl")
+SHORT(short_movsq, "rep movsq")
+SHORT(short_stosb, "rep stosb")
+SHORT(short_stosw, "rep stosw")
+SHORT(short_stosl, "rep stosl")
+SHORT(short_stosq, "rep stosq")
+static const struct {
+    void (*run)(uint8_t **, uint8_t **, uint64_t *, uint64_t, int);
+    const char *name;
+    int size, stos;
+} shorts[] = {{short_movsb, "movsb", 1, 0}, {short_movsw, "movsw", 2, 0}, {short_movsl, "movsl", 4, 0}, {short_movsq, "movsq", 8, 0},
+              {short_stosb, "stosb", 1, 1}, {short_stosw, "stosw", 2, 1}, {short_stosl, "stosl", 4, 1}, {short_stosq, "stosq", 8, 1}};
+
 static uint8_t a[1 << 20] __attribute__((aligned(4096))), b[1 << 20] __attribute__((aligned(4096)));
 
 static uint64_t hash_buf(const uint8_t *p, uint64_t n) {
@@ -62,6 +85,22 @@ int flat_main(unsigned long a0, unsigned long a1) {
     memcpy(b, a, 1000);
     __asm__ volatile("std\n rep movsb\n cld" : : "D"(b + 700), "S"(b + 500), "c"(300) : "memory");
     printf("backward %016llx\n", hash_buf(b, 1000));
+
+    // Short runs, which the element loop takes without the bulk stub: every count to 40, every element size, both directions, and for movs at
+    // distances either way where a copy sees its own output. One line per form, the counts hashed together with where the registers end.
+    for (unsigned k = 0; k < sizeof shorts / sizeof shorts[0]; k++)
+        for (int back = 0; back < 2; back++)
+            for (int dist = shorts[k].stos ? 0 : -9; dist <= (shorts[k].stos ? 0 : 9); dist += 3) {
+                uint64_t h = 0xcbf29ce484222325ULL;
+                for (uint64_t n = 0; n <= 40; n++) {
+                    memcpy(b, a, 1024);
+                    uint8_t *s = b + 400 + (back && n ? (n - 1) * shorts[k].size : 0), *d = s + (dist ? dist : 64);
+                    uint64_t left = n;
+                    shorts[k].run(&d, &s, &left, 0x1122334455667788ULL * (n + 1), back);
+                    h = (h ^ hash_buf(b, 1024) ^ (uint64_t)(d - b) << 40 ^ (uint64_t)(s - b) << 20 ^ left) * 0x100000001b3ULL;
+                }
+                printf("short %s %s %d %016llx\n", shorts[k].name, back ? "down" : "up", dist, h);
+            }
 
     double t = now();
     uint64_t rounds = 2000;

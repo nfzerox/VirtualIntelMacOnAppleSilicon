@@ -1821,15 +1821,28 @@ static void emit_monitor_op(const Insn *in) {
             ldst(1, 8, XZR, a);
             a.imm = end_off;
             ldst(1, 8, XZR, a);
-            if (is_save) {
+            if (is_save && is_xsave) {
                 a.imm = 0;
                 ldst(1, 8, S1, a);
                 ldst(0, 8, S1, a);
                 a.imm = end_off;
                 ldst(1, 8, S1, a);
                 ldst(0, 8, S1, a);
+            } else if (is_save) {
+                // fxsave writes its image from here, see emit_fx_inline, where the monitor's own write went to TCG for a frame holding page
+                // tables. These two stores keep that: sttr, which nothing else emits, tells the monitor on such a frame whose probe it is.
+                a.imm = 0;
+                ldst(1, 8, S1, a);
+                E(0xF8000800u | S0 << 5 | S1);
+                a.imm = end_off;
+                ldst(1, 8, S1, a);
+                add_imm(1, 0, 0, AD, S0, (u32)end_off);
+                E(0xF8000800u | AD << 5 | S1);
             }
+            u32 *fast = is_xsave ? 0 : emit_fx_inline(is_save, in->sz == 8);
             svc(in->op == OP_FXSAVE ? SVC_FXSAVE : in->op == OP_FXRSTOR ? SVC_FXRSTOR : in->op == OP_XSAVE ? SVC_XSAVE : SVC_XRSTOR);
+            if (fast)
+                *fast |= (u32)(tr_cc - fast) & 0x3ffffff;
             break;
         }
         default:

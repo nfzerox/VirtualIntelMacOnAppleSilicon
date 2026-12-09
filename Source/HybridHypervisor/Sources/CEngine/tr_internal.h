@@ -307,6 +307,7 @@ void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block ha
 bool tr_alignment_keeps(const Insn *in);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
+u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: fxsave and fxrstor at EL0, the monitor call the caller emits next as the slow path
 
 // Stub entry points, relative to the stubs region. Filled in by the Swift loader from the monitor image's symbols.
 extern u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;

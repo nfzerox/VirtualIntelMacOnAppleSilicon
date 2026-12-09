@@ -82,6 +82,7 @@ check_same shr16 t_shr16
 "$engine" "$images/t_shr16" 1 || fail=1
 "$engine" "$images/t_sse_scalar_lanes" || fail=1
 "$engine" "$images/t_bmi" > /dev/null && echo "pass bmi1/bmi2" || { echo "FAIL bmi1/bmi2"; fail=1; }
+"$engine" "$images/t_fx" > /dev/null && echo "pass fxsave and fxrstor round trips, both formats" || { echo "FAIL fxsave and fxrstor"; fail=1; }
 "$engine" "$images/t_vex" > /dev/null && echo "pass avx/avx2/fma3/f16c/sse4/mmx/gather" || { echo "FAIL avx/avx2/fma3/f16c/sse4/mmx/gather"; fail=1; }
 python3 "$here/test-shuffle-imm.py" > /dev/null && echo "pass every pshufd, pshuflw, pshufhw and shufps immediate" || { echo "FAIL shuffle immediates"; fail=1; }
 python3 "$here/test-align-checks.py" > /dev/null && echo "pass alignment faults with repeated checks left out" || { echo "FAIL alignment faults"; fail=1; }

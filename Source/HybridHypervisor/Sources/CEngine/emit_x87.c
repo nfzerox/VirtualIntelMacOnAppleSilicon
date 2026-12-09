@@ -804,3 +804,157 @@ void emit_x87(const Insn *in) {
     Addr state = {.base = CTX, .imm = offsetof(EngineCtx, fp_top)};
     ldst(0, 4, S3, state);
 }
+
+// fxsave and fxrstor without the monitor, which costs them a round trip each at every context switch. All they move is
+// in reach here: the x87 state in the context, FPSR and FPCR, the vector registers, and the image through its own
+// address, which the caller has probed at both ends. A save onto a frame holding page tables still goes to TCG, as when
+// the monitor wrote the image past the store traps: the caller's probes are sttr, which the monitor takes for that. On a
+// device no access here decodes, so that goes to TCG too. The monitor keeps what needs it: #NM, the CR4 and EFER
+// settings it leaves to QEMU, and an MXCSR image it must refuse. S0: the image. Returns the branch over the monitor
+// call, for the caller to land.
+u32 *emit_fx_inline(bool save, bool wide) {
+    enum { MRS_FPSR = 0xD53B4420u, MSR_FPSR = 0xD51B4420u, MSR_FPCR = 0xD51B4400u, STP = 0xA9000000u, LDP = 0xA9400000u, STR_Q = 0x3D800000u, LDR_Q = 0x3DC00000u };
+    Addr state = {.base = CTX, .imm = offsetof(EngineCtx, fp_top)}; // top, tags, fsw, fcw and fop: eight bytes together
+    Addr fip = {.base = CTX, .imm = offsetof(EngineCtx, fip)}, fdp = {.base = CTX, .imm = offsetof(EngineCtx, fdp)};
+    Addr fcs = {.base = CTX, .imm = offsetof(EngineCtx, fcs)}, fds = {.base = CTX, .imm = offsetof(EngineCtx, fds)};
+    Addr mxcsr = {.base = CTX, .imm = offsetof(EngineCtx, mxcsr)};
+    _Static_assert(offsetof(EngineCtx, fp_tags) == offsetof(EngineCtx, fp_top) + 1 && offsetof(EngineCtx, fsw) == offsetof(EngineCtx, fp_top) + 2 &&
+                       offsetof(EngineCtx, fcw) == offsetof(EngineCtx, fp_top) + 4 && offsetof(EngineCtx, fop) == offsetof(EngineCtx, fp_top) + 6,
+                   "emit_fx_inline moves these as one word");
+    u32 *slow[5];
+    unsigned slows = 0;
+    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
+    ubfx(1, S1, S1, 2, 2); // EM, TS
+    slow[slows++] = tr_cc;
+    cbz(1, 1, S1, 0);
+    if (tr_hybrid) {
+        ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr4)});
+        slow[slows++] = tr_cc;
+        tbz(0, S1, 9, 0); // OSFXSR
+        ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, efer)});
+        slow[slows++] = tr_cc;
+        tbz(1, S1, 14, 0); // FFXSR
+    }
+    if (save) {
+        ldst(1, 8, S3, state);
+        ubfx(1, S1, S3, 32, 16); // fcw
+        ubfx(1, S2, S3, 16, 16); // fsw, its TOP bits clear
+        ubfx(1, S4, S3, 0, 3);
+        logic_sh(1, 1, 0, S2, S2, S4, 0, 11);
+        logic_sh(1, 1, 0, S1, S1, S2, 0, 16);
+        ubfx(1, S2, S3, 8, 8); // the abridged tags
+        logic_sh(1, 1, 0, S1, S1, S2, 0, 32);
+        lsr_imm(1, S2, S3, 48); // fop
+        logic_sh(1, 1, 0, S1, S1, S2, 0, 48);
+        ldst(1, wide ? 8 : 4, S2, fip);
+        if (!wide) {
+            ldst(1, 2, S5, fcs);
+            logic_sh(1, 1, 0, S2, S2, S5, 0, 32);
+        }
+        E(STP | S2 << 10 | S0 << 5 | S1);
+        ldst(1, wide ? 8 : 4, S1, fdp);
+        if (!wide) {
+            ldst(1, 2, S5, fds);
+            logic_sh(1, 1, 0, S1, S1, S5, 0, 32);
+        }
+        ldst(1, 4, S2, mxcsr); // the control bits; the flags are FPSR's IOC DZC OFC UFC IXC, and IDC at bit 7
+        E(MRS_FPSR | S5);
+        ubfx(0, AD, S5, 0, 1);
+        logic_reg(0, 1, 0, S2, S2, AD);
+        ubfx(0, AD, S5, 1, 4);
+        logic_sh(0, 1, 0, S2, S2, AD, 0, 2);
+        ubfx(0, AD, S5, 7, 1);
+        logic_sh(0, 1, 0, S2, S2, AD, 0, 1);
+        movimm(AD, 0xFFFFULL << 32); // MXCSR_MASK
+        logic_reg(1, 1, 0, S2, S2, AD);
+        E(STP | 2u << 15 | S2 << 10 | S0 << 5 | S1);
+    } else {
+        ldst(1, 4, S1, (Addr){.base = S0, .imm = 24});
+        lsr_imm(0, S3, S1, 16);
+        slow[slows++] = tr_cc;
+        cbz(1, 0, S3, 0); // reserved MXCSR bits: #GP
+        if (!tr_hybrid) {
+            movimm(S3, 0x1F80);
+            logic_reg(0, 0, 1, S3, S3, S1);
+            slow[slows++] = tr_cc;
+            cbz(1, 0, S3, 0); // an unmasked exception could not trap: the monitor stops
+        }
+        E(LDP | S4 << 10 | S0 << 5 | S3);
+        ubfx(1, S5, S3, 27, 3); // TOP
+        ubfx(1, AD, S3, 32, 8);
+        logic_sh(1, 1, 0, S5, S5, AD, 0, 8);
+        ubfx(1, AD, S3, 16, 16);
+        movimm(S2, 0x3800);
+        logic_reg(1, 0, 1, AD, AD, S2);
+        logic_sh(1, 1, 0, S5, S5, AD, 0, 16);
+        ubfx(1, AD, S3, 0, 16);
+        logic_sh(1, 1, 0, S5, S5, AD, 0, 32);
+        ubfx(1, AD, S3, 48, 11);
+        logic_sh(1, 1, 0, S5, S5, AD, 0, 48);
+        ldst(1, 8, AD, (Addr){.base = S0, .imm = 16});
+        ldst(0, 8, S5, state);
+        ubfx(1, S2, S5, 0, 3);
+        if (wide) {
+            ldst(0, 8, S4, fip);
+            ldst(0, 8, AD, fdp);
+        } else {
+            ubfx(1, S5, S4, 0, 32);
+            ldst(0, 8, S5, fip);
+            lsr_imm(1, S5, S4, 32);
+            ldst(0, 2, S5, fcs);
+            ubfx(1, S5, AD, 0, 32);
+            ldst(0, 8, S5, fdp);
+            lsr_imm(1, S5, AD, 32);
+            ldst(0, 2, S5, fds);
+        }
+    }
+    // ST(i) is physical register (TOP + i) & 7. Its slot in the image: the significand, the sign and exponent, six bytes of zero.
+    int top = save ? S4 : S2, mm = S3, exp = save ? S2 : S4;
+    movimm(mm, offsetof(EngineCtx, mm));
+    add_reg(1, 0, 0, mm, CTX, mm, 0);
+    add_imm(1, 0, 0, exp, mm, offsetof(EngineCtx, fp_exp) - offsetof(EngineCtx, mm));
+    for (u32 i = 0; i < 8; i++) {
+        Addr m = {.base = mm, .index = top, .shift = 1, .reg_form = true}, e = {.base = exp, .index = top, .shift = 1, .reg_form = true};
+        if (save) {
+            ldst(1, 8, S1, m);
+            ldst(1, 2, S5, e);
+            E(STP | (4 + 2 * i) << 15 | S5 << 10 | S0 << 5 | S1);
+        } else {
+            E(LDP | (4 + 2 * i) << 15 | AD << 10 | S0 << 5 | S5);
+            ldst(0, 8, S5, m);
+            ldst(0, 2, AD, e);
+        }
+        if (i < 7) {
+            add_imm(0, 0, 0, top, top, 1);
+            ubfx(0, top, top, 0, 3);
+        }
+    }
+    for (u32 i = 0; i < 16; i++)
+        E((save ? STR_Q : LDR_Q) | (10 + i) << 10 | S0 << 5 | i);
+    if (!save) { // as the monitor's mxcsr_apply: FIZ from DAZ, FZ, RMode with RC's two bits the other way round, always AH and NEP
+        movimm(S4, 6);
+        ubfx(0, AD, S1, 6, 1);
+        logic_reg(0, 1, 0, S4, S4, AD);
+        ubfx(0, AD, S1, 15, 1);
+        logic_sh(0, 1, 0, S4, S4, AD, 0, 24);
+        ubfx(0, AD, S1, 13, 1);
+        logic_sh(0, 1, 0, S4, S4, AD, 0, 23);
+        ubfx(0, AD, S1, 14, 1);
+        logic_sh(0, 1, 0, S4, S4, AD, 0, 22);
+        E(MSR_FPCR | S4);
+        ubfx(0, S4, S1, 0, 1);
+        ubfx(0, AD, S1, 2, 4);
+        logic_sh(0, 1, 0, S4, S4, AD, 0, 1);
+        ubfx(0, AD, S1, 1, 1);
+        logic_sh(0, 1, 0, S4, S4, AD, 0, 7);
+        E(MSR_FPSR | S4);
+        lsr_imm(0, S4, S1, 6);
+        lsl_imm(0, S4, S4, 6);
+        ldst(0, 4, S4, mxcsr);
+    }
+    u32 *done = tr_cc;
+    b_rel(0);
+    for (unsigned i = 0; i < slows; i++)
+        x87_land(slow[i]);
+    return done;
+}
