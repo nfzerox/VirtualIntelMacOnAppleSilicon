@@ -25,6 +25,11 @@ static inline u64 rdtsc(void) {
     __asm__ volatile("rdtsc" : "=a"(a), "=d"(d));
     return (u64)d << 32 | a;
 }
+static inline u32 cpuid_eax(u32 leaf) {
+    u32 a = leaf, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return a;
+}
 static inline void wrmsr(u32 m, u64 v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((u32)v), "d"((u32)(v >> 32))); }
 static inline u64 rdmsr(u32 m) {
     u32 a, d;
@@ -891,6 +896,21 @@ static void test_devices(u64 root) {
     for (u64 i = 0; i < n; i++)
         outl(0x80, 0);
     kprintf("measure port write through the host: %d ns\n", (rdtsc() - t) / n);
+    // A leaf asked again is answered in the monitor, so an answer the host changes must still arrive. 0x8FFFFFFF is the test machines' own leaf,
+    // this device's first register, which only a call to the host can write. Leaves 0 and 8 fall in one slot of what the monitor keeps.
+    // The first pass translates between the calls, which is a host call each time: only the later ones are answered from what was kept.
+    for (u32 pass = 0; pass < 3; pass++) {
+        d[0] = 7 + pass;
+        u32 before = cpuid_eax(0x8FFFFFFF), again = cpuid_eax(0x8FFFFFFF);
+        d[0] = 20 + pass;
+        CHECK(before == 7 + pass && again == before && cpuid_eax(0x8FFFFFFF) == 20 + pass, "cpuid behind the host: %x %x", (u64)before, (u64)again);
+        u32 zero = cpuid_eax(0), eight = cpuid_eax(8);
+        CHECK(zero == 1 && eight == 0 && cpuid_eax(0) == 1 && cpuid_eax(8) == 0, "cpuid leaves mixed: %x %x", (u64)zero, (u64)eight);
+    }
+    t = rdtsc();
+    for (u64 i = 0; i < n; i++)
+        (void)cpuid_eax(1);
+    kprintf("measure cpuid, one leaf repeated: %d ns\n", (rdtsc() - t) / n);
     kprintf("PASS devices\n");
 }
 

@@ -75,7 +75,7 @@ final class CAPIHarness {
             write_msr: { _, _, _ in true },
             cpuid: { _, leaf, subleaf, out in
                 let v = CPUIDModel.answer(leaf: leaf, subleaf: subleaf)
-                out?[0] = v.eax
+                out?[0] = leaf == 0x8FFF_FFFF ? UInt32(truncatingIfNeeded: CAPIHarness.current!.deviceRegisters[0xFEB0_0000] ?? 0) : v.eax  // as KernelGuest
                 out?[1] = v.ebx
                 out?[2] = v.ecx
                 out?[3] = v.edx
