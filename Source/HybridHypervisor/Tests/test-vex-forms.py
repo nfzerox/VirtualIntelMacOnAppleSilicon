@@ -117,7 +117,7 @@ for order in ("132", "213", "231"):
             for t in ("ss", "sd"):
                 rvm(kind + order + t, sizes="x")
 # ---- scalar ----
-for mn in "vaddss vaddsd vsubss vsubsd vmulss vmulsd vdivss vdivsd vminss vminsd vmaxss vmaxsd vsqrtss vsqrtsd vcvtss2sd vcvtsd2ss".split():
+for mn in "vaddss vaddsd vsubss vsubsd vmulss vmulsd vdivss vdivsd vminss vminsd vmaxss vmaxsd vsqrtss vsqrtsd vrcpss vrsqrtss vcvtss2sd vcvtsd2ss".split():
     rvm(mn, sizes="x")
 for mn in "vmovss vmovsd vmovlhps vmovhlps".split():
     rvm(mn, sizes="x", mem=False)
@@ -139,7 +139,7 @@ for imm in (0, 1, 2, 5, 8, 12, 17, 22, 31):
     for mn in "vcmpps vcmppd".split():
         rvmi(mn, [imm])
 # ---- two operands ----
-for mn in """vsqrtps vsqrtpd vcvtdq2ps vcvtps2dq vcvttps2dq vmovaps vmovups vmovapd vmovupd vmovdqa vmovdqu vmovshdup vmovsldup vmovddup vpabsb vpabsw
+for mn in """vrcpps vrsqrtps vsqrtps vsqrtpd vcvtdq2ps vcvtps2dq vcvttps2dq vmovaps vmovups vmovapd vmovupd vmovdqa vmovdqu vmovshdup vmovsldup vmovddup vpabsb vpabsw
 vpabsd vptest vtestps vtestpd""".split():
     rm(mn)
 rm("vphminposuw", sizes="x")
