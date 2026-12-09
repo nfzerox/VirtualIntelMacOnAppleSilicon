@@ -1962,6 +1962,8 @@ static void emit_vex_fma_packed_lane(int dst, int a, int b, int c, int var, bool
             fmov_to_d(V_S0, S0);
             ins_x(V_S0, 1, S0);
         }
+        RRR(0x4E20E400u | sz, V_S2, c, c); // fcmeq: a NaN addend passes through with its sign, as on a CPU, so only numbers are negated
+        RRR(0x4E201C00u, V_S0, V_S0, V_S2);
         RRR(0x6E201C00u, dst, c, V_S0); // eor sign bits
     } else if (negate) {
         RR(0x6EA0F800u | sz, dst, c); // fneg
@@ -2754,8 +2756,7 @@ void emit_vex(const Insn *in, int live) {
                         : (var == 0xB) ? 0x1F208000u // fnmsub: -c + a*b
                         : 0x1F200000u;               // fnmadd: -c - a*b
                 E(enc | ftype | (u32)b << 16 | (u32)c << 10 | (u32)a << 5 | (u32)V_S0);
-                vmov(d, vvvv); // VEX scalar preserves upper XMM lanes from vvvv!
-                ins_elem(d, 0, V_S0, 0, W ? 8 : 4);
+                ins_elem(d, 0, V_S0, 0, W ? 8 : 4); // the upper lanes stay the destination's: it is the first operand here, not vvvv
                 ymm_hi_zero(d);
             } else {
                 Halves op3 = vex_rm(in, V_VA, V_VB);
