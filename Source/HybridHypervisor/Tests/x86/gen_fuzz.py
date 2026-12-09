@@ -581,6 +581,14 @@ for op in ["shld", "shrd"]:
     form(f"{op}l %cl,r flags dead", [f"{op}l %cl,%ebx,%eax", "testl %eax,%eax"], ALL & ~F_A)
     form(f"{op}l %cl,r same", [f"{op}l %cl,%eax,%eax", "testl %eax,%eax"], ALL & ~F_A)
 
+# rcpps and rsqrtps are held to Rosetta too, whose results Tests/recip-tables.py reads back. xmm9 and xmm12 keep these out of
+# compat/gen_fuzz32.py's set, whose reference is TCG: that divides exactly, and its transcript is a recorded one.
+for op in ("rcp", "rsqrt"):
+    for t in ("ps", "ss"):
+        form(f"{op}{t} x,x", f"{op}{t} %xmm2,%xmm9", ALL, FP)
+        form(f"{op}{t} m,x", f"{op}{t} 32(%r15),%xmm9", ALL, FP)
+        form(f"{op}{t} same", f"{op}{t} %xmm12,%xmm12", ALL, FP)
+
 # New forms go here, at the end: a form's index seeds its inputs, so one in the middle changes what all later ones are tried on.
 out = [".text", ".globl _fuzz_forms", ".p2align 4"]
 for i, (name, body, mask, kind) in enumerate(forms):

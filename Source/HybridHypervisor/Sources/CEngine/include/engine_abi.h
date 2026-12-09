@@ -39,6 +39,7 @@
 #define CTX_SLOT (64ULL << 10)
 #define OFF_CTX_END (10ULL << 20) // 4 MB = 64 * 64 KB
 #define OFF_MON_CPU (10ULL << 20) // EL1 rw: per vCPU, CTX_SLOT apart too (10..14 MB), the monitor's own state and stack
+#define OFF_CONST (14ULL << 20) // EL0 ro: tables translated code reads, as it cannot read its own code cache (14..16 MB). recip.h's come first
 #define OFF_PT (16ULL << 20) // EL1 rw: static hole tables (16..20 MB)
 #define PT_STATIC_BYTES (4ULL << 20)
 // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).

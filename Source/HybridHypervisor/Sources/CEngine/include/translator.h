@@ -34,6 +34,7 @@ typedef struct {
     bool retain_shared_dead; // experimental/default off: preserve existing shared candidate hints across private-only resets
     bool profile_compile_inputs; // opt-in inert full-population analyzed-input recurrence census
     bool page_rep; // experimental/default off: new page-service stubs, otherwise scalar; never old bulk
+    bool recip_tables; // rcpps and rsqrtps from recip.h's tables even where FEAT_AFP has them in an instruction: what a host without it runs, for Tests/test-recip.py
 } TrConfig;
 
 typedef struct {

@@ -1163,8 +1163,6 @@ static void test_shared_return(u64 root) {
     CHECK(shared_run_with_stack(b, root) == 21);
 }
 
-// rcpps and rsqrtps as TCG computes them: exact, against divps and sqrtps here, with no flag raised even where those
-// raise one.
 // The TSC deadline goes to the APIC with no step on TCG, whose stand-in here would leave this alone. r13 0: nothing
 // played.
 static void test_tsc_deadline(void) {
@@ -1176,60 +1174,46 @@ static void test_tsc_deadline(void) {
     command(17); // the harness checks what reached it
 }
 
+// rcpps and rsqrtps as Rosetta computes them, which recip.h describes: twelve bits out of a table, and no flag raised for
+// any input. The scalar forms change the low lane alone. TCG still divides exactly, so the two differ in the low bits.
 static void test_reciprocals(void) {
     static const u32 values[12]
         __attribute__((aligned(16))) = {0x3F800000, 0x40490FDB, 0xC0000000, 0x00000000, 0x80000000, 0x7F800000,
                                         0xFF800000, 0x7FC00001, 0x7F800001, 0x00000001, 0x3EAAAAAB, 0x7F7FFFFF};
+    static const u32 want[2][12] = {{0x3F7FF000, 0x3EA30000, 0xBEFFF000, 0x7F800000, 0xFF800000, 0x00000000,
+                                     0x80000000, 0x7FC00001, 0x7FC00001, 0x7F800000, 0x40400000, 0x00000000},
+                                    {0x3F7FF000, 0x3F107000, 0xFFC00000, 0x7F800000, 0xFF800000, 0x00000000,
+                                     0xFFC00000, 0x7FC00001, 0x7FC00001, 0x7F800000, 0x3FDDB000, 0x1F800800}};
     static const u32 ones[4] __attribute__((aligned(16))) = {0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000};
     for (int at = 0; at < 12; at += 4) {
-        u32 got[4] __attribute__((aligned(16))), want[4] __attribute__((aligned(16))),
-            scalar[4] __attribute__((aligned(16)));
-        u32 before, after, clean = 0x1F80;
+        u32 got[4] __attribute__((aligned(16))), scalar[4] __attribute__((aligned(16)));
+        u32 after, clean = 0x1F80;
         __asm__ volatile("ldmxcsr %0" : : "m"(clean));
         __asm__ volatile("movaps %2, %%xmm1\n rcpps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n stmxcsr %1\n"
-                         : "=m"(got), "=m"(before)
+                         : "=m"(got), "=m"(after)
                          : "m"(values[at])
                          : "xmm1", "xmm2");
-        CHECK(before == clean);
-        __asm__ volatile("movaps %1, %%xmm2\n divps %2, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm2");
+        CHECK(after == clean);
         for (int i = 0; i < 4; i++)
-            CHECK(got[i] == want[i]);
-        __asm__ volatile("ldmxcsr %0" : : "m"(clean));
+            CHECK(got[i] == want[0][at + i]);
         __asm__ volatile("movaps %2, %%xmm1\n rsqrtps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n stmxcsr %1\n"
                          : "=m"(got), "=m"(after)
                          : "m"(values[at])
                          : "xmm1", "xmm2");
         CHECK(after == clean);
-        __asm__ volatile("sqrtps %2, %%xmm1\n movaps %1, %%xmm2\n divps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm1", "xmm2");
         for (int i = 0; i < 4; i++)
-            CHECK(got[i] == want[i]);
-        // Scalar: only the low lane.
-        __asm__ volatile("ldmxcsr %0" : : "m"(clean));
+            CHECK(got[i] == want[1][at + i]);
         __asm__ volatile("movaps %1, %%xmm2\n rcpss %2, %%xmm2\n movaps %%xmm2, %0\n"
                          : "=m"(scalar)
                          : "m"(ones), "m"(values[at])
                          : "xmm2");
-        __asm__ volatile("movaps %1, %%xmm2\n divps %2, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
+        CHECK(scalar[0] == want[0][at] && scalar[1] == ones[1] && scalar[2] == ones[2] && scalar[3] == ones[3]);
+        __asm__ volatile("movaps %2, %%xmm2\n rsqrtss %3, %%xmm2\n movaps %%xmm2, %0\n stmxcsr %1\n"
+                         : "=m"(scalar), "=m"(after)
                          : "m"(ones), "m"(values[at])
                          : "xmm2");
-        CHECK(scalar[0] == want[0] && scalar[1] == ones[1] && scalar[2] == ones[2] && scalar[3] == ones[3]);
-        __asm__ volatile("movaps %1, %%xmm2\n rsqrtss %2, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(scalar)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm2");
-        __asm__ volatile("sqrtps %2, %%xmm1\n movaps %1, %%xmm2\n divps %%xmm1, %%xmm2\n movaps %%xmm2, %0\n"
-                         : "=m"(want)
-                         : "m"(ones), "m"(values[at])
-                         : "xmm1", "xmm2");
-        CHECK(scalar[0] == want[0] && scalar[1] == ones[1]);
-        __asm__ volatile("ldmxcsr %0" : : "m"(clean));
+        CHECK(scalar[0] == want[1][at] && scalar[1] == ones[1] && scalar[2] == ones[2] && scalar[3] == ones[3]);
+        CHECK(after == clean);
     }
 }
 
