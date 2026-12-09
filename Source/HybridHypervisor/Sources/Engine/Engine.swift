@@ -1358,6 +1358,27 @@ public final class Engine {
             }
         }
     }
+
+    /// The upper halves of the first YMM_PINNED registers are in vector registers, not in the context: see engine_abi.h.
+    func readPinnedYMM(into s: inout EngineX86State) {
+        withUnsafeMutableBytes(of: &s.ymm_hi) { out in
+            for i in 0..<Int(YMM_PINNED) {
+                var value = hv_simd_fp_uchar16_t()
+                hv_vcpu_get_simd_fp_reg(vcpu, hv_simd_fp_reg_t(rawValue: HV_SIMD_FP_REG_Q0.rawValue + UInt32(V_YMM_HI) + UInt32(i)), &value)
+                withUnsafeBytes(of: value) { (out.baseAddress! + i * 16).copyMemory(from: $0.baseAddress!, byteCount: 16) }
+            }
+        }
+    }
+
+    func writePinnedYMM(from s: EngineX86State) {
+        var copy = s
+        withUnsafeBytes(of: &copy.ymm_hi) { input in
+            for i in 0..<Int(YMM_PINNED) {
+                let value = input.loadUnaligned(fromByteOffset: i * 16, as: hv_simd_fp_uchar16_t.self)
+                hv_vcpu_set_simd_fp_reg(vcpu, hv_simd_fp_reg_t(rawValue: HV_SIMD_FP_REG_Q0.rawValue + UInt32(V_YMM_HI) + UInt32(i)), value)
+            }
+        }
+    }
 }
 
 func hvCheck(_ what: String, _ call: () -> hv_return_t) throws {

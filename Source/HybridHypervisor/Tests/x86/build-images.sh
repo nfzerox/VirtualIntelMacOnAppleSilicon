@@ -56,6 +56,11 @@ clang "${kflags[@]}" -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$
 ld -arch x86_64 -preload -e _kstart -no_uuid -pagezero_size 0 -segaddr __TEXT 0xFFFF800000100000 -segaddr __DATA 0xFFFF800000800000 \
     -o "$out/hybrid" "$out/kentry.o" "$out/hybrid.o"
 
+# ymm registers across the host's state round trips and xsave: see the file.
+clang "${kflags[@]}" -mavx2 -mxsave -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$here/kernel/ymm-state.c" -o "$out/ymm-state.o"
+ld -arch x86_64 -preload -e _kstart -no_uuid -pagezero_size 0 -segaddr __TEXT 0xFFFF800000100000 -segaddr __DATA 0xFFFF800000800000 \
+    -o "$out/ymm-state" "$out/kentry.o" "$out/ymm-state.o"
+
 # 32-bit code: the compat kernel's payload, with the fuzz forms and test-i386, linked flat since no linker here takes i386, into a kernel that runs it in compatibility mode.
 c=$here/compat
 f32=(-target i386-unknown-none-elf -march=pentium4 -mfpmath=sse -fno-pic -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlibinc -w

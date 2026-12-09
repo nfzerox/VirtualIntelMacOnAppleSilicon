@@ -19,6 +19,9 @@ register EngineCtx *c __asm__("x18");
 void mon_hvc(void);
 void mon_fp_save(void *);
 void mon_fp_restore(void *);
+void mon_ymm_save(void *);
+void mon_ymm_restore(void *);
+_Static_assert(YMM_PINNED == 8 && V_YMM_HI == 16, "update mon_ymm_save and mon_ymm_restore in Monitor/vectors.s");
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
 
