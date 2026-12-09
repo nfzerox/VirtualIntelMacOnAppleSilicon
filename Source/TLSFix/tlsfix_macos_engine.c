@@ -240,7 +240,9 @@ static int trust_is_pinned_locked(SecTrustRef t) {
 
 typedef struct { size_t Length; uint8_t *Data; } VIMCssmData;
 
-static int trust_leaf_matches_verified(SecTrustRef t) {
+// The leaf certificate's DER bytes, from the trust's certificates or, before
+// an evaluation, its result chain. NULL when neither is available.
+static CFDataRef copy_leaf_der(SecTrustRef t) {
     typedef SecCertificateRef (*GetAtIdxFn)(SecTrustRef, CFIndex);
     typedef CFIndex (*GetCountFn)(SecTrustRef);
     typedef CFDataRef (*CopyDataFn)(SecCertificateRef);
@@ -272,28 +274,25 @@ static int trust_leaf_matches_verified(SecTrustRef t) {
             leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chainFromRes, 0);
         }
     }
-    if (!leaf) {
-        if (chainFromRes) CFRelease(chainFromRes);
-        return 0;
-    }
-    unsigned char digest[32];
-    int haveDigest = 0;
-    if (copyData) {
-        CFDataRef d = copyData(leaf);
-        if (d && CFDataGetLength(d) > 0) {
-            SHA256(CFDataGetBytePtr(d), (size_t)CFDataGetLength(d), digest);
-            haveDigest = 1;
-        }
-        if (d) CFRelease(d);
-    } else if (getData) {
+    CFDataRef der = NULL;
+    if (leaf && copyData) {
+        der = copyData(leaf);
+    } else if (leaf && getData) {
         VIMCssmData cd = {0, NULL};
-        if (getData(leaf, &cd) == errSecSuccess && cd.Data && cd.Length > 0) {
-            SHA256(cd.Data, cd.Length, digest);
-            haveDigest = 1;
-        }
+        if (getData(leaf, &cd) == errSecSuccess && cd.Data && cd.Length > 0)
+            der = CFDataCreate(NULL, cd.Data, (CFIndex)cd.Length);
     }
     if (chainFromRes) CFRelease(chainFromRes);
-    if (!haveDigest) return 0;
+    if (der && CFDataGetLength(der) <= 0) { CFRelease(der); der = NULL; }
+    return der;
+}
+
+static int trust_leaf_matches_verified(SecTrustRef t) {
+    CFDataRef der = copy_leaf_der(t);
+    if (!der) return 0;
+    unsigned char digest[32];
+    SHA256(CFDataGetBytePtr(der), (size_t)CFDataGetLength(der), digest);
+    CFRelease(der);
     int found = 0;
     pthread_mutex_lock(&gLock);
     for (unsigned i = 0; i < gVerifiedCertCount; i++) {
@@ -301,6 +300,34 @@ static int trust_leaf_matches_verified(SecTrustRef t) {
     }
     pthread_mutex_unlock(&gLock);
     return found;
+}
+
+CFDictionaryRef tlsfix_sh_copy_extended_result(SecTrustRef t) {
+    // Only for a trust whose chain LibreSSL verified: SecTrustEvaluate answered
+    // it without the legacy evaluator, so the framework has no extended result.
+    // Its one field callers read, the leaf subject's organization, comes from
+    // that verified leaf. EV status is not claimed.
+    if (!tlsfix_sh_trust_verified(t)) return NULL;
+    CFStringRef *orgKey = (CFStringRef *)tlsfix_orig_sym("kSecTrustOrganizationName");
+    if (!orgKey || !*orgKey) return NULL;
+    CFDataRef der = copy_leaf_der(t);
+    if (!der) return NULL;
+    const unsigned char *p = CFDataGetBytePtr(der);
+    X509 *leaf = d2i_X509(NULL, &p, CFDataGetLength(der));
+    CFRelease(der);
+    if (!leaf) return NULL;
+    char org[256];
+    int n = X509_NAME_get_text_by_NID(X509_get_subject_name(leaf), NID_organizationName, org, sizeof(org));
+    X509_free(leaf);
+    if (n <= 0) return NULL;
+    CFStringRef value = CFStringCreateWithCString(NULL, org, kCFStringEncodingUTF8);
+    if (!value) return NULL;
+    const void *keys[] = { *orgKey };
+    const void *vals[] = { value };
+    CFDictionaryRef d = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+                                           &kCFTypeDictionaryValueCallBacks);
+    CFRelease(value);
+    return d;
 }
 
 int tlsfix_sh_trust_verified(SecTrustRef t) {

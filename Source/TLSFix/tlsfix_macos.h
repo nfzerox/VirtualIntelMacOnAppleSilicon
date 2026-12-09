@@ -109,6 +109,7 @@ int       tlsfix_ossl_init(VIMShadow *s);
 int       tlsfix_sh_build_trust(VIMShadow *s, SecTrustRef *trust);
 CFArrayRef tlsfix_sh_cert_array(VIMShadow *s);
 int       tlsfix_sh_trust_verified(SecTrustRef t);
+CFDictionaryRef tlsfix_sh_copy_extended_result(SecTrustRef t);
 void      tlsfix_sh_forget_trust(SecTrustRef t);
 void      tlsfix_sh_mark_pinned(SecTrustRef t);
 void      tlsfix_sh_abort(VIMShadow *s);
