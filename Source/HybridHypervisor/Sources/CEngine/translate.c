@@ -1558,8 +1558,10 @@ static void emit_monitor_op(const Insn *in) {
             add_reg(1, 0, 0, S0, S0, S1, 0);
             mov_reg(0, 0, S0);
             lsr_imm(1, 2, S0, 32);
-            if (in->op == OP_RDTSCP)
-                mov_reg(0, 1, XZR); // IA32_TSC_AUX reads as zero here, as the monitor's SVC_RDTSCP had it
+            if (in->op == OP_RDTSCP) {
+                a.imm = __builtin_offsetof(EngineCtx, tsc_aux);
+                ldst(1, 4, 1, a); // low 32 bits of IA32_TSC_AUX into ECX (zero-extending RCX)
+            }
             break;
         }
         case OP_RDMSR:

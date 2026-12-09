@@ -989,6 +989,31 @@ static void test_fbt_int3(void) {
     kprintf("PASS kernel int3 with the handler emulating push rbp\n");
 }
 
+static void test_tsc_aux(void) {
+    u64 aux = 0xDEADBEEFCAFEBABEULL;
+    u32 lo, hi;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    CHECK(aux == 0 && rdmsr(0xC0000103) == 0, "initial tsc_aux %x / %x", aux, rdmsr(0xC0000103));
+    u64 t0 = ((u64)hi << 32) | lo;
+
+    wrmsr(0xC0000103, 0x12345678ULL);
+    CHECK(rdmsr(0xC0000103) == 0x12345678ULL, "rdmsr tsc_aux %x", rdmsr(0xC0000103));
+    aux = 0xDEADBEEFCAFEBABEULL;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    u64 t1 = ((u64)hi << 32) | lo;
+    CHECK(aux == 0x12345678ULL, "rdtscp aux %x", aux);
+    CHECK(t1 >= t0, "rdtscp went backwards");
+
+    wrmsr(0xC0000103, 0xAABBCCDD87654321ULL);
+    CHECK(rdmsr(0xC0000103) == 0xAABBCCDD87654321ULL, "rdmsr tsc_aux 64b %x", rdmsr(0xC0000103));
+    aux = 0xFFFFFFFFFFFFFFFFULL;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    CHECK(aux == 0x87654321ULL, "rdtscp aux low32 %x", aux);
+
+    wrmsr(0xC0000103, 0);
+    kprintf("PASS IA32_TSC_AUX and rdtscp\n");
+}
+
 static void test_exception_cost(void) {
     fault_mode = M_EXIT_ON_FAULT;
     u64 n = 2000000, t = rdtsc();
@@ -1021,6 +1046,7 @@ void kmain(u64 ram) {
     test_pt_churn(a);
     test_many_spaces(a);
     test_timer();
+    test_tsc_aux();
     test_apic(a);
     test_devices(a);
     kprintf("done, %d failures\n", (u64)fails);

@@ -199,8 +199,21 @@ static void test_fallback_state(void) {
     CHECK(r15 == 0xF15F15F15F15F15ULL);
     CHECK(back[0] == xmm[0] && back[1] == xmm[1]);
 
+    // IA32_TSC_AUX is monitor-owned in hybrid mode (no fallback) and survives a fallback round-trip.
+    __asm__ volatile("wrmsr" : : "c"(0xC0000103u), "a"(0xCAFE0042u), "d"(0u));
+    u64 aux = ~0ULL;
+    u32 tsc_lo, tsc_hi;
+    __asm__ volatile("rdtscp" : "=a"(tsc_lo), "=d"(tsc_hi), "+c"(aux));
+    CHECK(aux == 0xCAFE0042ULL);
+
     // Other kinds of stop: x87, far return, an MSR the APIC owns, hlt, cr8.
     __asm__ volatile("mov $0, %%r13\n mov $2, %%r14\n .byte 0xD9, 0xF0\n" : : : "r13", "r14"); // f2xm1, which TCG runs
+    aux = ~0ULL;
+    __asm__ volatile("rdtscp" : "=a"(tsc_lo), "=d"(tsc_hi), "+c"(aux));
+    CHECK(aux == 0xCAFE0042ULL);
+    __asm__ volatile("rdmsr" : "=a"(tsc_lo), "=d"(tsc_hi) : "c"(0xC0000103u));
+    CHECK(tsc_lo == 0xCAFE0042u && tsc_hi == 0u);
+    __asm__ volatile("wrmsr" : : "c"(0xC0000103u), "a"(0u), "d"(0u));
     __asm__ volatile("mov $0, %%r13\n mov $1, %%r14\n hlt\n" : : : "r13", "r14");
     u64 rax = 0;
     __asm__ volatile("mov $5, %%r13\n mov $4, %%r14\n mov %%cr8, %%rax\n" : "=a"(rax) : : "r13", "r14");

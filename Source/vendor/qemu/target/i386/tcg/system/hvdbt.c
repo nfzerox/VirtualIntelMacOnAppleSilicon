@@ -697,6 +697,7 @@ static void hvdbt_put_state(CPUState *cs)
     s.fs_base = env->segs[R_FS].base;
     s.gs_base = env->segs[R_GS].base;
     s.kernel_gs_base = env->kernelgsbase;
+    s.tsc_aux = env->tsc_aux;
     s.gdt_base = env->gdt.base;
     s.gdt_limit = env->gdt.limit;
     s.idt_base = env->idt.base;
@@ -884,6 +885,7 @@ static void hvdbt_get_state(CPUState *cs)
     env->sysenter_esp = s.sysenter_esp;
     env->sysenter_eip = s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
+    env->tsc_aux = s.tsc_aux;
     env->gdt.base = s.gdt_base;
     env->gdt.limit = s.gdt_limit;
     env->idt.base = s.idt_base;
