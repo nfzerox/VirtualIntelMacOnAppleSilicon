@@ -198,13 +198,126 @@ static void pack(const Insn *in, u32 base, u32 base2) {
     vmov(d, V_S0);
 }
 
-static void lanes32(const Insn *in, int src1, int src2) {
-    int imm = (int)in->imm;
-    ins_elem(V_S0, 0, src1, imm & 3, 4);
-    ins_elem(V_S0, 1, src1, (imm >> 2) & 3, 4);
-    ins_elem(V_S0, 2, src2, (imm >> 4) & 3, 4);
-    ins_elem(V_S0, 3, src2, (imm >> 6) & 3, 4);
-    vmov(in->reg, V_S0);
+// Shuffles by immediate, with no constant and no chain of inserts through a scratch register: consecutive shuffles then run side by side.
+// A half is the low or the high 64 bits of a register. NEON has most pairs of lanes in one instruction, and one more joins two halves.
+typedef struct {
+    int reg;
+    bool high;
+} Half;
+
+static Half lane_pair(int x, int i, int j, int tmp) {
+    static const struct {
+        u8 i, j, high;
+        u32 op;
+    } one[] = {
+        {0, 0, 0, 0x4E803800u}, // zip1: 0 0 1 1
+        {1, 1, 0, 0x4E806800u}, // trn2: 1 1 3 3
+        {2, 2, 0, 0x4E807800u}, // zip2: 2 2 3 3
+        {3, 3, 1, 0x4E807800u},
+        {0, 2, 0, 0x4E801800u}, // uzp1: 0 2 0 2
+        {1, 3, 0, 0x4E805800u}, // uzp2: 1 3 1 3
+    };
+    if (j == i + 1 && !(i & 1))
+        return (Half){x, i == 2};
+    for (unsigned k = 0; k < sizeof one / sizeof one[0]; k++)
+        if (one[k].i == i && one[k].j == j) {
+            RRR(one[k].op, tmp, x, x);
+            return (Half){tmp, one[k].high};
+        }
+    if ((i ^ j) == 1) { // rev64: 1 0 3 2
+        RR(0x4EA00800u, tmp, x);
+        return (Half){tmp, i == 3};
+    }
+    if (j == ((i + 1) & 3)) { // ext #4: 1 2 3 0
+        E(0x6E002000u | (u32)x << 16 | (u32)x << 5 | (u32)tmp);
+        return (Half){tmp, i == 3};
+    }
+    E(0x4E040400u | (u32)i << 19 | (u32)x << 5 | (u32)tmp); // dup, then the one lane that differs
+    ins_elem(tmp, 1, x, j, 4);
+    return (Half){tmp, false};
+}
+
+// rd = {a[imm 1:0], a[imm 3:2], b[imm 5:4], b[imm 7:6]}, 32-bit lanes: shufps, and pshufd with a and b the same.
+static void shuffle32(int rd, int a, int b, int imm) {
+    int i0 = imm & 3, i1 = imm >> 2 & 3, i2 = imm >> 4 & 3, i3 = imm >> 6 & 3;
+    if (a == b) {
+        if (i0 == i1 && i1 == i2 && i2 == i3) {
+            E(0x4E040400u | (u32)i0 << 19 | (u32)a << 5 | (u32)rd); // dup
+            return;
+        }
+        if (i1 == ((i0 + 1) & 3) && i2 == ((i0 + 2) & 3) && i3 == ((i0 + 3) & 3)) { // a rotation, the identity among them
+            if (i0 == 0)
+                vmov(rd, a);
+            else
+                E(0x6E000000u | (u32)a << 16 | (u32)(4 * i0) << 11 | (u32)a << 5 | (u32)rd);
+            return;
+        }
+        u32 op = imm == 0x50 ? 0x4E803800u : imm == 0xFA ? 0x4E807800u : imm == 0xA0 ? 0x4E802800u : imm == 0xF5 ? 0x4E806800u : 0; // zip1, zip2, trn1, trn2
+        if (op) {
+            RRR(op, rd, a, a);
+            return;
+        }
+        if (imm == 0xB1) {
+            RR(0x4EA00800u, rd, a); // rev64
+            return;
+        }
+    }
+    if (imm == 0x88 || imm == 0xDD) {
+        RRR(imm == 0x88 ? 0x4E801800u : 0x4E805800u, rd, a, b); // uzp1, uzp2
+        return;
+    }
+    Half l = lane_pair(a, i0, i1, V_S0), h = lane_pair(b, i2, i3, V_S1);
+    if (l.high == h.high) {
+        RRR(l.high ? 0x4EC07800u : 0x4EC03800u, rd, l.reg, h.reg); // zip2.2d, zip1.2d
+    } else if (l.high) {
+        E(0x6E004000u | (u32)h.reg << 16 | (u32)l.reg << 5 | (u32)rd); // ext #8: the high half of l, then the low half of h
+    } else if (rd == h.reg) {
+        ins_elem(rd, 0, l.reg, 0, 8);
+    } else {
+        vmov(rd, l.reg);
+        ins_elem(rd, 1, h.reg, 1, 8);
+    }
+}
+
+// pshuflw and pshufhw: four 16-bit lanes of one half, the other half kept.
+static void shuffle16(int rd, int s, int imm, bool high) {
+    int idx[4] = {imm & 3, imm >> 2 & 3, imm >> 4 & 3, imm >> 6 & 3}, base = high ? 4 : 0;
+    if (imm == 0xE4) {
+        vmov(rd, s);
+        return;
+    }
+    u32 op = imm == 0x1B   ? 0x0E600800u // rev64.4h
+             : imm == 0xB1 ? 0x2E600800u // rev32.4h
+             : imm == 0x50 ? 0x0E403800u // zip1
+             : imm == 0xFA ? 0x0E407800u // zip2
+             : imm == 0x88 ? 0x0E401800u // uzp1
+             : imm == 0xDD ? 0x0E405800u // uzp2
+             : imm == 0xA0 ? 0x0E402800u // trn1
+             : imm == 0xF5 ? 0x0E406800u // trn2
+                           : 0;
+    int rot = imm == 0x39 ? 2 : imm == 0x4E ? 4 : imm == 0x93 ? 6 : 0;
+    if (idx[0] == idx[1] && idx[1] == idx[2] && idx[2] == idx[3]) {
+        E(0x0E020400u | (u32)(base + idx[0]) << 18 | (u32)s << 5 | V_S0); // dup.4h
+    } else if (op || rot) {
+        int x = s;
+        if (high) {
+            E(0x6E004000u | (u32)s << 16 | (u32)s << 5 | V_S1); // the high half, low
+            x = V_S1;
+        }
+        if (rot)
+            E(0x2E000000u | (u32)x << 16 | (u32)rot << 11 | (u32)x << 5 | V_S0); // ext.8b
+        else if (imm == 0x1B || imm == 0xB1)
+            RR(op, V_S0, x);
+        else
+            RRR(op, V_S0, x, x);
+    } else {
+        E(0x0E020400u | (u32)(base + idx[0]) << 18 | (u32)s << 5 | V_S0);
+        for (int k = 1; k < 4; k++)
+            if (idx[k] != idx[0])
+                ins_elem(V_S0, k, s, base + idx[k], 2);
+    }
+    vmov(rd, s);
+    ins_elem(rd, high, V_S0, 0, 8);
 }
 
 // pmovmskb, movmskps and movmskpd: gather sign bits through a multiply, no NZCV.
@@ -1045,6 +1158,8 @@ void emit_sse(const Insn *in, int live) {
             bool x = in->sz == 8, isd = pfx == 0xF2;
             int s = src_op(in, isd ? 3 : 2, false);
             u32 frint = (opc == 0x2C ? (x ? 0x1E294000u : 0x1E284000u) : (x ? 0x1E29C000u : 0x1E28C000u)) | (isd ? 1u << 22 : 0);
+            if (tr_fpcr_merges_scalar)
+                E(0x6F00E400u | V_S0); // movi #0: under NEP a scalar result keeps its register's upper lanes, which would chain every conversion to the one before
             RR(frint, V_S0, s);
             RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), S0, V_S0);
             if (x)
@@ -1281,17 +1396,11 @@ void emit_sse(const Insn *in, int live) {
                 bad(in, "pshufw (MMX)");
                 break;
             }
-            int s = src_op(in, 4, true), imm = (int)in->imm;
-            if (pfx == 0x66) {
-                for (int i = 0; i < 4; i++)
-                    ins_elem(V_S0, i, s, (imm >> (2 * i)) & 3, 4);
-            } else {
-                int base = pfx == 0xF3 ? 4 : 0;
-                ins_elem(V_S0, pfx == 0xF3 ? 0 : 1, s, pfx == 0xF3 ? 0 : 1, 8);
-                for (int i = 0; i < 4; i++)
-                    ins_elem(V_S0, base + i, s, base + ((imm >> (2 * i)) & 3), 2);
-            }
-            vmov(d, V_S0);
+            int s = src_op(in, 4, true), imm = (int)in->imm & 0xff;
+            if (pfx == 0x66)
+                shuffle32(d, s, s, imm);
+            else
+                shuffle16(d, s, imm, pfx == 0xF3);
             break;
         }
         case 0x71:
@@ -1375,7 +1484,7 @@ void emit_sse(const Insn *in, int live) {
             }
             int s = src_op(in, 4, true);
             if (pfx == 0)
-                lanes32(in, d, s);
+                shuffle32(d, d, s, (int)in->imm & 0xff);
             else {
                 ins_elem(V_S0, 0, d, (int)in->imm & 1, 8);
                 ins_elem(V_S0, 1, s, ((int)in->imm >> 1) & 1, 8);
