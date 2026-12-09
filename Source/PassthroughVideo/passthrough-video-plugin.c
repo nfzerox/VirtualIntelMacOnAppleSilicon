@@ -1491,5 +1491,12 @@ VIM_VID_EXPORT void VIMRegisterHardwareVideoCodecs(void)
 __attribute__((constructor))
 static void VIMHardwareVideoAutoRegister(void)
 {
+    /* With our VideoToolbox shim (10.8-10.14) this constructor runs inside the
+     * shim's dlopen, under dyld's loader lock; registering here can deadlock
+     * against the App Nap check (see passthrough-video-shim.c). The shim calls
+     * VIMRegisterHardwareVideoCodecs itself once the load returns. Without the
+     * shim (10.15+), the GPU bundle loads us during VideoToolbox's own codec
+     * lookup, which only finds our codecs if we register now. */
+    if (dlsym(RTLD_DEFAULT, "VIMVideoToolboxShimRegistersCodecs")) return;
     VIMRegisterHardwareVideoCodecs();
 }

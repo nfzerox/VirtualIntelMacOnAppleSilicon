@@ -54,12 +54,13 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
     panel.message=VIMLocalized(@"diagnostics.includes-app-and-virtual-mac-configuration-summaries-and-recent-logs", @"Includes app and virtual Mac configuration summaries and recent logs. Review the archive before sharing it.");
     panel.allowedFileTypes=@[@"zip"];panel.canCreateDirectories=YES;
     NSURL *library=VIMLibraryLocation.machinesURL;
+    NSArray<NSURL *> *machines=[self knownMachineURLs];
     void (^complete)(NSModalResponse)=^(NSModalResponse response){
         if(response!=NSModalResponseOK)return;
         NSURL *destination=panel.URL;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
             NSError *error=nil;
-            [self writeArchiveToURL:destination library:library error:&error];
+            [self writeArchiveToURL:destination library:library machines:machines error:&error];
             dispatch_async(dispatch_get_main_queue(),^{
                 if(error)VIMPresentError(error,window);
                 else [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[destination]];
@@ -69,7 +70,32 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
     if(window)[panel beginSheetModalForWindow:window completionHandler:complete];
     else [panel beginWithCompletionHandler:complete];
 }
+// Every VM the library window lists: each library's Machines folder, VMs opened
+// from elsewhere (registered packages) and the libraries' catalogs.
++ (NSArray<NSURL *> *)knownMachineURLs {
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSMutableOrderedSet<NSString *> *paths=[NSMutableOrderedSet new];
+    for(NSURL *root in VIMLibraryLocation.allURLs) {
+        NSArray *files=[NSFileManager.defaultManager contentsOfDirectoryAtURL:[VIMLibraryLocation machinesURLForLibrary:root]
+            includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+        for(NSURL *URL in files)[paths addObject:URL.path];
+        NSDictionary *known=[defaults dictionaryForKey:[@"VIMLibraryKnown-" stringByAppendingString:[VIMLibraryLocation rootURLForLibrary:root].path]];
+        for(id path in known)if([path isKindOfClass:NSString.class])[paths addObject:path];
+    }
+    for(id path in [defaults arrayForKey:@"VIMRegisteredPackages"]?:@[])if([path isKindOfClass:NSString.class])[paths addObject:path];
+    NSMutableArray<NSURL *> *result=[NSMutableArray new];NSMutableSet<NSString *> *seen=[NSMutableSet new];
+    for(NSString *path in paths) {
+        NSURL *URL=[NSURL fileURLWithPath:path isDirectory:YES];
+        NSString *resolved=URL.URLByResolvingSymlinksInPath.path;
+        if(![URL.pathExtension.lowercaseString isEqual:@"vintelmac"]||[seen containsObject:resolved])continue;
+        [seen addObject:resolved];[result addObject:[NSURL fileURLWithPath:resolved isDirectory:YES]];
+    }
+    return result;
+}
 + (BOOL)writeArchiveToURL:(NSURL *)destination library:(NSURL *)library error:(NSError **)outError {
+    return [self writeArchiveToURL:destination library:library machines:nil error:outError];
+}
++ (BOOL)writeArchiveToURL:(NSURL *)destination library:(NSURL *)library machines:(NSArray<NSURL *> *)known error:(NSError **)outError {
             NSFileManager *fm=NSFileManager.defaultManager;NSError *error=nil;
             NSURL *temporary=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
             NSURL *folder=[temporary URLByAppendingPathComponent:@"Virtual Intel Mac Diagnostics" isDirectory:YES];
@@ -88,10 +114,11 @@ static BOOL WriteRecord(NSDictionary *record,NSURL *URL,NSError **error) {
                 NSArray *records=@[@"GuestStatus.plist",@"GuestInstallation.plist",@"GuestPreparation.plist"];
                 NSArray *reportKeys=@[@"Phase",@"Guest",@"ProductVersion",@"ProductBuildVersion",@"KernelBuild",@"DesktopRunning",@"SetupComplete",@"RebootRequired",@"ProtocolVersion",@"UpdatedAt",@"Error",@"Message"];
                 NSUInteger index=0;
-                for(NSURL *machine in [fm contentsOfDirectoryAtURL:library includingPropertiesForKeys:@[NSURLIsSymbolicLinkKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL]) {
+                NSArray<NSURL *> *machines=known?:[fm contentsOfDirectoryAtURL:library includingPropertiesForKeys:@[NSURLIsSymbolicLinkKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+                for(NSURL *machine in machines) {
                     if(!ok||index>=100)break;
                     NSNumber *link=nil;[machine getResourceValue:&link forKey:NSURLIsSymbolicLinkKey error:NULL];
-                    if(link.boolValue||![machine.pathExtension isEqual:@"vintelmac"])continue;
+                    if(link.boolValue||![machine.pathExtension.lowercaseString isEqual:@"vintelmac"])continue;
                     NSURL *out=[folder URLByAppendingPathComponent:[NSString stringWithFormat:@"Mac %lu",(unsigned long)++index]];
                     ok=[fm createDirectoryAtURL:out withIntermediateDirectories:NO attributes:nil error:&error];
                     NSDictionary *config=ReadRecord([machine URLByAppendingPathComponent:@"Machine.plist"]);

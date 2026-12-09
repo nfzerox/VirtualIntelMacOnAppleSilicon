@@ -478,6 +478,22 @@ EXPORT bool SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
     return ok;
 }
 
+// Software Update (10.7-10.9) checks that the extended result names "Apple Inc."
+// as the leaf's organization. A trust SecTrustEvaluate answered from LibreSSL's
+// verification never ran the legacy evaluator, which is what fills that result.
+EXPORT OSStatus SecTrustCopyExtendedResult(SecTrustRef trust, CFDictionaryRef *result) {
+    typedef OSStatus (*Fn)(SecTrustRef, CFDictionaryRef *);
+    static Fn orig = NULL;
+    static int looked = 0;
+    if (!looked) { orig = (Fn)tlsfix_orig_sym("SecTrustCopyExtendedResult"); looked = 1; }
+    OSStatus rv = orig ? orig(trust, result) : errSecUnimplemented;
+    if ((rv != errSecSuccess || !result || !*result) && result && tlsfix_is_enabled()) {
+        CFDictionaryRef d = tlsfix_sh_copy_extended_result(trust);
+        if (d) { *result = d; rv = errSecSuccess; }
+    }
+    return rv;
+}
+
 EXPORT OSStatus SecTrustSetAnchorCertificates(SecTrustRef trust, CFArrayRef anchorCertificates) {
     typedef OSStatus (*Fn)(SecTrustRef, CFArrayRef);
     static Fn orig = NULL;

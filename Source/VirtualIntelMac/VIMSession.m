@@ -1151,8 +1151,12 @@ static void VIMPlayAutosenseChime(BOOL start) {
         firmwareEFI=[firmwareRoot stringByAppendingPathComponent:@"EFI.img"];
     // A host-built assistant root needs the OpenGL registration at its very
     // first boot, before VerifyLivePVG can attest the staged drivers.
+    // --guest-opengl (with --guest-diagnostics) registers it for a test guest whose drivers were staged
+    // outside the app's journal, such as a copied benchmark VM.
+    NSArray *diagnosticArguments=NSProcessInfo.processInfo.arguments;
+    BOOL forcedGL=[diagnosticArguments containsObject:@"--guest-diagnostics"]&&[diagnosticArguments containsObject:@"--guest-opengl"];
     BOOL preparedGL=VIMIsAssistantGuest(self.machine.guest)&&
-        (self.machine.hasPublishedGuestGraphics||self.machine.hasHostStagedAssistantGraphics)&&
+        (self.machine.hasPublishedGuestGraphics||self.machine.hasHostStagedAssistantGraphics||forcedGL)&&
         ![NSUserDefaults.standardUserDefaults boolForKey:@"VIMDevelopmentDisableGuestOpenGL"];
     BOOL signatureOnly=[VIMGuestBootPolicy readyAtURL:[self.machine.URL URLByAppendingPathComponent:@"State/BootPolicy.plist"]
         guest:self.machine.guest identifier:config[@"Identifier"]];
@@ -1626,9 +1630,11 @@ static void VIMPlayAutosenseChime(BOOL start) {
     NSMutableDictionary *environment=[NSProcessInfo.processInfo.environment mutableCopy];
     // The VM preference, not a leftover research-shell variable, owns the
     // backend. Keep optional experimental modes and diagnostic polling off.
+    // Diagnostic launches (benchmark and A/B harnesses) keep the tally and the engine's A/B switches.
     BOOL allowTally=[NSProcessInfo.processInfo.arguments containsObject:@"--guest-diagnostics"];
+    NSSet *diagnosticKeys=[NSSet setWithArray:@[@"LC_HVDBT_TALLY",@"LC_HVDBT_NO_KSHARE",@"LC_HVDBT_KSHARE",@"LC_HVDBT_NO_QOS",@"LC_HVDBT_TIGHT",@"LC_HVDBT_CC_MB"]];
     for(NSString *key in environment.allKeys)
-        if(([key hasPrefix:@"LC_HVDBT"]&&!(allowTally&&[key isEqual:@"LC_HVDBT_TALLY"]))||[key hasPrefix:@"ENGINE_"]||
+        if(([key hasPrefix:@"LC_HVDBT"]&&!(allowTally&&[diagnosticKeys containsObject:key]))||[key hasPrefix:@"ENGINE_"]||
            [key isEqual:@"VIM_HYBRID_WATCHDOG"])[environment removeObjectForKey:key];
     [environment addEntriesFromDictionary:VIMHybridBaselineEnvironment()];
     environment[@"LC_HVDBT"]=appleSilicon&&!emulation?@"1":@"0";

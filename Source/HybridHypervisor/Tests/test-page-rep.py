@@ -65,6 +65,7 @@ static _Alignas(4096) u8 ram[16*4096];static u8 page_info[16];
 #define X_D 0x40ULL
 #define pt_step_slot (me->pt_step_slot)
 #define LOCK_REQUIRED() CHECK(me->lock_depth==1)
+#define RSR(reg) ((u64)0) // mon_sync's profiling timer: no clock in the fixture
 static unsigned locks,unlocks,walks,loads,stores,fences,stop_count,fault_count;
 static unsigned fail_walk,untracked_walk,mismatch_walk,bad_chain_walk,direct_walk,nonram_walk;
 static unsigned final_remap,final_alias,external_write,allow_ad_race,leaf_level;

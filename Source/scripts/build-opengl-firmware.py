@@ -44,6 +44,33 @@ def set_framebuffer_model(fat, guest):
     fat.write(path, plistlib.dumps(info), replace=True)
 
 
+def claim_agpm_enabler(fat):
+    # Apple's AGPMController attaches AGPM to every framebuffer from inside an
+    # IOKit matching notification, i.e. while holding the framebuffer's
+    # arbitration lock, and AGPM::start then takes the IOGraphics gate
+    # (addFramebufferNotification). WindowServer's IOFramebuffer::open takes
+    # that gate first and then needs the same arbitration lock to register
+    # display0 (makeDisplayConnects -> registerService -> _adjustBusy).
+    # On a Mac, AGPM attaches seconds before WindowServer exists. Here
+    # ACPI_SMC_PlatformPlugin waits 5 s for AppleIntelCPUPowerManagement
+    # first, so WindowServer can open the framebuffer before AGPM attaches. The
+    # two threads then deadlock: no spinner, no login window, guest otherwise
+    # alive (measured on Mountain Lion, about 1 boot in 10). AGPM reports
+    # "unknownPlatform" and has no tables for this virtual GPU, so it manages
+    # nothing. A higher-score match for its enabler nub keeps AGPMController
+    # from starting. No Apple binary or plist is changed.
+    path = 'EFI/OC/Kexts/VMsvga2.kext/Contents/Info.plist'
+    info = plistlib.loads(fat.read(path))
+    info['IOKitPersonalities']['VIMClaimAGPMEnabler'] = {
+        'CFBundleIdentifier': info['CFBundleIdentifier'],
+        'IOClass': 'IOService',
+        'IOProviderClass': 'IOPlatformPluginDevice',
+        'IONameMatch': 'AGPMEnabler',
+        'IOProbeScore': 1000,
+    }
+    fat.write(path, plistlib.dumps(info), replace=True)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output',type=Path,required=True,help='New output directory')
@@ -178,6 +205,7 @@ def main():
                     exists=fat.find(fat.directory(parts[:-1],create=True),parts[-1]) is not None
                     fat.write(path,file.read_bytes(),replace=exists)
     set_framebuffer_model(fat,args.guest)
+    claim_agpm_enabler(fat)
     for item in config['Kernel']['Add']:
         if native_audio and item['BundlePath']=='VoodooHDA.kext':
             item.update(Arch=architecture,MinKernel=f'{kernel}.0.0',MaxKernel=f'{kernel}.99.99')
