@@ -1068,9 +1068,16 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     if (ctx_ptr->vcpu_count > 1) // a kill patches the entry word under peers running it: nop to svc is a change the architecture allows, an arbitrary word isn't
         E(0xD503201Fu);
     u32 map0 = pc_map_used[cur_part];
+    tr_alignment_forget();
     for (int i = 0; i < count; i++) {
         const Insn *in = &list[i];
         insn_arm[i] = tr_cc;
+        // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
+        bool joined = !tr_alignment_keeps(in);
+        for (int j = i; j < count && !joined; j++)
+            joined = list[j].target == in->rip;
+        if (joined)
+            tr_alignment_forget();
         if (i)
             stats.op_words[list[i - 1].op & 127] += (u64)(tr_cc - insn_arm[i - 1]);
         stats.op_insns[in->op & 127]++;
