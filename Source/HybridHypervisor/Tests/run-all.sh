@@ -150,6 +150,7 @@ else
     fail=1
 fi
 "$engine" --kernel-capi "$images/kernel" > /dev/null 2>&1 && echo "pass kernel through the C API" || { echo "FAIL kernel through the C API"; fail=1; }
+ENGINE_TZCNT=1 ENGINE_ALARM=60 "$engine" --kernel-capi "$images/ymm-state" > /dev/null 2>&1 && echo "pass ymm registers through state round trips and xsave" || { echo "FAIL ymm registers through state round trips and xsave"; fail=1; }
 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid" || { echo "FAIL hybrid"; fail=1; }
 ENGINE_HYBRID_SMP=1 ENGINE_ALARM=120 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, a second vCPU joining" || { echo "FAIL hybrid, a second vCPU joining"; fail=1; }
 LC_HVDBT_NO_SHARE=1 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, no sharing" || { echo "FAIL hybrid, no sharing"; fail=1; }

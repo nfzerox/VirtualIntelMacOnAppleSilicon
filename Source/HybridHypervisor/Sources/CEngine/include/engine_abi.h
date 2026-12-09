@@ -5,6 +5,11 @@
 #include "note-rescan-profile.h"
 
 // Register pinning for translated code (EL0). x86 rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8-r15 are x0-x15, xmm0-15 are v0-15.
+// The upper halves of ymm0-7 are v16-v23, at all times: no emitter or stub may use those as scratch. The host reads and writes them with
+// the rest of the vCPU's registers. The upper halves of ymm8-15 are EngineCtx.ymm_hi[8..15]; ymm_hi[0..7] only carries the eight through
+// the monitor's xsave and xrstor, which fill it from the registers (mon_ymm_save) and load them from it (mon_ymm_restore).
+#define YMM_PINNED 8
+#define V_YMM_HI 16
 #define R_S0 16 // scratch
 #define R_S1 17 // scratch
 #define R_CTX 18 // EngineCtx, in private memory

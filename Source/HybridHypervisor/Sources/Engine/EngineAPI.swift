@@ -320,6 +320,7 @@ extension Engine {
         s.mxcsr = mxcsr()
         readXMM(into: &s)
         s.ymm_hi = c.pointee.ymm_hi
+        readPinnedYMM(into: &s)
         s.xcr0 = c.pointee.xcr0
         s.mm = c.pointee.mm
         s.fp_exp = c.pointee.fp_exp
@@ -398,6 +399,7 @@ extension Engine {
         c.pointee.resume_mxcsr = s.mxcsr
         writeXMM(from: s)
         c.pointee.ymm_hi = s.ymm_hi
+        writePinnedYMM(from: s)
         c.pointee.xcr0 = s.xcr0
         c.pointee.mm = s.mm
         c.pointee.compat = s.compat

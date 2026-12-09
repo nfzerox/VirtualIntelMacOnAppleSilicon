@@ -165,6 +165,22 @@ _mon_fp_restore:
     ldp q14, q15, [x0, #224]
     ret
 
+// The upper halves of ymm0-7, which live in v16-v23 (YMM_PINNED in engine_abi.h). x0: EngineCtx.ymm_hi
+    .globl _mon_ymm_save
+_mon_ymm_save:
+    stp q16, q17, [x0, #0]
+    stp q18, q19, [x0, #32]
+    stp q20, q21, [x0, #64]
+    stp q22, q23, [x0, #96]
+    ret
+    .globl _mon_ymm_restore
+_mon_ymm_restore:
+    ldp q16, q17, [x0, #0]
+    ldp q18, q19, [x0, #32]
+    ldp q20, q21, [x0, #64]
+    ldp q22, q23, [x0, #96]
+    ret
+
 // ---- EL0 stubs. Fixed offsets, the translator calls them by address; see EngineLayout. ----
     .section __EL0,__stubs,regular,pure_instructions
     .p2align 12

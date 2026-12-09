@@ -1569,6 +1569,8 @@ static void do_xsave(bool save) {
             if (!direct && !fp_area_write(va, area, 416))
                 stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr - 4), c->hybrid ? FB_FX : 12, va, 0);
         }
+        if (rfbm & 4ULL)
+            mon_ymm_save(c->ymm_hi); // ymm0-7's upper halves are in registers
         if (direct) {
             memset(direct + 512, 0, 64);
             put64(direct + 512, xstate_bv);
@@ -1669,4 +1671,6 @@ static void do_xsave(bool save) {
     } else if (to_init & 4ULL) {
         memset(c->ymm_hi, 0, 256);
     }
+    if (rfbm & 4ULL)
+        mon_ymm_restore(c->ymm_hi);
 }
