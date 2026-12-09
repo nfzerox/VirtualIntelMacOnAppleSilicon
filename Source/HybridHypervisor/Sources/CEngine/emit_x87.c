@@ -41,11 +41,12 @@ static void call_monitor(const Insn *in) {
 // exception checks. All operand accesses precede these stores. Special values,
 // full stacks, pending/unmasked exceptions and CR0.EM/TS retain x87_op.
 // raw80: fld m80 (S0 significand, S1 sign and exponent). The monitor pushes those ten bytes unchanged, whatever they
-// encode, so only the stack and mode checks apply.
-static void load_inline(const Insn *in, bool raw80) {
+// encode, so only the stack and mode checks apply. integer: fild of that many bytes, which from_int makes exact
+// whatever they hold.
+static void load_inline(const Insn *in, bool raw80, int integer) {
     int fraction = in->sub == 1 ? 23 : 52, exponent = in->sub == 1 ? 8 : 11;
     u32 *slow[6];
-    unsigned slows = raw80 ? 4 : 6;
+    unsigned slows = raw80 || integer ? 4 : 6;
     if (raw80)
         mov_reg(0, S4, S1);
     ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
@@ -66,7 +67,22 @@ static void load_inline(const Insn *in, bool raw80) {
     lsl_imm(0, S1, S1, 8);
     logic_reg(0, 0, 0, S5, S3, S1);
     slow[3]=tr_cc; cbz(1, 0, S5, 0);
-    if (!raw80) {
+    if (integer) {
+        if (integer < 8)
+            sbfx(1, S0, S0, 0, integer * 8);
+        asr_imm(1, S5, S0, 63); // the magnitude, normalised, with 16383 + 63 - clz for its exponent
+        logic_reg(1, 2, 0, S0, S0, S5);
+        add_reg(1, 1, 0, S0, S0, S5, 0);
+        clz(1, S4, S0);
+        var_shift(1, 0, S0, S0, S4);
+        add_reg(0, 1, 0, S4, XZR, S4, 0);
+        add_imm_sh(0, 0, 0, S4, S4, 4, 1);
+        add_imm(0, 0, 0, S4, S4, 62);
+        bfi(0, S4, S5, 15, 1);
+        u32 *nonzero=tr_cc; cbz(1, 1, S0, 0);
+        movimm(S4, 0); // zero is all zeros
+        x87_land(nonzero);
+    } else if (!raw80) {
     ubfx(1, S4, S0, fraction, exponent);
     slow[4]=tr_cc; cbz(0, 0, S4, 0);
     movimm(S5, (1u<<exponent)-1);
@@ -323,6 +339,162 @@ static u32 *rndint_inline(const Insn *in) {
     return done;
 }
 
+// ---- What the fast paths below share. The state word (TOP, tags, FSW) is in S3 throughout, and S1 and S5 are
+// scratch. None sets NZCV unless the instruction does: guest EFLAGS live there.
+
+// No TS or EM, and for all but the control instructions every exception masked and none pending, as x87_one asks
+// before it starts. Loads the state word.
+static unsigned modes(u32 **slow, bool control) {
+    unsigned n = 0;
+    ldst(1, 8, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, cr0)});
+    ubfx(1, S1, S1, 2, 2);
+    slow[n++]=tr_cc; cbz(1, 0, S1, 0);
+    if (!control) {
+        ldst(1, 2, S1, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+        ubfx(0, S1, S1, 0, 6);
+        add_imm(0, 0, 0, S1, S1, 1);
+        slow[n++]=tr_cc; tbz(0, S1, 6, 0);
+    }
+    ldst(1, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+    if (!control) {
+        slow[n++]=tr_cc; tbz(1, S3, 23, 0); // FSW.ES
+    }
+    return n;
+}
+
+// The physical register of ST(i).
+static void st_index(int rd, int i) {
+    add_imm(0, 0, 0, rd, S3, (u32)i);
+    ubfx(0, rd, rd, 0, 3);
+}
+
+// A branch taken when that register's tag is not what the operation needs: in use, or empty for a push.
+static u32 *tag_test(int phys, bool empty) {
+    lsr_imm(0, S5, S3, 8);
+    var_shift(0, 1, S5, S5, phys);
+    u32 *at=tr_cc; tbz(empty, S5, 0, 0);
+    return at;
+}
+
+static void tag_set(int phys, bool used) {
+    movimm(S5, 0x100);
+    var_shift(0, 0, S5, S5, phys);
+    logic_reg(0, used ? 1 : 0, !used, S3, S3, S5);
+}
+
+// A physical register's significand and sign-and-exponent, loaded or stored. t may be se on a load.
+static void st_reg(int load, int m, int se, int phys, int t) {
+    add_reg(1, 0, 0, t, CTX, phys, 3);
+    ldst(load, 8, m, (Addr){.base=t,.imm=offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, t, CTX, phys, 1);
+    ldst(load, 2, se, (Addr){.base=t,.imm=offsetof(EngineCtx, fp_exp)});
+}
+
+// Pops ST0, whose physical register is in S2.
+static void st_pop(void) {
+    tag_set(S2, false);
+    add_imm(0, 0, 0, S2, S2, 1);
+    bfi(0, S3, S2, 0, 3);
+}
+
+// The end of every fast path but a control instruction's: the pointers x87_one records, and the state word unless
+// a store has yet to reach memory. Returns the branch over the monitor call, which is where the slow ones land.
+static u32 *finish(const Insn *in, bool mem, bool commit, u32 **slow, unsigned n) {
+    if (commit)
+        ldst(0, 4, S3, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fp_top)});
+    movimm(S5, in->sub<<8 | in->opc);
+    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fop)});
+    movimm(S5, in->rip);
+    ldst(0, 8, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fip)});
+    ldst(1, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+2});
+    ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcs)});
+    if (mem) {
+        ldst(0, 8, AD, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fdp)});
+        int segment=in->seg==1 ? 4 : in->seg==2 ? 5 : 3;
+        ldst(1, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, seg_sel)+segment*2});
+        ldst(0, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fds)});
+    }
+    u32 *done=tr_cc; b_rel(0);
+    for (unsigned i = 0; i < n; i++)
+        x87_land(slow[i]);
+    return done;
+}
+
+// fist, fistp and fisttp, as to_int does them: zero, or a number with its top bit set and less than 2^63, rounded
+// by RC (chop for fisttp) with PE and C1, when the result fits the integer. Out of range, infinities, NaNs and
+// what has its top bit clear are the monitor's, which stores the indefinite and raises IE. Leaves S0 the value.
+static u32 *fist_inline(const Insn *in, int bits, bool chop, bool pop) {
+    u32 *slow[8];
+    unsigned n = modes(slow, false);
+    st_index(S2, 0);
+    slow[n++]=tag_test(S2, false);
+    st_reg(1, S0, S4, S2, S5);
+    bfi(0, S3, XZR, 25, 1); // C1, set again below when rounding goes up
+    ubfx(0, S5, S4, 0, 15);
+    lsr_imm(0, S4, S4, 15); // the sign
+    logic_reg(1, 1, 0, S1, S0, S5);
+    u32 *zero=tr_cc; cbz(0, 1, S1, 0);
+    slow[n++]=tr_cc; tbz(0, S0, 63, 0);
+    // The significand shifts right by 16446 - e: 1 to 63 leaves an integer part, 64 and up is below one.
+    movimm(S1, 16383+63);
+    add_reg(0, 1, 0, S1, S1, S5, 0);
+    add_imm(0, 1, 0, S5, S1, 1);
+    slow[n++]=tr_cc; tbz(1, S5, 31, 0); // 2^63 and up, infinities and NaNs
+    lsr_imm(0, S5, S1, 6);
+    u32 *small=tr_cc; cbz(1, 0, S5, 0);
+    var_shift(1, 1, S5, S0, S1);
+    add_reg(0, 1, 0, S1, XZR, S1, 0);
+    var_shift(1, 0, S1, S0, S1); // the bits shifted out, at the top
+    mov_reg(1, S0, S5);
+    u32 *round=tr_cc; b_rel(0);
+    x87_land(small); // all of it is remainder: itself at 64, and under a half beyond that
+    add_imm(0, 1, 0, S1, S1, 64);
+    u32 *whole=tr_cc; cbz(0, 0, S1, 0);
+    movimm(S0, 1);
+    x87_land(whole);
+    mov_reg(1, S1, S0);
+    movimm(S0, 0);
+    x87_land(round);
+    u32 *exact=tr_cc; cbz(0, 1, S1, 0);
+    movimm(S5, 1u<<21);
+    logic_reg(0, 1, 0, S3, S3, S5); // PE
+    if (!chop) {
+        ldst(1, 2, S5, (Addr){.base=CTX,.imm=offsetof(EngineCtx, fcw)});
+        ubfx(0, S5, S5, 10, 2);
+        u32 *nearest=tr_cc; cbz(0, 0, S5, 0);
+        // RC down adds one to a negative magnitude, up to a positive one, chop to neither.
+        logic_sh(0, 2, 0, S1, S5, S5, 1, 1);
+        logic_sh(0, 2, 0, S5, S4, S5, 1, 1);
+        logic_reg(0, 0, 0, S5, S5, S1);
+        ubfx(0, S5, S5, 0, 1);
+        u32 *directed=tr_cc; b_rel(0);
+        x87_land(nearest); // above a half, or a half and odd
+        movimm(S5, 0);
+        u32 *under=tr_cc; tbz(0, S1, 63, 0);
+        lsl_imm(1, S1, S1, 1);
+        u32 *over=tr_cc; cbz(1, 1, S1, 0);
+        u32 *even=tr_cc; tbz(0, S0, 0, 0);
+        x87_land(over);
+        movimm(S5, 1);
+        x87_land(under); x87_land(even); x87_land(directed);
+        add_reg(1, 0, 0, S0, S0, S5, 0);
+        logic_sh(0, 1, 0, S3, S3, S5, 0, 25); // C1: rounded up
+    }
+    x87_land(exact); x87_land(zero);
+    // It fits below 2^(bits-1), or at exactly that when negative.
+    lsr_imm(1, S5, S0, bits-1);
+    u32 *fits=tr_cc; cbz(0, 1, S5, 0);
+    logic_sh(1, 2, 0, S5, S0, S4, 0, bits-1);
+    slow[n++]=tr_cc; cbz(1, 1, S5, 0);
+    x87_land(fits);
+    add_reg(1, 1, 0, S5, XZR, S4, 0);
+    logic_reg(1, 2, 0, S0, S0, S5);
+    add_reg(1, 1, 0, S0, S0, S5, 0);
+    if (pop)
+        st_pop();
+    return finish(in, true, false, slow, n);
+}
+
 void emit_x87(const Insn *in) {
     if (in->rm_reg) {
         if (in->sub == 1 && in->opc == 0xFC) { // frndint
@@ -378,11 +550,15 @@ void emit_x87(const Insn *in) {
             break;
     }
     if((in->sub==1 || in->sub==5) && reg==0) {
-        load_inline(in, false);
+        load_inline(in, false, 0);
         return;
     }
     if(in->sub==3 && reg==5) { // fld m80
-        load_inline(in, true);
+        load_inline(in, true, 0);
+        return;
+    }
+    if((in->sub==3 && reg==0) || (in->sub==7 && (reg==0 || reg==5))) { // fild m32, m16, m64
+        load_inline(in, false, in->sub==3 ? 4 : reg==0 ? 2 : 8);
         return;
     }
     u32 *fast = NULL;
@@ -390,6 +566,10 @@ void emit_x87(const Insn *in) {
         fast = store_inline(in, false, reg==3);
     else if(in->sub==3 && reg==7) // fstp m80
         fast = store_inline(in, true, true);
+    else if((in->sub==3 || in->sub==7) && reg>=1 && reg<=3) // fisttp, fist, fistp m32 and m16
+        fast = fist_inline(in, in->sub==3 ? 32 : 16, reg==1, reg!=2);
+    else if((in->sub==5 && reg==1) || (in->sub==7 && reg==7)) // fisttp, fistp m64
+        fast = fist_inline(in, 64, reg==1, true);
     call_monitor(in);
     if (fast)
         *fast|=(u32)(tr_cc-fast)&0x3FFFFFFu;
