@@ -628,6 +628,12 @@ static void test_payloads(void) {
 
 void kmain(u64 ram) {
     ram_size = ram;
+    { // AVX, as XNU turns it on: the 32-bit fuzz has VEX forms
+        u64 cr4;
+        __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | 1ULL << 18));
+        __asm__ volatile("xsetbv" : : "c"(0), "a"(7), "d"(0));
+    }
     next_frame = 32ULL << 20;
     kprintf("kernel up\n");
     setup_tables();

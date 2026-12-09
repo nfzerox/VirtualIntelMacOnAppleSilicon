@@ -384,9 +384,9 @@ t_de:
     movl $1f, MAILBOX
 1:  divl %ecx
     EXIT $1
-t_ud_rex: // 0F 05's 64-bit relatives do not exist here. 0xC4 with a register operand is VEX, which isn't offered.
+t_ud_rex: // 0F 05's 64-bit relatives do not exist here. 0xC4 with a register operand is VEX, and map 0 is reserved, AVX or not.
     movl $1f, MAILBOX
-1:  .byte 0xC4, 0xE2, 0x79, 0x18, 0xC0
+1:  .byte 0xC4, 0xE0, 0x79, 0x18, 0xC0
     EXIT $1
 
 // ---- far transfers ----
