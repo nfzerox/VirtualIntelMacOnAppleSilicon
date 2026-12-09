@@ -356,6 +356,7 @@ extension Engine {
         s.sysenter_cs = c.pointee.sysenter_cs
         s.sysenter_esp = c.pointee.sysenter_esp
         s.sysenter_eip = c.pointee.sysenter_eip
+        s.tsc_aux = c.pointee.tsc_aux
         return s
     }
 
@@ -407,6 +408,7 @@ extension Engine {
         c.pointee.sysenter_cs = s.sysenter_cs
         c.pointee.sysenter_esp = s.sysenter_esp
         c.pointee.sysenter_eip = s.sysenter_eip
+        c.pointee.tsc_aux = s.tsc_aux
         c.pointee.fp_exp = s.fp_exp
         c.pointee.fp_top = s.fp_top & 7
         c.pointee.fp_tags = s.fp_tags

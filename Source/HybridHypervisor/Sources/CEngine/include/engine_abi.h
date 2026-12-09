@@ -462,6 +462,7 @@ typedef struct {
     // Entry value: ((uint64_t)((epoch << 14) | slot_2mb) << 32) | domain_key.
     uint32_t shared_pt_epoch, shared_pt_pad;
     uint64_t shared_pt_cache[256];
+    uint64_t tsc_aux;
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.

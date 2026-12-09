@@ -92,6 +92,7 @@ typedef struct {
     uint32_t irq_shadow; // the returned RIP is still protected by STI or MOV SS
     uint64_t ymm_hi[16][2]; // upper 128 bits of YMM0..15
     uint64_t xcr0;
+    uint64_t tsc_aux;
 } EngineX86State;
 
 EngineHandle *engine_create(const EngineConfig *config, const EngineMachineOps *ops);

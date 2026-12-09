@@ -37,6 +37,11 @@ static inline u64 rdtsc(void) {
     return (u64)d << 32 | a;
 }
 static inline void wrmsr(u32 m, u64 v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((u32)v), "d"((u32)(v >> 32))); }
+static inline u64 rdmsr(u32 m) {
+    u32 a, d;
+    __asm__ volatile("rdmsr" : "=a"(a), "=d"(d) : "c"(m));
+    return (u64)d << 32 | a;
+}
 static inline u64 read_cr3(void) {
     u64 v;
     __asm__ volatile("mov %%cr3, %0" : "=r"(v));
@@ -1185,6 +1190,22 @@ static void test_user(u32 me) {
         puts_("PASS ring 3 together\n");
 }
 
+static void test_tsc_aux(u32 me) {
+    u64 want = 0x10000ULL | me;
+    wrmsr(0xC0000103, want);
+    barrier();
+    for (int i = 0; i < 64; i++) {
+        u64 aux = ~0ULL;
+        u32 lo, hi;
+        __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+        CHECK(aux == want, "rdtscp aux", aux);
+    }
+    CHECK(rdmsr(0xC0000103) == want, "rdmsr tsc_aux", rdmsr(0xC0000103));
+    barrier();
+    if (me == 0)
+        puts_("PASS IA32_TSC_AUX per-vCPU rdtscp\n");
+}
+
 // ---- Boot ----
 static volatile u32 tables_ready;
 void kmain(u64 ram, u64 me) {
@@ -1241,6 +1262,7 @@ void kmain(u64 ram, u64 me) {
     if (tso_on) {
         test_atomics((u32)me);
         test_clock((u32)me);
+        test_tsc_aux((u32)me);
         test_ipi((u32)me);
         test_shootdown((u32)me);
         test_smc((u32)me);
