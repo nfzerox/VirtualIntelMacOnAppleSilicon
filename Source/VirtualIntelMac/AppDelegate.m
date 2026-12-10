@@ -66,7 +66,6 @@
 @property (strong) NSTimer *quitTimer;
 @property (strong) NSButton *updatesCheckbox;
 @property (strong) NSButton *hideMenuBarInFullScreenCheckbox;
-@property NSTimeInterval activatedAt;
 @property (strong) NSTextField *updateResult;
 @property BOOL quitConfirmationPending;
 @property BOOL quitApproved;
@@ -354,17 +353,13 @@
     }
     [self.libraryController reloadLibrary];
 }
-- (void)applicationDidBecomeActive:(NSNotification *)notification {
-    self.activatedAt=NSProcessInfo.processInfo.systemUptime;
-}
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
-    // A Dock click that only brings the app forward keeps the user's existing
-    // windows; a click while already frontmost (or with no window) opens the
-    // library. The reopen event can arrive just before or just after
-    // activation; either way the app was in the background when clicked.
-    BOOL background=!NSApp.isActive||NSProcessInfo.processInfo.systemUptime-self.activatedAt<0.5;
-    if(!visible||!background)[self.libraryController showLibrary];
-    return NO;
+    if (!visible) {
+        for (NSWindow *window in sender.windows)
+            if (window.isMiniaturized) return YES;
+        [self.libraryController showLibrary];
+    }
+    return YES;
 }
 - (void)chooseLibraryFolder:(id)sender {
     [VIMLibraryLocation chooseFromWindow:self.settingsWindow?:self.window completion:^(BOOL changed) {
