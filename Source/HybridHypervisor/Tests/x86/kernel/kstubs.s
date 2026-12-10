@@ -139,7 +139,7 @@ _return_from_user:
     .globl _u_shr16_at_fault, _u_shr16_fault_load
     .globl _u_cl_self_count_at_fault, _u_cl_self_count_fault_load
     .globl _u_table_limits, _u_idt_base, _u_gdt_base
-    .globl _u_rmw_fault, _u_store_loop, _u_return_value, _u_rep_copy, _u_store_cross, _u_load_cross
+    .globl _u_rmw_fault, _u_store_loop, _u_return_value, _u_rep_copy, _u_rep_movsb_fault, _u_rep_movsb_back_fault, _u_rep_stosl_fault, _u_rep_movsw_fault, _u_store_cross, _u_load_cross
     .p2align 12
 _user_blob:
 
@@ -339,6 +339,27 @@ _u_rep_copy:
     movq $1, %rax
     syscall
     ud2
+
+// rdi: destination, rsi: source, rdx: count. Runs that fault part way with no handler to resume them: the frame is what is checked.
+_u_rep_movsb_fault:
+    movq %rdx, %rcx
+    rep movsb
+    jmp 8b
+_u_rep_movsb_back_fault:
+    movq %rdx, %rcx
+    std
+    rep movsb
+    cld
+    jmp 8b
+_u_rep_stosl_fault:
+    movq %rdx, %rcx
+    movl $0x5a5a5a5a, %eax
+    rep stosl
+    jmp 8b
+_u_rep_movsw_fault:
+    movq %rdx, %rcx
+    rep movsw
+    jmp 8b
 
 // Returns through the exit syscall with status read from rdi.
 _u_return_value:
