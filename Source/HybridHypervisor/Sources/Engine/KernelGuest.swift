@@ -181,7 +181,9 @@ public final class KernelGuest: EngineMachine {
     public func readMSR(_ msr: UInt32) -> UInt64? { 0 }
     public func writeMSR(_ msr: UInt32, value: UInt64) -> Bool { true }
     public func cpuid(leaf: UInt32, subleaf: UInt32) -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
-        CPUIDModel.answer(leaf: leaf, subleaf: subleaf)
+        // The test kernel's own leaf: an answer its device writes change, to show CPUID is never answered from before one.
+        if leaf == 0x8FFF_FFFF { return (UInt32(truncatingIfNeeded: deviceRegisters[0xFEB0_0000] ?? 0), 0, 0, 0) }
+        return CPUIDModel.answer(leaf: leaf, subleaf: subleaf)
     }
     public func syscall(_ state: UnsafeMutablePointer<EngineCtx>, engine: Engine) throws {
         throw EngineError.stop("no shim in the kernel model")

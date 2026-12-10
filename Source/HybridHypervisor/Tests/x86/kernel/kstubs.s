@@ -139,7 +139,7 @@ _return_from_user:
     .globl _u_shr16_at_fault, _u_shr16_fault_load
     .globl _u_cl_self_count_at_fault, _u_cl_self_count_fault_load
     .globl _u_table_limits, _u_idt_base, _u_gdt_base
-    .globl _u_rmw_fault, _u_store_loop, _u_return_value, _u_rep_copy, _u_rep_movsb_fault, _u_rep_movsb_back_fault, _u_rep_stosl_fault, _u_rep_movsw_fault, _u_store_cross, _u_load_cross
+    .globl _u_push_run_fault, _u_pr_1, _u_pr_2, _u_pr_3, _u_pr_4, _u_pr_5, _u_pop_run_fault, _u_pp_1, _u_pp_2, _u_pp_3, _u_pp_4, _u_pp_5, _u_rmw_fault, _u_store_loop, _u_return_value, _u_rep_copy, _u_rep_movsb_fault, _u_rep_movsb_back_fault, _u_rep_stosl_fault, _u_rep_movsw_fault, _u_store_cross, _u_load_cross
     .p2align 12
 _user_blob:
 
@@ -341,6 +341,36 @@ _u_rep_copy:
     ud2
 
 // rdi: destination, rsi: source, rdx: count. Runs that fault part way with no handler to resume them: the frame is what is checked.
+// rdi: rsp to start from. A prologue's pushes, one copy of rsp among them, with a page that has nothing mapped below: the frame must
+// name the push that faults and rsp as it was before that push, whether the run stays in one page or crosses into the next.
+_u_push_run_fault:
+    movq %rdi, %rsp
+    movl $0x1111, %ebp
+    movl $0x2222, %r15d
+    movl $0x3333, %r14d
+    movl $0x4444, %ebx
+    movl $0x5555, %eax
+_u_pr_1: pushq %rbp
+    movq %rsp, %rbp
+_u_pr_2: pushq %r15
+_u_pr_3: pushq %r14
+_u_pr_4: pushq %rbx
+_u_pr_5: pushq %rax
+    jmp 8b
+// rdi: rsp to start from, with nothing mapped above the page. The pops write rcx, rdx, rsi and rdi, which the frame keeps: those after
+// the faulting one must still hold what they held.
+_u_pop_run_fault:
+    movq %rdi, %rsp
+    movl $0x6666, %ecx
+    movl $0x7777, %edx
+    movl $0x8888, %esi
+    movl $0x9999, %edi
+_u_pp_1: popq %rcx
+_u_pp_2: popq %rdx
+_u_pp_3: popq %rsi
+_u_pp_4: popq %rdi
+_u_pp_5: popq %rbx
+    jmp 8b
 _u_rep_movsb_fault:
     movq %rdx, %rcx
     rep movsb

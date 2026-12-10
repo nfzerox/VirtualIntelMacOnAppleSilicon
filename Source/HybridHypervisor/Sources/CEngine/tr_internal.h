@@ -25,7 +25,7 @@ typedef int64_t i64;
 #define LR R_LR
 #define CTX R_CTX
 #define XZR 31
-#define V_S0 24 // SIMD scratch, v24-v31 are free
+#define V_S0 24 // SIMD scratch: v24-v31. v16-v23 are the upper halves of ymm0-7, see engine_abi.h
 #define V_S1 25
 #define V_S2 26
 #define V_MEM 30 // memory operand of the current SSE instruction
@@ -172,6 +172,7 @@ extern bool tr_fpcr_merges_scalar;
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
 extern bool tr_page_rep;
+extern bool tr_recip_tables;
 extern int tr_cpl;
 extern bool tr_compat; // the block being built is 32-bit user code
 static inline void E(u32 v) { *tr_cc++ = v; }
@@ -302,8 +303,11 @@ void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
+void tr_alignment_forget(void); // emit_sse.c: the 16-byte alignments a block has checked
+bool tr_alignment_keeps(const Insn *in);
 void emit_vex(const Insn *in, int live); // OP_VEX (AVX/AVX2/FMA3)
 void emit_x87(const Insn *in); // OP_X87
+u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: fxsave and fxrstor at EL0, the monitor call the caller emits next as the slow path
 
 // Stub entry points, relative to the stubs region. Filled in by the Swift loader from the monitor image's symbols.
 extern u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;

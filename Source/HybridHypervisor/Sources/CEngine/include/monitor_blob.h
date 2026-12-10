@@ -12,6 +12,6 @@ static const uint64_t kOffStubs = OFF_STUBS, kOffStubs0B = OFF_STUBS_0B, kOffStu
 static const uint64_t kOffCtx = OFF_CTX, kOffCtxEnd = OFF_CTX_END, kOffRStacks = OFF_RSTACKS, kOffHash = OFF_HASH, kOffBlocks = OFF_BLOCKS, kOffPT = OFF_PT;
 static const uint64_t kOffSharedHash = OFF_SHARED_HASH, kSharedHashBytes = SHARED_HASH_BYTES;
 static const uint64_t kOffPcMap = OFF_PCMAP, kOffPageInfo = OFF_PAGEINFO, kOffShadowMeta = OFF_SHADOW_META;
-static const uint64_t kOffMonCPU = OFF_MON_CPU, kCtxSlot = CTX_SLOT;
+static const uint64_t kOffMonCPU = OFF_MON_CPU, kCtxSlot = CTX_SLOT, kOffConst = OFF_CONST;
 static const uint64_t kMaxVcpus = MAX_VCPUS;
 static const uint64_t kRStackBytes = RSTACK_BYTES, kRStackSlot = RSTACK_SLOT, kMaxViews = MAX_VIEWS, kPtStaticBytes = PT_STATIC_BYTES;

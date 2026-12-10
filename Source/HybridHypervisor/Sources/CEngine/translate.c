@@ -18,6 +18,7 @@ bool tr_fpcr_merges_scalar;
 bool tr_profile_shift_helpers;
 bool tr_inline_shr8;
 bool tr_page_rep;
+bool tr_recip_tables;
 int tr_cpl;
 bool tr_compat;
 u64 tr_stub_lookup, tr_stub_ret_miss, tr_stub_pushf, tr_stub_sahf;
@@ -989,6 +990,93 @@ static void link_block(u32 idx) {
 static bool tr_timing;
 void tr_set_timing(bool on) { tr_timing = on; }
 
+
+// ---- Runs of pushes or of pops ----
+// Each push and pop moves rsp with write-back, so a prologue or epilogue is one long chain through x4. A run instead goes through offsets
+// from rsp as it was, then moves rsp once, as Rosetta does. It stays exact by taking that path only when the run lies in one page, checked
+// when it runs, and by touching first the slot the first instruction touches: if that faults nothing has changed, which is the first
+// instruction's own state, and if it doesn't the rest of the page can't fault. Its words come before the run's ordinary code, which is
+// the path otherwise, so the PC map puts them all on the first instruction, and the ordinary code keeps every instruction's boundary.
+enum { RUN_MAX = 16 };
+
+static bool run_push(const Insn *in) { return in->op == OP_PUSH && in->rm_reg && !in->sub && !in->has_imm && in->sz == 8 && in->rm != 4; }
+static bool run_pop(const Insn *in) { return in->op == OP_POP && in->rm_reg && in->sz == 8 && in->rm != 4; }
+static bool run_rsp_copy(const Insn *in) { // mov %rsp, r64
+    return in->op == OP_MOV && in->rm_reg && !in->has_imm && in->sz == 8 && (in->to_reg ? in->rm : in->reg) == 4 && (in->to_reg ? in->reg : in->rm) != 4;
+}
+
+// How many instructions from here make a run: two or more pushes, with copies of rsp among them, or two or more pops.
+static int stack_run_len(const Insn *list, int n) {
+    if (tr_compat || n < 2)
+        return 0;
+    if (run_pop(&list[0])) {
+        int k = 1;
+        while (k < n && k < RUN_MAX && run_pop(&list[k]))
+            k++;
+        return k >= 2 ? k : 0;
+    }
+    if (!run_push(&list[0]))
+        return 0;
+    u32 written = 0; // registers a copy of rsp has set: a later push of one reads the new value, so the run stops before it
+    int k = 0, pushes = 0, last_push = 0;
+    for (; k < n && k < RUN_MAX; k++) {
+        if (run_push(&list[k])) {
+            if (written >> list[k].rm & 1)
+                break;
+            pushes++;
+            last_push = k + 1;
+        } else if (run_rsp_copy(&list[k]))
+            written |= 1u << (list[k].to_reg ? list[k].reg : list[k].rm);
+        else
+            break;
+    }
+    return pushes >= 2 ? last_push : 0; // a trailing copy stays out: it can go with the next instruction as usual
+}
+
+// The fast path for a run of len instructions, then a branch to the ordinary code. Returns the branch to patch with the run's end.
+static u32 *emit_stack_run(const Insn *list, int len) {
+    bool pop = list[0].op == OP_POP;
+    int total = 0;
+    for (int k = 0; k < len; k++)
+        total += run_rsp_copy(&list[k]) ? 0 : 8;
+    // Same page: the lowest and highest bytes the run touches.
+    if (pop) {
+        add_imm(1, 0, 0, S0, 4, (u32)total - 1);
+        logic_reg(1, 2, 0, S0, S0, 4);
+    } else {
+        add_imm(1, 1, 0, S0, 4, (u32)total);
+        add_imm(1, 1, 0, S1, 4, 1);
+        logic_reg(1, 2, 0, S0, S0, S1);
+    }
+    lsr_imm(1, S0, S0, 12);
+    u32 *other_page = tr_cc;
+    cbz(1, 1, S0, 0);
+    int off = 0;
+    for (int k = 0; k < len; k++) { // in order: x86's stores go out in this order, and the first is the slot the first instruction touches
+        if (run_rsp_copy(&list[k]))
+            continue;
+        if (pop) {
+            ldst(1, 8, list[k].rm, (Addr){.base = 4, .imm = off});
+            off += 8;
+        } else {
+            off += 8;
+            ldst(0, 8, list[k].rm, (Addr){.base = 4, .imm = -off});
+        }
+    }
+    off = 0;
+    for (int k = 0; k < len; k++) { // registers last, so a store the monitor restarts from the first instruction reads them as they were
+        if (run_rsp_copy(&list[k]))
+            add_imm(1, 1, 0, list[k].to_reg ? list[k].reg : list[k].rm, 4, (u32)off);
+        else
+            off += 8;
+    }
+    add_imm(1, pop ? 0 : 1, 0, 4, 4, (u32)total);
+    u32 *done = tr_cc;
+    b_rel(0);
+    *other_page |= ((u32)(tr_cc - other_page) & 0x7ffff) << 5;
+    return done;
+}
+
 static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool single) {
     (void)view;
     u64 t0 = tr_timing ? mach_absolute_time() : 0;
@@ -1102,9 +1190,22 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     if (ctx_ptr->vcpu_count > 1) // a kill patches the entry word under peers running it: nop to svc is a change the architecture allows, an arbitrary word isn't
         E(0xD503201Fu);
     u32 map0 = pc_map_used[cur_part];
+    tr_alignment_forget();
+    u32 *run_done = NULL;
+    int run_end = -1;
     for (int i = 0; i < count; i++) {
         const Insn *in = &list[i];
+        if (i == run_end) {
+            *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
+            run_done = NULL;
+        }
         insn_arm[i] = tr_cc;
+        // Alignments checked earlier hold on the way down the block only: a branch back to here comes with other register values.
+        bool joined = !tr_alignment_keeps(in);
+        for (int j = i; j < count && !joined; j++)
+            joined = list[j].target == in->rip;
+        if (joined)
+            tr_alignment_forget();
         if (i)
             stats.op_words[list[i - 1].op & 127] += (u64)(tr_cc - insn_arm[i - 1]);
         stats.op_insns[in->op & 127]++;
@@ -1112,6 +1213,17 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
         pc_map[pc_map_used[cur_part]].rip_off = (u16)(in->rip - rip);
         pc_map_used[cur_part]++;
         stats.insns++;
+        if (!run_done && !single) {
+            int len = stack_run_len(in, count - i);
+            bool entered = false; // a branch in the block to a later member would arrive with rsp not yet moved
+            for (int j = 0; j < count && len; j++)
+                for (int k = 1; k < len; k++)
+                    entered |= list[j].target == list[i + k].rip;
+            if (len && !entered) {
+                run_done = emit_stack_run(in, len);
+                run_end = i + len;
+            }
+        }
         switch (in->op) {
             case OP_JCC:
             case OP_JRCXZ:
@@ -1326,16 +1438,15 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                 break;
             }
             case OP_XSETBV:
-                if (tr_cpl != 0)
-                    svc(SVC_GP0);
-                else
-                    svc(SVC_XSETBV);
+                svc(SVC_XSETBV);
                 break;
             default:
                 emit_int(in, live_after[i]);
                 break;
         }
     }
+    if (run_done)
+        *run_done |= (u32)(tr_cc - run_done) & 0x3ffffff;
     u32 *tail = tr_cc;
     stats.op_words[last->op & 127] += (u64)(tr_cc - insn_arm[count - 1]);
     if (fallthrough_end) {
@@ -1558,7 +1669,8 @@ static void emit_monitor_op(const Insn *in) {
         case OP_CPUID:
             svc(SVC_CPUID);
             break;
-        case OP_RDTSC: {
+        case OP_RDTSC:
+        case OP_RDTSCP: {
             // tsc_now(), in place. CNTKCTL lets EL0 read the virtual counter, and nothing else runs ARM at EL0.
             Addr a = {.base = CTX};
             E(0xD53BE040u | S0); // mrs x, cntvct_el0
@@ -1584,11 +1696,12 @@ static void emit_monitor_op(const Insn *in) {
             add_reg(1, 0, 0, S0, S0, S1, 0);
             mov_reg(0, 0, S0);
             lsr_imm(1, 2, S0, 32);
+            if (in->op == OP_RDTSCP) {
+                a.imm = __builtin_offsetof(EngineCtx, tsc_aux);
+                ldst(1, 4, 1, a); // low 32 bits of IA32_TSC_AUX into ECX (zero-extending RCX)
+            }
             break;
         }
-        case OP_RDTSCP:
-            svc(SVC_RDTSCP);
-            break;
         case OP_RDMSR:
             svc(SVC_RDMSR);
             break;
@@ -1847,15 +1960,28 @@ static void emit_monitor_op(const Insn *in) {
             ldst(1, 8, XZR, a);
             a.imm = end_off;
             ldst(1, 8, XZR, a);
-            if (is_save) {
+            if (is_save && is_xsave) {
                 a.imm = 0;
                 ldst(1, 8, S1, a);
                 ldst(0, 8, S1, a);
                 a.imm = end_off;
                 ldst(1, 8, S1, a);
                 ldst(0, 8, S1, a);
+            } else if (is_save) {
+                // fxsave writes its image from here, see emit_fx_inline, where the monitor's own write went to TCG for a frame holding page
+                // tables. These two stores keep that: sttr, which nothing else emits, tells the monitor on such a frame whose probe it is.
+                a.imm = 0;
+                ldst(1, 8, S1, a);
+                E(0xF8000800u | S0 << 5 | S1);
+                a.imm = end_off;
+                ldst(1, 8, S1, a);
+                add_imm(1, 0, 0, AD, S0, (u32)end_off);
+                E(0xF8000800u | AD << 5 | S1);
             }
+            u32 *fast = is_xsave ? 0 : emit_fx_inline(is_save, in->sz == 8);
             svc(in->op == OP_FXSAVE ? SVC_FXSAVE : in->op == OP_FXRSTOR ? SVC_FXRSTOR : in->op == OP_XSAVE ? SVC_XSAVE : SVC_XRSTOR);
+            if (fast)
+                *fast |= (u32)(tr_cc - fast) & 0x3ffffff;
             break;
         }
         default:
@@ -1887,6 +2013,7 @@ void tr_init(const TrConfig *config) {
     tr_profile_shift_helpers = cfg.profile_shift_helpers;
     tr_inline_shr8 = cfg.inline_shr8;
     tr_page_rep = cfg.page_rep;
+    tr_recip_tables = cfg.recip_tables;
     stats.inline_shr8_enabled = cfg.inline_shr8;
     stats.page_rep_enabled = cfg.page_rep;
     stats.retain_shared_dead_enabled = cfg.retain_shared_dead;

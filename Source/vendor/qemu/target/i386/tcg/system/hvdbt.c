@@ -1,5 +1,5 @@
 /*
- * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/Engine, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
+ * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/HybridHypervisor, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
  *
  * Off unless LC_HVDBT=1, on a build configured with -Dhvdbt_engine. TCG runs the firmware and the boot loaders. On the first TB miss in the high half in
  * 64-bit mode, which is XNU's vstart, this file loads the engine's state from CPUX86State and runs it on the vCPU thread. Whatever the engine can't do
@@ -7,7 +7,7 @@
  * engine takes (to 16-bit code, say, or a segment with a base) just means TCG goes on running until a TB miss finds the state acceptable again. Since a
  * normal TB is never generated for an acceptable state, there is always a miss to catch.
  *
- * The APIC stays QEMU's, for both halves: the engine's in-VM one is off. So APIC accesses go through the host here, which DESIGN.md's rates don't assume.
+ * The APIC stays QEMU's, for both halves: the engine's in-VM one is off, so APIC accesses go through the host here.
  * Device models, timers and vCPU stop and start remain QEMU's. SMP uses the engine's bounded vCPU set.
  *
  * SPDX-License-Identifier: MIT
@@ -489,13 +489,16 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
 
 static void hvdbt_cpuid_ex(void *opaque, uint32_t leaf, uint32_t subleaf, uint64_t args_va,
                            uint64_t cr3, uint64_t cr0, uint64_t cr4, uint64_t efer,
-                           uint32_t cpl, uint32_t out[4])
+                           uint64_t xcr0, uint32_t cpl, uint32_t out[4])
 {
     CPUState *cs = opaque;
+    CPUX86State *env = cpu_env(cs);
     if (vim_video_hc_cpuid(cs, leaf, subleaf, args_va, cr3, cr0, cr4, efer, cpl, out)) {
         return;
     }
-    cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    env->cr[4] = cr4;
+    env->xcr0 = xcr0;
+    cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
 }
 
 static bool hvdbt_has_interrupt(void *opaque)
@@ -700,6 +703,7 @@ static void hvdbt_put_state(CPUState *cs)
     s.fs_base = env->segs[R_FS].base;
     s.gs_base = env->segs[R_GS].base;
     s.kernel_gs_base = env->kernelgsbase;
+    s.tsc_aux = env->tsc_aux;
     s.gdt_base = env->gdt.base;
     s.gdt_limit = env->gdt.limit;
     s.idt_base = env->idt.base;
@@ -887,6 +891,7 @@ static void hvdbt_get_state(CPUState *cs)
     env->sysenter_esp = s.sysenter_esp;
     env->sysenter_eip = s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
+    env->tsc_aux = s.tsc_aux;
     env->gdt.base = s.gdt_base;
     env->gdt.limit = s.gdt_limit;
     env->idt.base = s.idt_base;

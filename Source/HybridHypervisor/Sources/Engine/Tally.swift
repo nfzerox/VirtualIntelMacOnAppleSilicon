@@ -393,7 +393,7 @@ public final class Tally: @unchecked Sendable {
             o += String(format: "%12d  ", site.count) + key + "  @\(hex(site.firstRIP)) \(hex(site.detail))\n"
         }
 
-        o += "\n== rates the design lists as unknown, totals and per wall second since hand-off ==\n"
+        o += "\n== page-table store rates, totals and per wall second since hand-off ==\n"
         o += "page-table stores    " + perSecond(c.stat_pt_writes) + "\n"
         o += "  frames found stale " + perSecond(c.stat_pt_stale) + "\n"
         o += "  dropping a table   " + perSecond(c.stat_pt_writes_zap) + "\n"

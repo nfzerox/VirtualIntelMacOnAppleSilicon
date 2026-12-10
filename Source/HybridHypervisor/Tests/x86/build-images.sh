@@ -16,7 +16,7 @@ link() { # name objects...
 }
 
 clang "${flags[@]}" -c "$here/flatlibc.c" -o "$out/flatlibc.o"
-for prog in t_sanity t_smc t_callret t_rep t_x87 t_x87_loads t_shr16 t_sse_scalar_lanes; do
+for prog in t_sanity t_smc t_callret t_rep t_x87 t_x87_loads t_shr16 t_sse_scalar_lanes t_fx; do
     clang "${flags[@]}" -c "$here/$prog.c" -o "$out/$prog.o"
     link "$prog" "$out/$prog.o" "$out/flatlibc.o"
 done
@@ -55,6 +55,11 @@ ld -arch x86_64 -preload -e _kstart -no_uuid -pagezero_size 0 -segaddr __TEXT 0x
 clang "${kflags[@]}" -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$here/kernel/hybrid.c" -o "$out/hybrid.o"
 ld -arch x86_64 -preload -e _kstart -no_uuid -pagezero_size 0 -segaddr __TEXT 0xFFFF800000100000 -segaddr __DATA 0xFFFF800000800000 \
     -o "$out/hybrid" "$out/kentry.o" "$out/hybrid.o"
+
+# ymm registers across the host's state round trips and xsave: see the file.
+clang "${kflags[@]}" -mavx2 -mxsave -mno-implicit-float -fno-vectorize -fno-slp-vectorize -c "$here/kernel/ymm-state.c" -o "$out/ymm-state.o"
+ld -arch x86_64 -preload -e _kstart -no_uuid -pagezero_size 0 -segaddr __TEXT 0xFFFF800000100000 -segaddr __DATA 0xFFFF800000800000 \
+    -o "$out/ymm-state" "$out/kentry.o" "$out/ymm-state.o"
 
 # 32-bit code: the compat kernel's payload, with the fuzz forms and test-i386, linked flat since no linker here takes i386, into a kernel that runs it in compatibility mode.
 c=$here/compat

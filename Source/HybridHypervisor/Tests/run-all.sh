@@ -82,7 +82,15 @@ check_same shr16 t_shr16
 "$engine" "$images/t_shr16" 1 || fail=1
 "$engine" "$images/t_sse_scalar_lanes" || fail=1
 "$engine" "$images/t_bmi" > /dev/null && echo "pass bmi1/bmi2" || { echo "FAIL bmi1/bmi2"; fail=1; }
+"$engine" "$images/t_fx" > /dev/null && echo "pass fxsave and fxrstor round trips, both formats" || { echo "FAIL fxsave and fxrstor"; fail=1; }
 "$engine" "$images/t_vex" > /dev/null && echo "pass avx/avx2/fma3/f16c/sse4/mmx/gather" || { echo "FAIL avx/avx2/fma3/f16c/sse4/mmx/gather"; fail=1; }
+python3 "$here/test-shuffle-imm.py" > /dev/null && echo "pass every pshufd, pshuflw, pshufhw and shufps immediate" || { echo "FAIL shuffle immediates"; fail=1; }
+python3 "$here/test-align-checks.py" > /dev/null && echo "pass alignment faults with repeated checks left out" || { echo "FAIL alignment faults"; fail=1; }
+python3 "$here/test-rcl-popf.py" > /dev/null && echo "pass rcl and rcr at every count, popfq with every flag" || { echo "FAIL rcl, rcr or popfq"; fail=1; }
+python3 "$here/recip-tables.py" > /dev/null && echo "pass the rcpps and rsqrtps model is Rosetta for all 2^32 inputs" || { echo "FAIL rcpps and rsqrtps model against Rosetta"; fail=1; }
+python3 "$here/test-recip.py" > /dev/null && echo "pass rcpps and rsqrtps against the model, by instruction and by table" || { echo "FAIL rcpps and rsqrtps"; fail=1; }
+python3 "$here/test-vex-forms.py" > /dev/null && echo "pass every VEX form, registers of both halves and every aliasing" || { echo "FAIL VEX forms"; fail=1; }
+python3 "$here/test-ymm-survives.py" > /dev/null && ENGINE_RECIP_TABLES=1 python3 "$here/test-ymm-survives.py" > /dev/null && echo "pass ymm upper halves through every other inline path" || { echo "FAIL ymm upper halves clobbered"; fail=1; }
 python3 "$here/audit-isa-completeness.py" --strict --skip-corpus > /dev/null && echo "pass ISA completeness audit (Haswell-noTSX/Penryn)" || { echo "FAIL ISA completeness audit"; fail=1; }
 check_same corpus-O0 t_corpus_O0
 check_same corpus-O1 t_corpus_O1
@@ -148,6 +156,7 @@ else
     fail=1
 fi
 "$engine" --kernel-capi "$images/kernel" > /dev/null 2>&1 && echo "pass kernel through the C API" || { echo "FAIL kernel through the C API"; fail=1; }
+ENGINE_TZCNT=1 ENGINE_ALARM=60 "$engine" --kernel-capi "$images/ymm-state" > /dev/null 2>&1 && echo "pass ymm registers through state round trips and xsave" || { echo "FAIL ymm registers through state round trips and xsave"; fail=1; }
 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid" || { echo "FAIL hybrid"; fail=1; }
 ENGINE_HYBRID_SMP=1 ENGINE_ALARM=120 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, a second vCPU joining" || { echo "FAIL hybrid, a second vCPU joining"; fail=1; }
 LC_HVDBT_NO_SHARE=1 "$engine" --hybrid "$images/hybrid" > /dev/null && echo "pass hybrid, no sharing" || { echo "FAIL hybrid, no sharing"; fail=1; }

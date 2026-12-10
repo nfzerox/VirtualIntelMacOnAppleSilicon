@@ -25,6 +25,11 @@ static inline u64 rdtsc(void) {
     __asm__ volatile("rdtsc" : "=a"(a), "=d"(d));
     return (u64)d << 32 | a;
 }
+static inline u32 cpuid_eax(u32 leaf) {
+    u32 a = leaf, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return a;
+}
 static inline void wrmsr(u32 m, u64 v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((u32)v), "d"((u32)(v >> 32))); }
 static inline u64 rdmsr(u32 m) {
     u32 a, d;
@@ -163,7 +168,7 @@ static struct {
 
 extern char isr0[], isr3[], isr6[], isr8[], isr13[], isr14[], isr32[], isr33[], isr128[], syscall_entry[];
 extern char user_blob[], user_blob_end[], u_syscalls[], u_touch[], u_touch_write[], u_spin[], u_cli[], u_ud2[], u_div0[], u_int3[], u_noncanon[],
-    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_rep_movsb_fault[], u_rep_movsb_back_fault[], u_rep_stosl_fault[], u_rep_movsw_fault[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
+    u_kernel_read[], u_int80[], u_flags_at_fault[], u_sar16_at_fault[], u_sar16_fault_load[], u_shr16_at_fault[], u_shr16_fault_load[], u_cl_self_count_at_fault[], u_cl_self_count_fault_load[], u_rmw_fault[], u_store_loop[], u_return_value[], u_rep_copy[], u_push_run_fault[], u_pr_1[], u_pr_2[], u_pr_3[], u_pr_4[], u_pr_5[], u_pop_run_fault[], u_pp_1[], u_pp_2[], u_pp_3[], u_pp_4[], u_pp_5[], u_rep_movsb_fault[], u_rep_movsb_back_fault[], u_rep_stosl_fault[], u_rep_movsw_fault[], u_store_cross[], u_load_cross[], u_table_limits[], u_idt_base[], u_gdt_base[];
 extern u64 enter_user(u64 rip, u64 rsp, u64 rflags);
 extern __attribute__((noreturn)) void return_from_user(void);
 
@@ -222,6 +227,7 @@ static volatile int apic_eoi_needed;
 static volatile u64 df_seen, df_resume_rsp;
 static u64 last_vector, last_err, last_cr2, last_rip, last_flags, last_rdi, last_rsi, last_rsp, last_rdx, last_rcx;
 static u32 fault_count;
+static u32 kernel_gp_skip; // nonzero: a #GP in ring 0 is expected, and execution goes on this many bytes later
 enum { M_EXIT_ON_FAULT, M_DEMAND, M_COW, M_RET_ADJ };
 static int fault_mode;
 static u64 current_root, demand_lo, demand_hi;
@@ -278,6 +284,10 @@ void trap_dispatch(Frame *f) {
         __asm__ volatile("swapgs"); // the stub did this on entry, undo for the path below: return_from_user reads gs
         __asm__ volatile("swapgs");
         return_from_user();
+    }
+    if (f->vector == 13 && kernel_gp_skip) {
+        f->rip += kernel_gp_skip;
+        return;
     }
     kprintf("kernel fault vector %d err %x rip %x cr2 %x\n", f->vector, f->err, f->rip, read_cr2());
     kexit(91);
@@ -504,6 +514,39 @@ static void test_precise(void) {
     r = run_user3(u_rep_movsw_fault, page + 4096 - 5, from, 6);
     CHECK(r == 0x10E && last_cr2 == page + 4096 && last_rcx == 4 && last_rdi == page + 4096 - 1 && last_rsi == from + 4,
           "rep movsw status %x cr2 %x rcx %x rdi %x rsi %x", r, last_cr2, last_rcx, last_rdi, last_rsi);
+    // Runs of pushes and pops go through offsets from rsp when the run stays in one page. fit of five fit before the page ends: none, where
+    // the whole run is in the unmapped page and the first one faults, some, where it crosses, and all five.
+    void *pushes[] = {u_pr_1, u_pr_2, u_pr_3, u_pr_4, u_pr_5}, *pops[] = {u_pp_1, u_pp_2, u_pp_3, u_pp_4, u_pp_5};
+    static const u64 pushed[] = {0x1111, 0x2222, 0x3333, 0x4444, 0x5555};
+    for (u64 fit = 0; fit <= 5; fit++) {
+        for (u64 k = 0; k < 64; k++)
+            held[k] = 0xEE;
+        r = run_user3(u_push_run_fault, page + 8 * fit, 0, 0);
+        u64 bad = 0;
+        for (u64 k = 0; k < fit; k++)
+            bad += *(u64 *)(held + 8 * (fit - 1 - k)) != pushed[k];
+        for (u64 k = 8 * fit; k < 64; k++)
+            bad += held[k] != 0xEE;
+        if (fit == 5)
+            CHECK(r == 0 && !bad, "push run, all fit: status %x bad %d", r, bad);
+        else
+            CHECK(r == 0x10E && last_cr2 == page - 8 && (last_err & 2) && last_rip == user_rip(pushes[fit]) && last_rsp == page && !bad,
+                  "push run, %d fit: status %x cr2 %x rip %x want %x rsp %x bad %d", fit, r, last_cr2, last_rip, user_rip(pushes[fit]), last_rsp, bad);
+        u64 top = page + 4096 - 8 * fit;
+        for (u64 k = 0; k < fit; k++)
+            *(u64 *)(held + 4096 - 8 * fit + 8 * k) = 0xA0 + k;
+        r = run_user3(u_pop_run_fault, top, 0, 0);
+        if (fit == 5) {
+            CHECK(r == 0, "pop run, all fit: status %x", r);
+        } else {
+            static const u64 before[] = {0x6666, 0x7777, 0x8888, 0x9999};
+            u64 got[] = {last_rcx, last_rdx, last_rsi, last_rdi};
+            for (u64 k = 0; k < 4; k++)
+                bad += got[k] != (k < fit ? 0xA0 + k : before[k]);
+            CHECK(r == 0x10E && last_cr2 == page + 4096 && !(last_err & 2) && last_rip == user_rip(pops[fit]) && last_rsp == page + 4096 && !bad,
+                  "pop run, %d fit: status %x cr2 %x rip %x want %x rsp %x bad %d", fit, r, last_cr2, last_rip, user_rip(pops[fit]), last_rsp, bad);
+        }
+    }
     kprintf("PASS precise frames\n");
 }
 
@@ -927,6 +970,21 @@ static void test_devices(u64 root) {
     for (u64 i = 0; i < n; i++)
         outl(0x80, 0);
     kprintf("measure port write through the host: %d ns\n", (rdtsc() - t) / n);
+    // A leaf asked again is answered in the monitor, so an answer the host changes must still arrive. 0x8FFFFFFF is the test machines' own leaf,
+    // this device's first register, which only a call to the host can write. Leaves 0 and 8 fall in one slot of what the monitor keeps.
+    // The first pass translates between the calls, which is a host call each time: only the later ones are answered from what was kept.
+    for (u32 pass = 0; pass < 3; pass++) {
+        d[0] = 7 + pass;
+        u32 before = cpuid_eax(0x8FFFFFFF), again = cpuid_eax(0x8FFFFFFF);
+        d[0] = 20 + pass;
+        CHECK(before == 7 + pass && again == before && cpuid_eax(0x8FFFFFFF) == 20 + pass, "cpuid behind the host: %x %x", (u64)before, (u64)again);
+        u32 zero = cpuid_eax(0), eight = cpuid_eax(8);
+        CHECK(zero == 1 && eight == 0 && cpuid_eax(0) == 1 && cpuid_eax(8) == 0, "cpuid leaves mixed: %x %x", (u64)zero, (u64)eight);
+    }
+    t = rdtsc();
+    for (u64 i = 0; i < n; i++)
+        (void)cpuid_eax(1);
+    kprintf("measure cpuid, one leaf repeated: %d ns\n", (rdtsc() - t) / n);
     kprintf("PASS devices\n");
 }
 
@@ -1005,6 +1063,39 @@ static void test_fbt_int3(void) {
     kprintf("PASS kernel int3 with the handler emulating push rbp\n");
 }
 
+static void test_tsc_aux(void) {
+    u64 aux = 0xDEADBEEFCAFEBABEULL;
+    u32 lo, hi;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    CHECK(aux == 0 && rdmsr(0xC0000103) == 0, "initial tsc_aux %x / %x", aux, rdmsr(0xC0000103));
+    u64 t0 = ((u64)hi << 32) | lo;
+
+    wrmsr(0xC0000103, 0x12345678ULL);
+    CHECK(rdmsr(0xC0000103) == 0x12345678ULL, "rdmsr tsc_aux %x", rdmsr(0xC0000103));
+    aux = 0xDEADBEEFCAFEBABEULL;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    u64 t1 = ((u64)hi << 32) | lo;
+    CHECK(aux == 0x12345678ULL, "rdtscp aux %x", aux);
+    CHECK(t1 >= t0, "rdtscp went backwards");
+
+    // Bits 63:32 are reserved: the write takes #GP(0) and changes nothing.
+    u32 faults = fault_count;
+    last_vector = last_err = 0;
+    kernel_gp_skip = 2; // wrmsr is two bytes
+    wrmsr(0xC0000103, 0xAABBCCDD87654321ULL);
+    wrmsr(0xC0000103, 0x100000000ULL);
+    kernel_gp_skip = 0;
+    CHECK(fault_count - faults == 2 && last_vector == 13 && last_err == 0, "wrmsr tsc_aux reserved bits: %d faults, vector %d err %x", fault_count - faults, last_vector, last_err);
+    CHECK(rdmsr(0xC0000103) == 0x12345678ULL, "tsc_aux after a refused write %x", rdmsr(0xC0000103));
+    wrmsr(0xC0000103, 0xFFFFFFFFULL);
+    aux = 0xFFFFFFFFFFFFFFFFULL;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "+c"(aux));
+    CHECK(aux == 0xFFFFFFFFULL && fault_count - faults == 2, "rdtscp aux, all 32 bits %x", aux);
+
+    wrmsr(0xC0000103, 0);
+    kprintf("PASS IA32_TSC_AUX and rdtscp\n");
+}
+
 static void test_exception_cost(void) {
     fault_mode = M_EXIT_ON_FAULT;
     u64 n = 2000000, t = rdtsc();
@@ -1037,6 +1128,7 @@ void kmain(u64 ram) {
     test_pt_churn(a);
     test_many_spaces(a);
     test_timer();
+    test_tsc_aux();
     test_apic(a);
     test_devices(a);
     kprintf("done, %d failures\n", (u64)fails);

@@ -19,6 +19,9 @@ register EngineCtx *c __asm__("x18");
 void mon_hvc(void);
 void mon_fp_save(void *);
 void mon_fp_restore(void *);
+void mon_ymm_save(void *);
+void mon_ymm_restore(void *);
+_Static_assert(YMM_PINNED == 8 && V_YMM_HI == 16, "update mon_ymm_save and mon_ymm_restore in Monitor/vectors.s");
 void mon_enter_guest(void);
 _Noreturn void mon_restart(void);
 
@@ -151,6 +154,12 @@ typedef struct {
     u64 irq_rip, irq_arm, irq_cr3;
     u64 last_x_va, last_x_gpa;
     u8 fx_area[832] __attribute__((aligned(16))); // fxsave/xsave save formats, one at a time
+    // CPUID answers the host gave since this vCPU last called it for anything else: see SVC_CPUID. stamp is cpuid_stamp + 1 when it was taken.
+    struct {
+        u64 stamp;
+        u32 leaf, sub, r[4];
+    } cpuid_seen[8];
+    u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -262,6 +271,8 @@ static u64 pt_write_seq;
 _Noreturn static void stop(u64 reason, u64 rip, u64 a, u64 b, u64 d);
 
 static inline void hostcall(u64 code) {
+    if (code != HC_CPUID)
+        me->cpuid_stamp++; // the host may change, in any other call, the state it answers CPUID from
     register u64 x0 __asm__("x0") = code;
     __asm__ volatile("hvc #1" : : "r"(x0) : "memory");
 }
@@ -3616,6 +3627,8 @@ static void handle_data_abort(bool lower) {
             step_off();
             stop(STOP_UNSUPPORTED, rip_here(c->elr), 5, far, esr);
         }
+        if ((*(u32 *)c->elr & 0x3F200C00u) == 0x38000800u) // sttr is fxsave's probe, before it writes its image from EL0: on a tracked frame that is TCG's, as when the monitor wrote it
+            stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, rip_here(c->elr), c->hybrid ? FB_FX : 12, far, 0);
         if (smp)
             stop(STOP_UNSUPPORTED, rip_here(c->elr), 5, far, esr); // shortcut: one step opens the page to every vCPU in this view; the monitor should emulate these atomics before a guest can reach it
         c->stat_pt_step++;
@@ -5128,6 +5141,7 @@ static void do_mov_cr_write(void) {
 #define MSR_FS 0xC0000100u
 #define MSR_GS 0xC0000101u
 #define MSR_KGS 0xC0000102u
+#define MSR_TSC_AUX 0xC0000103u
 #define MSR_TSC 0x10u
 #define MSR_APIC_BASE 0x1Bu
 #define MSR_TSC_DEADLINE 0x6E0u
@@ -5143,7 +5157,7 @@ static inline u64 tsc_now(void) {
 
 // The MSRs that live here in hybrid mode. Everything else, including the APIC's and the TSC's, is QEMU's.
 static bool msr_is_monitors(u32 m) {
-    return m == MSR_EFER || m == MSR_STAR || m == MSR_LSTAR || m == MSR_CSTAR || m == MSR_SFMASK || m == MSR_FS || m == MSR_GS || m == MSR_KGS || m == MSR_SYSENTER_CS || m == MSR_SYSENTER_ESP || m == MSR_SYSENTER_EIP;
+    return m == MSR_EFER || m == MSR_STAR || m == MSR_LSTAR || m == MSR_CSTAR || m == MSR_SFMASK || m == MSR_FS || m == MSR_GS || m == MSR_KGS || m == MSR_TSC_AUX || m == MSR_SYSENTER_CS || m == MSR_SYSENTER_ESP || m == MSR_SYSENTER_EIP;
 }
 
 static bool rdmsr(u32 m, u64 *v) {
@@ -5171,6 +5185,9 @@ static bool rdmsr(u32 m, u64 *v) {
             return true;
         case MSR_KGS:
             *v = c->kernel_gs_base;
+            return true;
+        case MSR_TSC_AUX:
+            *v = c->tsc_aux;
             return true;
         case MSR_SYSENTER_CS:
             *v = c->sysenter_cs;
@@ -5222,6 +5239,11 @@ static bool wrmsr(u32 m, u64 v) {
             return true;
         case MSR_KGS:
             c->kernel_gs_base = v;
+            return true;
+        case MSR_TSC_AUX:
+            if (v >> 32)
+                return false; // bits 63:32 are reserved: #GP(0), SDM volume 4 table 2-2. QEMU's TCG takes them, so one written there can still come back
+            c->tsc_aux = v;
             return true;
         case MSR_SYSENTER_CS:
             c->sysenter_cs = v;
@@ -6036,23 +6058,44 @@ void mon_sync(void) {
                 c->elr = translate_here(next, 0, 0, false);
                 break;
             }
-            case SVC_CPUID:
-                c->req_a[0] = c->x[0] & 0xffffffff;
-                c->req_a[1] = c->x[1] & 0xffffffff;
-                c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
-                hostcall(HC_CPUID);
-                c->x[0] = c->req_r[0];
-                c->x[3] = c->req_r[1];
-                c->x[1] = c->req_r[2];
-                c->x[2] = c->req_r[3];
+            case SVC_CPUID: {
+                // The host answers from state of its own for this vCPU, which only a call into it can change, and hostcall drops what is kept
+                // here at every call but this one. So a leaf asked again with no call between has the answer the host would give. Leaves
+                // 4xxxxxxx are calls with effects, VIMV among them: never kept, and they drop the rest.
+                u32 leaf = (u32)c->x[0], sub = (u32)c->x[1];
+                if (c->cr4 != me->cpuid_cr4 || c->xcr0 != me->cpuid_xcr0) {
+                    me->cpuid_stamp++;
+                    me->cpuid_cr4 = c->cr4;
+                    me->cpuid_xcr0 = c->xcr0;
+                }
+                __typeof__(me->cpuid_seen[0]) *seen = &me->cpuid_seen[(leaf ^ leaf >> 29 ^ sub) & 7];
+                bool keep = leaf >> 28 != 4;
+                if (!keep)
+                    me->cpuid_stamp++;
+                if (!keep || seen->stamp != me->cpuid_stamp + 1 || seen->leaf != leaf || seen->sub != sub) {
+                    c->req_a[0] = leaf;
+                    c->req_a[1] = sub;
+                    c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
+                    hostcall(HC_CPUID);
+                    seen->stamp = keep ? me->cpuid_stamp + 1 : 0;
+                    seen->leaf = leaf;
+                    seen->sub = sub;
+                    for (int i = 0; i < 4; i++)
+                        seen->r[i] = (u32)c->req_r[i];
+                }
+                c->x[0] = seen->r[0];
+                c->x[3] = seen->r[1];
+                c->x[1] = seen->r[2];
+                c->x[2] = seen->r[3];
                 break;
+            }
             case SVC_RDTSC:
             case SVC_RDTSCP: {
                 u64 t = tsc_now();
                 c->x[0] = (u32)t;
                 c->x[2] = t >> 32;
                 if (n == SVC_RDTSCP)
-                    c->x[1] = 0;
+                    c->x[1] = (u32)c->tsc_aux;
                 break;
             }
             case SVC_RDMSR: {
@@ -6270,7 +6313,7 @@ void mon_sync(void) {
                     x86_ud();
                     break;
                 }
-                if ((u32)c->x[1] != 0 || !(val & 1ULL) || (val & ~7ULL) || ((val & 4ULL) && !(val & 2ULL))) {
+                if (c->cpl != 0 || (u32)c->x[1] != 0 || !(val & 1ULL) || (val & ~7ULL) || ((val & 4ULL) && !(val & 2ULL))) {
                     x86_gp0();
                     break;
                 }

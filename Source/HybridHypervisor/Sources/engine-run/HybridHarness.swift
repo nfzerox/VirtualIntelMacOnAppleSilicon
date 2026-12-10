@@ -263,7 +263,15 @@ final class HybridHarness {
             apic_eoi: { _, _ in },
             apic_icr: { _, icr in HybridHarness.current!.icrSeen.append(icr) },
             poll_and_ack_interrupt: nil,
-            cpuid_ex: nil)
+            cpuid_ex: { _, leaf, subleaf, _, _, _, cr4, _, xcr0, _, out in
+                guard let out else { return }
+                out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0
+                if leaf == 1 {
+                    out[2] = (cr4 & (1 << 18)) != 0 ? (1 << 27) : 0
+                } else if leaf == 0xD && subleaf == 0 {
+                    out[1] = (xcr0 & 4) != 0 ? 832 : 576
+                }
+            })
         guard let created = engine_create(&config, &ops) else { return 3 }
         machineOps = ops
         if ProcessInfo.processInfo.environment["ENGINE_HYBRID_SMP"] == "1" { engine_prepare_count(created, 2) }

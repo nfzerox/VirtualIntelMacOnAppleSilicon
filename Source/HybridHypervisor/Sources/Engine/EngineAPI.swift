@@ -21,11 +21,11 @@ final class CMachine: EngineMachine {
         return (out[0], out[1], out[2], out[3])
     }
     func cpuidEx(leaf: UInt32, subleaf: UInt32, argsVA: UInt64,
-                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, cpl: UInt32)
+                 cr3: UInt64, cr0: UInt64, cr4: UInt64, efer: UInt64, xcr0: UInt64, cpl: UInt32)
         -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
         if let fn = ops.cpuid_ex {
             var out: [UInt32] = [0, 0, 0, 0]
-            fn(ops.opaque, leaf, subleaf, argsVA, cr3, cr0, cr4, efer, cpl, &out)
+            fn(ops.opaque, leaf, subleaf, argsVA, cr3, cr0, cr4, efer, xcr0, cpl, &out)
             return (out[0], out[1], out[2], out[3])
         }
         return cpuid(leaf: leaf, subleaf: subleaf)
@@ -320,6 +320,7 @@ extension Engine {
         s.mxcsr = mxcsr()
         readXMM(into: &s)
         s.ymm_hi = c.pointee.ymm_hi
+        readPinnedYMM(into: &s)
         s.xcr0 = c.pointee.xcr0
         s.mm = c.pointee.mm
         s.fp_exp = c.pointee.fp_exp
@@ -356,6 +357,7 @@ extension Engine {
         s.sysenter_cs = c.pointee.sysenter_cs
         s.sysenter_esp = c.pointee.sysenter_esp
         s.sysenter_eip = c.pointee.sysenter_eip
+        s.tsc_aux = c.pointee.tsc_aux
         return s
     }
 
@@ -398,6 +400,7 @@ extension Engine {
         c.pointee.resume_mxcsr = s.mxcsr
         writeXMM(from: s)
         c.pointee.ymm_hi = s.ymm_hi
+        writePinnedYMM(from: s)
         c.pointee.xcr0 = s.xcr0
         c.pointee.mm = s.mm
         c.pointee.compat = s.compat
@@ -407,6 +410,7 @@ extension Engine {
         c.pointee.sysenter_cs = s.sysenter_cs
         c.pointee.sysenter_esp = s.sysenter_esp
         c.pointee.sysenter_eip = s.sysenter_eip
+        c.pointee.tsc_aux = s.tsc_aux
         c.pointee.fp_exp = s.fp_exp
         c.pointee.fp_top = s.fp_top & 7
         c.pointee.fp_tags = s.fp_tags

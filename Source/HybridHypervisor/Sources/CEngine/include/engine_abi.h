@@ -7,6 +7,11 @@
 #include "note-rescan-profile.h"
 
 // Register pinning for translated code (EL0). x86 rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8-r15 are x0-x15, xmm0-15 are v0-15.
+// The upper halves of ymm0-7 are v16-v23, at all times: no emitter or stub may use those as scratch. The host reads and writes them with
+// the rest of the vCPU's registers. The upper halves of ymm8-15 are EngineCtx.ymm_hi[8..15]; ymm_hi[0..7] only carries the eight through
+// the monitor's xsave and xrstor, which fill it from the registers (mon_ymm_save) and load them from it (mon_ymm_restore).
+#define YMM_PINNED 8
+#define V_YMM_HI 16
 #define R_S0 16 // scratch
 #define R_S1 17 // scratch
 #define R_CTX 18 // EngineCtx, in private memory
@@ -41,6 +46,7 @@
 #define CTX_SLOT (64ULL << 10)
 #define OFF_CTX_END (10ULL << 20) // 4 MB = 64 * 64 KB
 #define OFF_MON_CPU (10ULL << 20) // EL1 rw: per vCPU, CTX_SLOT apart too (10..14 MB), the monitor's own state and stack
+#define OFF_CONST (14ULL << 20) // EL0 ro: tables translated code reads, as it cannot read its own code cache (14..16 MB). recip.h's come first
 #define OFF_PT (16ULL << 20) // EL1 rw: static hole tables (16..20 MB)
 #define PT_STATIC_BYTES (4ULL << 20)
 // Exact per-frame DMA/TCG write overflow bitmaps (128..146 MB, lazily paged; 16 MB L0 = 1 bit/frame up to 512 GB, 256 KB L1 = 1 bit/64 L0 words).
@@ -472,6 +478,7 @@ typedef struct {
     // (0 a page-table store, 1 a shadow fill, 2 device memory, 3 anything else, such as a #PF for the guest), with counts.
     uint64_t prof_svc_ticks[128], prof_abort_ticks[4], prof_abort_n[4], prof_irq_ticks, prof_irq_n;
     uint64_t prof_fill_kind[4]; // shadow fills: 0 user private, 1 user shared region, 2 kernel, 3 user under 4 GB
+    uint64_t tsc_aux;
 } EngineCtx;
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx must fit its existing per-vCPU slot");
 // Monitor/vectors.s reads these from x18 with fixed offsets.
