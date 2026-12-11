@@ -89,15 +89,33 @@ static NSString *Output(NSDictionary *result) {
         if(error || ![pid isKindOfClass:NSNumber.class] || pid.longLongValue<=0) {
             completion(nil,error?:GuestError(VIMLocalized(@"guestagent.the-guest-did-not-return-a-process-identifier", @"The guest did not return a process identifier.")));return;
         }
-        [self pollProcess:pid deadline:deadline pollInterval:interval completion:completion];
+        [self pollProcess:pid deadline:deadline pollInterval:interval transportFailures:0 completion:completion];
     }];
 }
+static BOOL TransportFailure(NSError *error) {
+    return [error.domain isEqual:@"VirtualIntelMac.Control"] && error.code==3;
+}
+// A guest whose vCPUs are saturated (a benchmark, a first-boot storm) can
+// leave its agent silent past the 5 s transport deadline. The command keeps
+// running and guest-exec-status is idempotent, so reconnect and poll the same
+// process again instead of abandoning it. Bounded: consecutive failures only.
+static const NSUInteger MaximumStatusTransportFailures=8;
 - (void)pollProcess:(NSNumber *)pid deadline:(double)deadline pollInterval:(NSTimeInterval)requestedInterval
-         completion:(void (^)(NSDictionary *,NSError *))completion {
+  transportFailures:(NSUInteger)failures completion:(void (^)(NSDictionary *,NSError *))completion {
     if(self.closed || (deadline>0 && NSProcessInfo.processInfo.systemUptime>=deadline)) {
         completion(nil,GuestError(VIMLocalized(@"guestagent.the-guest-command-was-interrupted-or-timed-out-it-may", @"The guest command was interrupted or timed out. It may still be running.")));return;
     }
     [self.connection execute:@"guest-exec-status" arguments:@{@"pid":pid} completion:^(id reply,NSError *error) {
+        if(TransportFailure(error) && failures+1<MaximumStatusTransportFailures && !self.closed) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+                [self connectWithCompletion:^(NSError *connectError) {
+                    // A failed reconnect is the same transient condition; count it and try again.
+                    [self pollProcess:pid deadline:deadline pollInterval:requestedInterval
+                    transportFailures:failures+1 completion:completion];
+                }];
+            });
+            return;
+        }
         if(error || ![reply isKindOfClass:NSDictionary.class] || ![reply[@"exited"] isKindOfClass:NSNumber.class]) {
             completion(nil,error?:GuestError(VIMLocalized(@"guestagent.the-guest-returned-an-invalid-process-status", @"The guest returned an invalid process status.")));return;
         }
@@ -122,7 +140,7 @@ static NSString *Output(NSDictionary *result) {
         NSTimeInterval interval=isfinite(requestedInterval)?MAX(.25,MIN(15,requestedInterval)):.25;
         if(self.recoveryTransport)interval=MAX(1,interval); // cold UART, not a VirtIO work queue
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(interval*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-            [self pollProcess:pid deadline:deadline pollInterval:requestedInterval completion:completion];
+            [self pollProcess:pid deadline:deadline pollInterval:requestedInterval transportFailures:0 completion:completion];
         });
     }];
 }

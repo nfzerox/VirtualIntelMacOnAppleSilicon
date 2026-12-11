@@ -9,6 +9,13 @@ static NSError *VIMQMPError(NSString *message) {
     return [NSError errorWithDomain:@"VirtualIntelMac.Control" code:1
         userInfo:@{NSLocalizedDescriptionKey:message}];
 }
+// Code 3: the stream ended or went silent past its deadline. The peer may
+// still be healthy (a busy guest agent), so callers may reconnect and retry
+// idempotent requests; every other failure keeps code 1.
+static NSError *VIMQMPTransportError(NSString *message) {
+    return [NSError errorWithDomain:@"VirtualIntelMac.Control" code:3
+        userInfo:@{NSLocalizedDescriptionKey:message}];
+}
 @interface VIMQMPConnection ()
 @property NSString *path;
 @property dispatch_queue_t queue;
@@ -125,12 +132,12 @@ static NSError *VIMQMPError(NSString *message) {
         }
         uint8_t chunk[4096];ssize_t n;
         double left=self.responseDeadline-NSProcessInfo.processInfo.systemUptime;
-        if(left<=0) { if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-response-timed-out", @"The control response timed out."));return nil; }
+        if(left<=0) { if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-response-timed-out", @"The control response timed out."));return nil; }
         struct timeval timeout={.tv_sec=(time_t)left,.tv_usec=(suseconds_t)((left-(time_t)left)*1000000)};
         if(!timeout.tv_sec&&!timeout.tv_usec)timeout.tv_usec=1;
         setsockopt(self.descriptor,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
         do { n=read(self.descriptor,chunk,sizeof(chunk)); } while(n<0&&errno==EINTR);
-        if(n<=0) { if(error)*error=VIMQMPError(VIMLocalized(@"qmpconnection.the-control-connection-ended-or-timed-out", @"The control connection ended or timed out."));return nil; }
+        if(n<=0) { if(error)*error=VIMQMPTransportError(VIMLocalized(@"qmpconnection.the-control-connection-ended-or-timed-out", @"The control connection ended or timed out."));return nil; }
         [self.buffer appendBytes:chunk length:n];
         // The agent deadline bounds silence, not transfer time: a legacy guest
         // answers over a 115200-baud UART, so a large capture takes minutes.

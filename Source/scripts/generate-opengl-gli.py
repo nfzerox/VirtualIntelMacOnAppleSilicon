@@ -178,6 +178,14 @@ for row in rows:
             "    if (!VIMBindGLI(ctx)) { VIMDiscardGLI(previous);" + (" return;" if ret == "void" else f" return ({ret})0;") + " }" ]
     if field == "get_error":
         out += ["    GLenum pending=VIMTakeError(ctx); if(pending) { VIMRestoreGLI(previous,ctx); return pending; }"]
+    if field in {"get_tex_level_parameteriv", "get_tex_level_parameterfv"}:
+        # A rectangle texture has only level 0. Native GL on the host reports
+        # INVALID_VALUE above it and leaves params alone; the period drivers
+        # stored 0 without an error. Lion's Quartz Composer counts levels until
+        # the width is 0 and fails a render on any pending error, so Photo
+        # Booth spun forever over the camera texture. Answer as they did.
+        out += ["    if((target==GL_TEXTURE_RECTANGLE_ARB||target==GL_PROXY_TEXTURE_RECTANGLE_ARB)&&level>0) {",
+                "        if(params)*params=0;VIMRestoreGLI(previous,ctx);return;", "    }"]
     out += [f"    if (!VIMFunction_{field}) {{ VIMUnsupported(ctx,{row['index']}); VIMRestoreGLI(previous,ctx);" +
             (" return;" if ret == "void" else f" return ({ret})0;") + " }"]
     if len(rows) in (764,968) and (field in {

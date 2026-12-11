@@ -33,6 +33,7 @@ typedef CFTypeRef VTVideoDecoderRef;
 typedef CFTypeRef VTVideoEncoderRef;
 typedef CFTypeRef VTDecoderSessionRef;
 typedef CFTypeRef VTEncoderSessionRef;
+typedef CFTypeRef VTTileDecoderSessionRef;
 
 #pragma pack(push, 4)
 struct VIMCMBaseVTable {
@@ -56,7 +57,15 @@ struct VIMVTDecoderVTable {
     void *reserved0;
     void *reserved1;
     Boolean (*canAcceptFormatDescription)(VTVideoDecoderRef dec, CMFormatDescriptionRef fmt);
-    void *reserved2[4];
+    void *reserved2;
+    /* Version 3 (10.13 and later): the tile session HEIF images decode
+     * through. VTTileDecompressionSessionCreate tries each decoder's
+     * startTileSession and moves to the next decoder when it is missing. */
+    OSStatus (*startTileSession)(VTVideoDecoderRef dec, VTTileDecoderSessionRef sess, CMFormatDescriptionRef fmt);
+    OSStatus (*decodeTile)(VTVideoDecoderRef dec, uint64_t tileID, CMSampleBufferRef sbuf, uint64_t origin,
+                           uint64_t extent, CVPixelBufferRef destination, uint64_t reserved,
+                           VTDecodeFrameFlags flags, VTDecodeInfoFlags *infoFlagsOut);
+    void *reserved3;
 };
 
 struct VIMVTEncoderVTable {
@@ -86,6 +95,8 @@ struct VIMVTSPI {
     OSStatus (*VTDecoderSessionSetPixelBufferAttributes)(VTDecoderSessionRef, CFDictionaryRef);
     CVPixelBufferPoolRef (*VTDecoderSessionGetPixelBufferPool)(VTDecoderSessionRef);
     OSStatus (*VTDecoderSessionEmitDecodedFrame)(VTDecoderSessionRef, void *, OSStatus, VTDecodeInfoFlags, CVImageBufferRef);
+    OSStatus (*VTTileDecoderSessionEmitDecodedTile)(VTTileDecoderSessionRef, uint64_t, OSStatus, VTDecodeInfoFlags,
+                                                    CVPixelBufferRef);
 
     uintptr_t (*VTVideoEncoderGetClassID)(void);
     CMBaseObjectRef (*VTVideoEncoderGetCMBaseObject)(VTVideoEncoderRef);
@@ -113,6 +124,7 @@ static void VIMVTLoadSPI(void)
     vim_vt_spi.VTDecoderSessionSetPixelBufferAttributes = dlsym(vt, "VTDecoderSessionSetPixelBufferAttributes");
     vim_vt_spi.VTDecoderSessionGetPixelBufferPool = dlsym(vt, "VTDecoderSessionGetPixelBufferPool");
     vim_vt_spi.VTDecoderSessionEmitDecodedFrame = dlsym(vt, "VTDecoderSessionEmitDecodedFrame");
+    vim_vt_spi.VTTileDecoderSessionEmitDecodedTile = dlsym(vt, "VTTileDecoderSessionEmitDecodedTile");
     vim_vt_spi.VTVideoEncoderGetClassID = dlsym(vt, "VTVideoEncoderGetClassID");
     vim_vt_spi.VTVideoEncoderGetCMBaseObject = dlsym(vt, "VTVideoEncoderGetCMBaseObject");
     vim_vt_spi.VTEncoderSessionSetPixelBufferAttributes = dlsym(vt, "VTEncoderSessionSetPixelBufferAttributes");
@@ -149,6 +161,8 @@ struct VIMDecPendingFrame {
 
 struct VIMDecStorage {
     VTDecoderSessionRef session;
+    VTTileDecoderSessionRef tile_session;
+    int tile_only; /* registered for HEIF tile sessions only: see VIMVTDecoderHEVCTileCreateInstance */
     CMFormatDescriptionRef fmt;
     CMVideoCodecType codec_type;
     struct VIMVidConn conn;
@@ -284,16 +298,13 @@ static int VIMFormatIs10Bit(CMFormatDescriptionRef fmt, CMVideoCodecType codec,
     return 0;
 }
 
-static OSStatus VIMDecStartSession(VTVideoDecoderRef dec, VTDecoderSessionRef sess, CMFormatDescriptionRef fmt)
+/* Create the host decoder for fmt. pixfmt 0 picks the output format from the
+ * stream: 420v, or x420 for 10-bit HEVC where the host decodes it. */
+static OSStatus VIMDecOpenHost(struct VIMDecStorage *st, CMFormatDescriptionRef fmt, uint32_t pixfmt)
 {
-    CMBaseObjectRef base = vim_vt_spi.VTVideoDecoderGetCMBaseObject(dec);
-    struct VIMDecStorage *st = (struct VIMDecStorage *)vim_vt_spi.CMBaseObjectGetDerivedStorage(base);
-    if (!st || !sess || !fmt) return paramErr;
-
-    st->session = sess;
-    st->pending_count = 0;
+    CFRetain(fmt);
     if (st->fmt) CFRelease(st->fmt);
-    st->fmt = (CMFormatDescriptionRef)CFRetain(fmt);
+    st->fmt = fmt;
 
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt);
     st->width = dims.width;
@@ -329,6 +340,7 @@ static OSStatus VIMDecStartSession(VTVideoDecoderRef dec, VTDecoderSessionRef se
     } else {
         st->pixfmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     }
+    if (pixfmt) st->pixfmt = pixfmt;
 
     if (st->host_id) {
         struct VIMVideoReq dreq; memset(&dreq, 0, sizeof(dreq));
@@ -353,6 +365,20 @@ static OSStatus VIMDecStartSession(VTVideoDecoderRef dec, VTDecoderSessionRef se
         return resp.status ? resp.status : kVTVideoDecoderNotAvailableNowErr;
     }
     st->host_id = resp.results[0];
+    return noErr;
+}
+
+static OSStatus VIMDecStartSession(VTVideoDecoderRef dec, VTDecoderSessionRef sess, CMFormatDescriptionRef fmt)
+{
+    CMBaseObjectRef base = vim_vt_spi.VTVideoDecoderGetCMBaseObject(dec);
+    struct VIMDecStorage *st = (struct VIMDecStorage *)vim_vt_spi.CMBaseObjectGetDerivedStorage(base);
+    if (!st || !sess || !fmt) return paramErr;
+
+    if (st->tile_only) return kVTVideoDecoderUnsupportedDataFormatErr;
+    st->session = sess;
+    st->pending_count = 0;
+    OSStatus opened = VIMDecOpenHost(st, fmt, 0);
+    if (opened != noErr) return opened;
 
     if (vim_vt_spi.VTDecoderSessionSetPixelBufferAttributes) {
         CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
@@ -563,6 +589,181 @@ static Boolean VIMDecCanAcceptFmt(VTVideoDecoderRef dec, CMFormatDescriptionRef 
     return (dims.width == st->width && dims.height == st->height);
 }
 
+/* =========================================================================
+ * HEIF tile decoding
+ *
+ * HEIF stills are grids of independent HEVC images, usually 512x512. ImageIO
+ * decodes them through VTTileDecompressionSession: one decodeTile per tile,
+ * into its own destination buffer ('420f' on Mojave), answered with
+ * VTTileDecoderSessionEmitDecodedTile. Recovered from 10.14.6:
+ * - origin: the tile's position in the destination, two int32 (x low).
+ * - extent: all ones for the whole tile; otherwise width/height to keep.
+ * Each tile is decoded on the host and written into the destination,
+ * directly by DMA when it is the whole buffer.
+ * ========================================================================= */
+static int VIMTileFormatSupported(uint32_t pf)
+{
+    return pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+           pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+           pf == 0x78343230u /* x420 */ || pf == 0x78663230u /* xf20 */;
+}
+
+static OSStatus VIMDecStartTileSession(VTVideoDecoderRef dec, VTTileDecoderSessionRef sess, CMFormatDescriptionRef fmt)
+{
+    CMBaseObjectRef base = vim_vt_spi.VTVideoDecoderGetCMBaseObject(dec);
+    struct VIMDecStorage *st = (struct VIMDecStorage *)vim_vt_spi.CMBaseObjectGetDerivedStorage(base);
+    if (!st || !sess || !fmt) return paramErr;
+    if (!vim_vt_spi.VTTileDecoderSessionEmitDecodedTile || st->codec_type != kCMVideoCodecType_HEVC)
+        return kVTVideoDecoderUnsupportedDataFormatErr;
+    st->tile_session = sess;
+    /* HEIF tiles are normally full range: decode to 420f unless told otherwise. */
+    CFBooleanRef full = (CFBooleanRef)CMFormatDescriptionGetExtension(fmt, CFSTR("FullRangeVideo"));
+    uint32_t pixfmt = (full && CFGetTypeID(full) == CFBooleanGetTypeID() && CFBooleanGetValue(full))
+        ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : 0;
+    return VIMDecOpenHost(st, fmt, pixfmt);
+}
+
+/* Copy decoded planes into the destination at (ox, oy), clipped to both. */
+static int VIMTileCopy(const struct VIMVideoDecodedFrameHdr *hdr, const unsigned char *px, size_t px_bytes,
+                       CVPixelBufferRef dest, int32_t ox, int32_t oy, int32_t keep_w, int32_t keep_h)
+{
+    if (hdr->frame_flags & VIM_VID_FRAME_FLAG_GPU_ONLY) return -1;
+    if ((uint32_t)CVPixelBufferGetPixelFormatType(dest) != hdr->pixel_format) return -1;
+    if (!CVPixelBufferIsPlanar(dest) || hdr->plane_count != 2 || CVPixelBufferGetPlaneCount(dest) != 2) return -1;
+    if (ox < 0 || oy < 0) return -1;
+    int bytes = (hdr->pixel_format == 0x78343230u || hdr->pixel_format == 0x78663230u) ? 2 : 1;
+    int32_t w = (int32_t)hdr->width, h = (int32_t)hdr->height;
+    if (keep_w > 0 && keep_w < w) w = keep_w;
+    if (keep_h > 0 && keep_h < h) h = keep_h;
+    if (ox + w > (int32_t)CVPixelBufferGetWidth(dest)) w = (int32_t)CVPixelBufferGetWidth(dest) - ox;
+    if (oy + h > (int32_t)CVPixelBufferGetHeight(dest)) h = (int32_t)CVPixelBufferGetHeight(dest) - oy;
+    if (w <= 0 || h <= 0) return -1;
+    size_t pos = 0;
+    if (CVPixelBufferLockBaseAddress(dest, 0) != kCVReturnSuccess) return -1;
+    int ok = 1;
+    for (int p = 0; p < 2 && ok; ++p) {
+        size_t sstride = hdr->plane_stride[p], sh = hdr->plane_height[p];
+        if (pos + sstride * sh > px_bytes) { ok = 0; break; }
+        unsigned char *dst = (unsigned char *)CVPixelBufferGetBaseAddressOfPlane(dest, (size_t)p);
+        size_t dbpr = CVPixelBufferGetBytesPerRowOfPlane(dest, (size_t)p);
+        /* Luma: one sample a pixel; chroma: one CbCr pair per 2x2 pixels. */
+        size_t rows = p ? (size_t)(h + 1) / 2 : (size_t)h;
+        size_t row_bytes = (size_t)(p ? ((w + 1) / 2) * 2 : w) * (size_t)bytes;
+        size_t dx = (size_t)(p ? (ox / 2) * 2 : ox) * (size_t)bytes, dy = (size_t)(p ? oy / 2 : oy);
+        if (rows > sh) rows = sh;
+        if (row_bytes > sstride) row_bytes = sstride;
+        if (!dst || dx + row_bytes > dbpr || dy + rows > CVPixelBufferGetHeightOfPlane(dest, (size_t)p)) { ok = 0; break; }
+        for (size_t y = 0; y < rows; ++y)
+            memcpy(dst + (dy + y) * dbpr + dx, px + pos + y * sstride, row_bytes);
+        pos += sstride * sh;
+    }
+    CVPixelBufferUnlockBaseAddress(dest, 0);
+    return ok ? 0 : -1;
+}
+
+static OSStatus VIMDecTileDecode(struct VIMDecStorage *st, CMSampleBufferRef sbuf, CVPixelBufferRef dest,
+                                 int32_t ox, int32_t oy, int32_t keep_w, int32_t keep_h)
+{
+    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
+    if (!bb) return paramErr;
+    size_t blen = CMBlockBufferGetDataLength(bb);
+    if (blen == 0 || blen > VIM_VIDEO_MAX_PAYLOAD) return paramErr;
+    unsigned char *raw = (unsigned char *)malloc(blen);
+    if (!raw) return memFullErr;
+    if (CMBlockBufferCopyDataBytes(bb, 0, blen, raw) != kCMBlockBufferNoErr) { free(raw); return paramErr; }
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sbuf);
+    struct VIMVideoReq req;
+    memset(&req, 0, sizeof(req));
+    req.op = VIM_VID_OP_DEC_DECODE;
+    req.args[0] = st->host_id;
+    req.args[1] = (uint64_t)pts.value;
+    req.args[2] = (uint64_t)(uint32_t)pts.timescale;
+    req.args[3] = (uint64_t)pts.flags;
+    req.payload_bytes = (uint32_t)blen;
+
+    /* The whole destination is this tile: let the host write it directly. */
+    struct VIMVideoDirectTarget target;
+    const struct VIMVideoDirectTarget *target_ptr = NULL;
+    int locked = 0;
+    if (st->conn.hc_token && ox == 0 && oy == 0 && keep_w <= 0 && keep_h <= 0 &&
+        (int32_t)CVPixelBufferGetWidth(dest) == st->width && (int32_t)CVPixelBufferGetHeight(dest) == st->height &&
+        (uint32_t)CVPixelBufferGetPixelFormatType(dest) == st->pixfmt && CVPixelBufferGetPlaneCount(dest) == 2 &&
+        CVPixelBufferLockBaseAddress(dest, 0) == kCVReturnSuccess) {
+        locked = 1;
+        memset(&target, 0, sizeof(target));
+        target.width = (uint32_t)st->width;
+        target.height = (uint32_t)st->height;
+        target.pixfmt = st->pixfmt;
+        target.plane_count = 2;
+        int ok = 1;
+        for (size_t p = 0; p < 2; ++p) {
+            void *base_p = CVPixelBufferGetBaseAddressOfPlane(dest, p);
+            size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(dest, p), ph = CVPixelBufferGetHeightOfPlane(dest, p);
+            if (!base_p || !bpr || !ph) { ok = 0; break; }
+            target.plane_va[p] = (uint64_t)(uintptr_t)base_p;
+            target.plane_bpr[p] = (uint32_t)bpr;
+            target.plane_height[p] = (uint32_t)ph;
+            VIMVidTouchPages(base_p, bpr * ph, 1);
+        }
+        if (ok) target_ptr = &target;
+    }
+
+    struct VIMVideoResp resp;
+    unsigned char *out = NULL;
+    int borrowed = 0;
+    VIMVidCallEx(&st->conn, &req, raw, target_ptr, &resp, &out, 1, &borrowed);
+    free(raw);
+    if (locked) CVPixelBufferUnlockBaseAddress(dest, 0);
+    OSStatus status = resp.status;
+    if (status == noErr && resp.results[0] == 0) {
+        /* Still images decode at once on the host; drain in case it held one. */
+        if (!borrowed) free(out);
+        out = NULL; borrowed = 0;
+        memset(&req, 0, sizeof(req));
+        req.op = VIM_VID_OP_DEC_FLUSH;
+        req.args[0] = st->host_id;
+        req.args[1] = 1;
+        VIMVidCall(&st->conn, &req, NULL, &resp, &out);
+        status = resp.status;
+    }
+    if (status == noErr) {
+        struct VIMVideoDecodedFrameHdr hdr;
+        if (resp.results[0] < 1 || !out || resp.payload_bytes < sizeof(hdr)) status = kVTVideoDecoderBadDataErr;
+        else {
+            memcpy(&hdr, out, sizeof(hdr));
+            if (!(target_ptr && (hdr.frame_flags & VIM_VID_FRAME_FLAG_DIRECT_PB)) &&
+                VIMTileCopy(&hdr, out + sizeof(hdr), resp.payload_bytes - sizeof(hdr), dest, ox, oy, keep_w, keep_h) != 0)
+                status = kVTVideoDecoderBadDataErr;
+        }
+    }
+    if (!borrowed) free(out);
+    return status;
+}
+
+static OSStatus VIMDecDecodeTile(VTVideoDecoderRef dec, uint64_t tileID, CMSampleBufferRef sbuf, uint64_t origin,
+                                 uint64_t extent, CVPixelBufferRef dest, uint64_t reserved,
+                                 VTDecodeFrameFlags flags, VTDecodeInfoFlags *infoFlagsOut)
+{
+    (void)reserved; (void)flags;
+    if (infoFlagsOut) *infoFlagsOut = 0;
+    CMBaseObjectRef base = vim_vt_spi.VTVideoDecoderGetCMBaseObject(dec);
+    struct VIMDecStorage *st = (struct VIMDecStorage *)vim_vt_spi.CMBaseObjectGetDerivedStorage(base);
+    if (!st || !st->tile_session || !st->host_id || !sbuf || !dest) return kVTInvalidSessionErr;
+    int32_t ox = (int32_t)(uint32_t)origin, oy = (int32_t)(uint32_t)(origin >> 32);
+    int32_t kw = extent == UINT64_MAX ? 0 : (int32_t)(uint32_t)extent;
+    int32_t kh = extent == UINT64_MAX ? 0 : (int32_t)(uint32_t)(extent >> 32);
+    uint32_t pf = (uint32_t)CVPixelBufferGetPixelFormatType(dest);
+    OSStatus status = noErr;
+    if (pf != st->pixfmt) {
+        /* Decode straight into the destination's format, once per session. */
+        status = VIMTileFormatSupported(pf) ? VIMDecOpenHost(st, st->fmt, pf) : kVTVideoDecoderUnsupportedDataFormatErr;
+    }
+    if (status == noErr) status = VIMDecTileDecode(st, sbuf, dest, ox, oy, kw, kh);
+    vim_vt_spi.VTTileDecoderSessionEmitDecodedTile(st->tile_session, tileID, status, 0, dest);
+    return noErr;
+}
+
 static const struct VIMCMBaseVTable vim_dec_base_vt = {
     .version = 1,
     .derivedStorageSize = sizeof(struct VIMDecStorage),
@@ -573,7 +774,14 @@ static const struct VIMCMBaseVTable vim_dec_base_vt = {
 };
 
 static const struct VIMVTDecoderVTable vim_dec_vt = {
+#if __LP64__
+    /* Tile decoding was recovered from the 64-bit VideoToolbox only. */
+    .version = 3,
+    .startTileSession = VIMDecStartTileSession,
+    .decodeTile = VIMDecDecodeTile,
+#else
     .version = 2,
+#endif
     .startSession = VIMDecStartSession,
     .decodeFrame = VIMDecDecodeFrame,
     .copySupportedPropertyDictionary = VIMDecCopySupportedProps,
@@ -614,6 +822,22 @@ VIM_VID_EXPORT OSStatus VIMVTDecoderH264CreateInstance(CMVideoCodecType codec, C
 
 VIM_VID_EXPORT OSStatus VIMVTDecoderHEVCCreateInstance(CMVideoCodecType codec, CFAllocatorRef alloc, VTVideoDecoderRef *outDec)
 { return VIMDecCreateCommon(codec ? codec : kCMVideoCodecType_HEVC, alloc, outDec); }
+
+/* macOS 12 and later. CMPhoto asks VTIsHardwareDecodeSupported(HEVC) once per process, and that first decoder
+ * selection snapshots VideoToolbox's decoder list before it enumerates Metal devices, which is what loads this
+ * plugin. So in any process that had not touched Metal yet, the answer is no for good, and CMPhoto then opens
+ * its HEIF tile sessions with EnableHardwareAcceleratedVideoDecoder = false, which our hardware entries never
+ * see. This entry carries no hardware flag, so those sessions find it; it takes tile sessions only and refuses
+ * ordinary video sessions, which go on to the next decoder exactly as before. */
+VIM_VID_EXPORT OSStatus VIMVTDecoderHEVCTileCreateInstance(CMVideoCodecType codec, CFAllocatorRef alloc, VTVideoDecoderRef *outDec)
+{
+    OSStatus os = VIMDecCreateCommon(codec ? codec : kCMVideoCodecType_HEVC, alloc, outDec);
+    if (os == noErr) {
+        struct VIMDecStorage *st = (struct VIMDecStorage *)vim_vt_spi.CMBaseObjectGetDerivedStorage(*outDec);
+        if (st) st->tile_only = 1;
+    }
+    return os;
+}
 
 VIM_VID_EXPORT OSStatus VIMVTDecoderProResCreateInstance(CMVideoCodecType codec, CFAllocatorRef alloc, VTVideoDecoderRef *outDec)
 { return VIMDecCreateCommon(codec ? codec : kCMVideoCodecType_AppleProRes422, alloc, outDec); }
@@ -1326,6 +1550,24 @@ VIM_VID_EXPORT void VIMRegisterHardwareVideoCodecs(void)
                 CFDictionarySetValue(dcaps, CFSTR("VTPerProfileDetails"), pdetails);
                 CFDictionarySetValue(hevc_info, CFSTR("VTDecoderCapabilities"), dcaps);
                 regDec(kCMVideoCodecType_HEVC, hevc_info, (void *)VIMVTDecoderHEVCCreateInstance);
+#if __LP64__
+                if (pass == 2 && darwin_major >= 21) {
+                    CFMutableDictionaryRef tile_info = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, hevc_info);
+                    if (kDecHW) CFDictionaryRemoveValue(tile_info, *kDecHW);
+                    CFDictionaryRemoveValue(tile_info, CFSTR("HardwareAccelerated"));
+                    CFDictionaryRemoveValue(tile_info, CFSTR("IsHardwareAccelerated"));
+                    CFDictionaryRemoveValue(tile_info, CFSTR("VTIsHardwareAccelerated"));
+                    int32_t tile_rating = kDecRatings[pass] - 1;
+                    CFNumberRef n_tile_rating = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &tile_rating);
+                    CFDictionarySetValue(tile_info, CFSTR("VTRating"), n_tile_rating);
+                    CFDictionarySetValue(tile_info, CFSTR("PerformanceRating"), n_tile_rating);
+                    CFDictionarySetValue(tile_info, CFSTR("CMClassImplementationID"), CFSTR("com.virtualintelmac.videodecoder.hevc.tile"));
+                    CFDictionarySetValue(tile_info, CFSTR("DecoderID"), CFSTR("com.virtualintelmac.videodecoder.hevc.tile"));
+                    regDec(kCMVideoCodecType_HEVC, tile_info, (void *)VIMVTDecoderHEVCTileCreateInstance);
+                    CFRelease(n_tile_rating);
+                    CFRelease(tile_info);
+                }
+#endif
                 CFRelease(dcaps);
                 CFRelease(pentry);
                 CFRelease(pdetails);

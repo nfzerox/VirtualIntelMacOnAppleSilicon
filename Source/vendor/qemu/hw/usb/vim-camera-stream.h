@@ -21,7 +21,22 @@ extern "C" {
 #define VIM_CAMERA_FPS 15
 #define VIM_CAMERA_FRAME_INTERVAL 666666u
 #define VIM_CAMERA_FRAME_BYTES ((uint32_t)(VIM_CAMERA_WIDTH * VIM_CAMERA_HEIGHT * 2))
+/* The host sends 640x480 frames. The 640x480 frame descriptor shows every row,
+ * and the 640x240 descriptor every other one. */
+#define VIM_CAMERA_SOURCE_HEIGHT (2 * VIM_CAMERA_HEIGHT)
+#define VIM_CAMERA_SOURCE_BYTES ((uint32_t)(VIM_CAMERA_WIDTH * VIM_CAMERA_SOURCE_HEIGHT * 2))
 #define VIM_CAMERA_FRAME_MAGIC 0x31434d56u
+/* A Motion-JPEG frame: magic, little-endian length, function, then the JPEG. */
+#define VIM_CAMERA_JPEG_MAGIC 0x33434d56u
+/* Largest JPEG the device takes. It must cross the bus within one 30 fps
+ * frame interval: 3060 payload bytes a microframe is about 816 KB. */
+#define VIM_CAMERA_JPEG_MAX_BYTES 786432u
+#define VIM_CAMERA_BUFFER_BYTES (VIM_CAMERA_JPEG_MAX_BYTES > VIM_CAMERA_SOURCE_BYTES ? \
+    VIM_CAMERA_JPEG_MAX_BYTES : VIM_CAMERA_SOURCE_BYTES)
+#define VIM_CAMERA_FORMAT_YUY2 1
+#define VIM_CAMERA_FORMAT_MJPEG 2
+/* Motion-JPEG frames, by frame index: 1 is 1280x720, 2 is 1920x1080. */
+#define VIM_CAMERA_MJPEG_MAX_FRAMES 2
 #define VIM_CAMERA_DIRECTORY_MAGIC 0x32434d56u
 #define VIM_CAMERA_SLOT_KEY_BYTES 256
 #define VIM_CAMERA_FRAME_HEADER_BYTES 9
@@ -53,6 +68,12 @@ extern const uint8_t vim_camera_vs_header[14];
 extern const uint8_t vim_camera_format_uncompressed[27];
 extern const uint8_t vim_camera_frame_uncompressed[30];
 extern const uint8_t vim_camera_frame_tall[30];
+extern const uint8_t vim_camera_format_mjpeg[11];
+
+static inline void vim_camera_mjpeg_size(unsigned frame, unsigned *width, unsigned *height) {
+    *width = frame >= 2 ? 1920 : 1280;
+    *height = frame >= 2 ? 1080 : 720;
+}
 
 typedef struct VIMCameraStream {
     uint8_t committed;
@@ -66,6 +87,9 @@ typedef struct VIMCameraStream {
     uint32_t scr;
     uint8_t isight_header;
     uint8_t frame_index;
+    uint8_t format_index;
+    uint8_t mjpeg_frames;
+    uint32_t frame_length[2];
     uint32_t interval;
     uint16_t max_payload;
     uint8_t have_negotiated;
@@ -83,6 +107,8 @@ typedef struct VIMCameraFeed {
     uint8_t header[VIM_CAMERA_FRAME_HEADER_BYTES];
     unsigned header_got;
     uint8_t function;
+    uint8_t jpeg;
+    uint32_t expected;
     int drop;
     uint8_t *payload;
     uint32_t payload_got;
@@ -113,6 +139,8 @@ typedef struct VIMCameraIngress {
     uint16_t body_left;
     uint8_t body[2048];
     unsigned body_got;
+    uint8_t length[4];
+    unsigned length_got;
 } VIMCameraIngress;
 
 #define VIM_CAMERA_STATUS_DRIVER 0xfe
@@ -143,10 +171,26 @@ static inline void vim_camera_probe_bytes(uint8_t out[VIM_CAMERA_PROBE_BYTES]) {
 }
 
 static inline void vim_camera_frame_header(uint8_t out[VIM_CAMERA_FRAME_HEADER_BYTES], uint8_t function) {
-    uint32_t magic = VIM_CAMERA_FRAME_MAGIC, length = VIM_CAMERA_FRAME_BYTES;
+    uint32_t magic = VIM_CAMERA_FRAME_MAGIC, length = VIM_CAMERA_SOURCE_BYTES;
     memcpy(out, &magic, 4);
     memcpy(out + 4, &length, 4);
     out[8] = function;
+}
+
+static inline void vim_camera_jpeg_header(uint8_t out[VIM_CAMERA_FRAME_HEADER_BYTES], uint8_t function,
+    uint32_t length) {
+    uint32_t magic = VIM_CAMERA_JPEG_MAGIC;
+    memcpy(out, &magic, 4);
+    memcpy(out + 4, &length, 4);
+    out[8] = function;
+}
+
+/* The status byte the device sends the host for one function: 0 when idle;
+ * bit 0 when streaming, and in bits 4-7 the Motion-JPEG frame index the
+ * guest committed (0 for the uncompressed format). */
+static inline uint8_t vim_camera_stream_status(const VIMCameraStream *stream) {
+    if (!stream->streaming) return 0;
+    return (uint8_t)(1 | (stream->format_index == VIM_CAMERA_FORMAT_MJPEG ? stream->frame_index << 4 : 0));
 }
 
 static inline int vim_camera_function_should_run(const char *mode, int preferred, int streaming) {
@@ -254,6 +298,8 @@ int vim_camera_stream_control(VIMCameraStream *stream, uint16_t request,
     uint16_t value, uint16_t index, uint8_t *data, unsigned length);
 void vim_camera_stream_set_interface(VIMCameraStream *stream, int interface, int alt);
 int vim_camera_stream_push_frame(VIMCameraStream *stream, const uint8_t *yuy2, uint32_t length);
+int vim_camera_stream_push_jpeg(VIMCameraStream *stream, const uint8_t *jpeg, uint32_t length);
+void vim_camera_mjpeg_frame(uint8_t desc[30], unsigned index, unsigned fps);
 int vim_camera_stream_iso(VIMCameraStream *stream, uint8_t *packet, int capacity);
 uint32_t vim_camera_stream_frame_bytes(const VIMCameraStream *stream);
 void vim_camera_frame_set_rate(uint8_t desc[30], unsigned fps);
@@ -276,7 +322,7 @@ static inline void vim_camera_status_bytes(VIMCameraStatus *status, const uint8_
             continue;
         }
         if (status->index == VIM_CAMERA_STATUS_DRIVER) status->driver = bytes[i] ? 1 : 0;
-        else if (status->index < status->count) status->streaming[status->index] = bytes[i] ? 1 : 0;
+        else if (status->index < status->count) status->streaming[status->index] = bytes[i];
         status->have_index = 0;
     }
 }

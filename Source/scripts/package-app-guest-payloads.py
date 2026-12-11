@@ -158,7 +158,8 @@ def build(source, output, surface_helper=None, bigsur_helpers=None, iosurface_ro
                                    'System/Library/Extensions/AppleMetalOpenGLRenderer.bundle',
                                    'System/Library/Extensions/AppleMetalGLRenderer.bundle',
                                    'System/Library/Extensions/AppleParavirtGPUMetal.bundle',
-                                   'System/Library/PrivateFrameworks/MetalSerializer.framework')
+                                   'System/Library/PrivateFrameworks/MetalSerializer.framework',
+                                   'System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/3902/Libraries/lib/clang/902.14/lib/darwin/libopencl_rt_osx_air2.2.a')
                         with tarfile.open(addition, 'r:gz') as extra:
                             for member in extra:
                                 path = PurePosixPath(member.name)

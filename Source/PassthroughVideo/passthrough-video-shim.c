@@ -18,11 +18,15 @@
  * lets it register once, then jumps to Apple's implementation with the
  * caller's arguments untouched. Registration therefore always finishes before
  * the first lookup, and runs on the caller's thread outside any dlopen.
- * VTRegister* is deliberately not wrapped: the plug-in calls those itself. */
+ * VTRegister* is deliberately not wrapped: the plug-in calls those itself.
+ * One exception changes an argument: on 10.13, VTDecompressionSessionCreate
+ * enables hardware decoding for HEVC when the caller leaves it unset (below). */
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <sys/sysctl.h>
 
 #define VIM_VT_STOCK "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolboS"
 #define VIM_VT_PLUGIN "/Library/Video/Plug-Ins/VIMHardwareVideo.bundle/Contents/MacOS/VIMHardwareVideo"
@@ -35,8 +39,11 @@ static int VIMFallbackFalse(void) { return 0; }
 static void *VIMFallbackNull(void) { return NULL; }
 static void VIMFallbackVoid(void) {}
 
+/* Entry 0 has a C wrapper (below); the rest are register-preserving trampolines. */
 #define VIM_VT_WRAPPED(X) \
     X(0, VTDecompressionSessionCreate, VIMFallbackNoDecoder) \
+    VIM_VT_TRAMPOLINED(X)
+#define VIM_VT_TRAMPOLINED(X) \
     X(1, VTDecompressionSessionCreateWithOptions, VIMFallbackNoDecoder) \
     X(2, VTTileDecompressionSessionCreate, VIMFallbackNoDecoder) \
     X(3, VTSelectAndCreateVideoDecoderInstance, VIMFallbackNoDecoder) \
@@ -127,4 +134,76 @@ __attribute__((used, visibility("hidden"))) void *VIMVideoToolboxShimPrepare(uns
 #else
 #error "VideoToolbox shim supports x86_64 and i386 only"
 #endif
-VIM_VT_WRAPPED(VIM_TRAMPOLINE)
+VIM_VT_TRAMPOLINED(VIM_TRAMPOLINE)
+
+/* High Sierra decodes HEVC in hardware only when the caller's decoder
+ * specification sets EnableHardwareAcceleratedVideoDecoder; otherwise it
+ * selects its software HEVC decoder, which fails in this VM with
+ * kVTInvalidSessionErr. AVFoundation sets the key for some 8-bit playback
+ * but not for 10-bit streams, and direct VideoToolbox clients rarely set it.
+ * So on 10.13 an HEVC session whose caller leaves both hardware keys unset
+ * gets Enable (not Require: a software fallback is still allowed), as
+ * Mojave and later behave by default. CoreFoundation and CoreMedia are
+ * reached through dlsym so the shim keeps no link dependencies of its own. */
+typedef int32_t VIMOSStatus;
+typedef VIMOSStatus (*VIMDecompressionSessionCreateFn)(const void *, const void *, const void *,
+                                                        const void *, const void *, void **);
+static struct {
+    const void *enableKey, *requireKey, *boolTrue, *keyCallbacks, *valueCallbacks;
+    uint32_t (*subType)(const void *);
+    const void *(*getValue)(const void *, const void *);
+    void *(*create)(const void *, long, const void *, const void *);
+    void *(*copy)(const void *, long, const void *);
+    void (*setValue)(void *, const void *, const void *);
+    void (*release)(const void *);
+    int ready;
+} gVIMHEVC;
+static pthread_once_t gVIMHEVCOnce = PTHREAD_ONCE_INIT;
+
+static void VIMHEVCResolve(void)
+{
+    char release[32] = "";
+    size_t size = sizeof release;
+    if (sysctlbyname("kern.osrelease", release, &size, NULL, 0) != 0 || atoi(release) != 17) return;
+    void *vt = dlopen(VIM_VT_STOCK, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+    const void *const *enableKey = vt ? dlsym(vt, "kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder") : NULL;
+    const void *const *requireKey = vt ? dlsym(vt, "kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder") : NULL;
+    const void *const *boolTrue = dlsym(RTLD_DEFAULT, "kCFBooleanTrue");
+    gVIMHEVC.keyCallbacks = dlsym(RTLD_DEFAULT, "kCFTypeDictionaryKeyCallBacks");
+    gVIMHEVC.valueCallbacks = dlsym(RTLD_DEFAULT, "kCFTypeDictionaryValueCallBacks");
+    gVIMHEVC.subType = (uint32_t (*)(const void *))dlsym(RTLD_DEFAULT, "CMFormatDescriptionGetMediaSubType");
+    gVIMHEVC.getValue = (const void *(*)(const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
+    gVIMHEVC.create = (void *(*)(const void *, long, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryCreateMutable");
+    gVIMHEVC.copy = (void *(*)(const void *, long, const void *))dlsym(RTLD_DEFAULT, "CFDictionaryCreateMutableCopy");
+    gVIMHEVC.setValue = (void (*)(void *, const void *, const void *))dlsym(RTLD_DEFAULT, "CFDictionarySetValue");
+    gVIMHEVC.release = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+    if (!enableKey || !requireKey || !boolTrue || !gVIMHEVC.keyCallbacks || !gVIMHEVC.valueCallbacks ||
+        !gVIMHEVC.subType || !gVIMHEVC.getValue || !gVIMHEVC.create || !gVIMHEVC.copy ||
+        !gVIMHEVC.setValue || !gVIMHEVC.release) return;
+    gVIMHEVC.enableKey = *enableKey;
+    gVIMHEVC.requireKey = *requireKey;
+    gVIMHEVC.boolTrue = *boolTrue;
+    gVIMHEVC.ready = 1;
+}
+
+__attribute__((visibility("default")))
+VIMOSStatus VTDecompressionSessionCreate(const void *allocator, const void *format, const void *specification,
+                                         const void *attributes, const void *callback, void **session)
+{
+    VIMDecompressionSessionCreateFn real = (VIMDecompressionSessionCreateFn)VIMVideoToolboxShimPrepare(0);
+    void *amended = NULL;
+    pthread_once(&gVIMHEVCOnce, VIMHEVCResolve);
+    if (gVIMHEVC.ready && format) {
+        uint32_t codec = gVIMHEVC.subType(format);
+        if ((codec == 0x68766331u /* hvc1 */ || codec == 0x68657631u /* hev1 */) &&
+            !(specification && (gVIMHEVC.getValue(specification, gVIMHEVC.enableKey) ||
+                                gVIMHEVC.getValue(specification, gVIMHEVC.requireKey)))) {
+            amended = specification ? gVIMHEVC.copy(NULL, 0, specification)
+                                    : gVIMHEVC.create(NULL, 0, gVIMHEVC.keyCallbacks, gVIMHEVC.valueCallbacks);
+            if (amended) gVIMHEVC.setValue(amended, gVIMHEVC.enableKey, gVIMHEVC.boolTrue);
+        }
+    }
+    VIMOSStatus status = real(allocator, format, amended ? amended : specification, attributes, callback, session);
+    if (amended) gVIMHEVC.release(amended);
+    return status;
+}

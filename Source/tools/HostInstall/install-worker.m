@@ -241,6 +241,33 @@ static NSData *Run(NSString *program,NSArray<NSString *> *arguments,NSURL *cwd,B
         program.lastPathComponent,arguments.firstObject,task.terminationStatus]);
     return data;
 }
+// hdiutil detach exits 16 when something still has the volume open. On a host that is usually brief: Spotlight,
+// fseventsd or an antivirus scanner looking at a volume that just appeared. Issue #84: one such moment at the end
+// of setup threw the whole installation away. Wait and ask again, for about half a minute, and only then, as a
+// last resort, force the detach: these are the worker's own scratch images, and failing setup loses more.
+static int DetachOnce(NSString *target,BOOL force) {
+    NSTask *task=[NSTask new];task.executableURL=[NSURL fileURLWithPath:HDI];
+    task.arguments=force?@[@"detach",@"-force",target]:@[@"detach",target];
+    task.environment=@{@"PATH":@"/usr/bin:/bin:/usr/sbin:/sbin",@"LC_ALL":@"C"};
+    task.standardInput=NSFileHandle.fileHandleWithNullDevice;
+    NSError *error=nil;BOOL launched=[task launchAndReturnError:&error];Require(launched,error.localizedDescription);
+    [task waitUntilExit];
+    return task.terminationStatus;
+}
+static void Detach(NSString *target) {
+    const unsigned waits[]={1,1,2,2,3,4,5,6,8};
+    int status=DetachOnce(target,NO);
+    for(unsigned attempt=0;status==16&&attempt<sizeof waits/sizeof waits[0];attempt++) {
+        fprintf(stderr,"%s is busy; trying again in %u s.\n",target.UTF8String,waits[attempt]);
+        sleep(waits[attempt]);
+        status=DetachOnce(target,NO);
+    }
+    if(status==16) {
+        fprintf(stderr,"%s is still busy; forcing the detach.\n",target.UTF8String);
+        status=DetachOnce(target,YES);
+    }
+    Require(status==0,[NSString stringWithFormat:@"hdiutil (detach) exited with status %d.",status]);
+}
 static NSDictionary *ToolPlist(NSString *program,NSArray<NSString *> *arguments) {
     return [NSPropertyListSerialization propertyListWithData:Run(program,arguments,nil,YES) options:0 format:NULL error:NULL];
 }
@@ -2207,8 +2234,8 @@ static BOOL MountAt(NSArray<NSDictionary *> *entities,NSURL *mount) {
 }
 
 static void MountRecoveryImages(NSURL *image,NSURL *media,NSURL *base,BOOL *mediaAttached,BOOL *baseAttached) {
-    if(*baseAttached){Run(HDI,@[@"detach",base.path],nil,NO);*baseAttached=NO;}
-    if(*mediaAttached){Run(HDI,@[@"detach",media.path],nil,NO);*mediaAttached=NO;}
+    if(*baseAttached){Detach(base.path);*baseAttached=NO;}
+    if(*mediaAttached){Detach(media.path);*mediaAttached=NO;}
     Directory(media);Directory(base);
     NSArray *parts=Attach(@[@"-readonly",@"-noverify",@"-owners",@"off",@"-mountpoint",media.path,image.path]);
     *mediaAttached=YES;
@@ -2237,8 +2264,8 @@ static void ValidateUpdatedRecovery(NSURL *image,NSURL *attempt,NSString *expect
     @finally {
         // Cleanup errors stay fatal; never pretend that a busy attached
         // image is gone or remove anything under its mountpoint.
-        if(baseAttached)Run(HDI,@[@"detach",base.path],nil,NO);
-        if(mediaAttached)Run(HDI,@[@"detach",media.path],nil,NO);
+        if(baseAttached)Detach(base.path);
+        if(mediaAttached)Detach(media.path);
         rmdir(base.fileSystemRepresentation);rmdir(media.fileSystemRepresentation);rmdir(scratch.fileSystemRepresentation);
     }
     Checkpoint(attempt);
@@ -2299,7 +2326,7 @@ static void StageRecovery(NSURL *image,NSURL *mount,NSURL *media,NSURL *base,NSS
             !stat(At(mount,loader).fileSystemRepresentation,&file),@"The recovery boot files are missing.");
         bootFolder=(uint32_t)directory.st_ino;bootFile=(uint32_t)file.st_ino;
     } @finally {
-        Run(HDI,@[@"detach",device?:image.path],nil,NO);*attached=NO;
+        Detach(device?:image.path);*attached=NO;
     }
     NSError *error=nil;
     BOOL finalized=VIMFinalizeHFSCatalog(image,0,(uint64_t)VIMHFSRecoverySectors*512,permissions,bootFolder,bootFile,&error);
@@ -2597,7 +2624,7 @@ static void WithSplitAPFSDisk(NSURL *image,BOOL *attached,void (^body)(NSString 
     @try {
         Require(whole!=nil,@"Could not open the new System and Data disk.");
         body(whole,parts);
-    } @finally {Run(HDI,@[@"detach",whole?:image.path],nil,NO);*attached=NO;}
+    } @finally {Detach(whole?:image.path);*attached=NO;}
 }
 
 static NSDictionary *SplitAPFSGroup(NSString *store,NSURL *attempt,BOOL includeUpdate) {
@@ -3178,9 +3205,9 @@ static void StagePVGGraphics(VIMInstallTarget *target,NSURL *system,NSURL *runti
                 [report[@"ProductBuildVersion"] isEqual:build]&&
                 [report[@"OpenGLBootSelection"] isEqual:@YES]==[guest isEqual:@"mojave"],@"The graphics support does not match the staged system.");
             PublishPreparedGraphics(target,payload,manifest,build,guest);Checkpoint(attempt);
-        } @finally {Run(HDI,@[@"detach",disk?:work.path],nil,NO);}
+        } @finally {Detach(disk?:work.path);}
     } @finally {
-        Run(HDI,@[@"detach",source?:media.path],nil,NO);
+        Detach(source?:media.path);
     }
     *attached=NO;
     Remove(image);rmdir(work.fileSystemRepresentation);rmdir(media.fileSystemRepresentation);
@@ -3271,7 +3298,7 @@ static void StageAssistantCryptex(NSURL *zip,NSURL *preboot,NSURL *attempt,NSURL
             Require(MountAt(parts,mounted),@"The original macOS Intel Cryptex could not be opened.");
             BOOL valid=VIMVerifyAssistantIntelCryptexCaches(mounted,&issue);
             Require(valid,issue.localizedDescription);
-        } @finally {Run(HDI,@[@"detach",WholeDevice(parts)?:image.path],nil,NO);}
+        } @finally {Detach(WholeDevice(parts)?:image.path);}
     } @finally {rmdir(mounted.fileSystemRepresentation);rmdir(scratch.fileSystemRepresentation);}
 }
 
@@ -3648,7 +3675,7 @@ static void AssembleAssistant(NSURL *attempt,NSDictionary *request,NSData *passw
                 if([step isEqual:@"snapshot"])Progress(attempt,@"snapshot",@"Publishing and checking the startup snapshot…",.95,.96,-1,30);
             },&error);
             Require(verified!=nil,error.localizedDescription);
-        } @finally {Run(HDI,@[@"detach",device?:media.path],nil,NO);sourceAttached=NO;}
+        } @finally {Detach(device?:media.path);sourceAttached=NO;}
         Remove(seal);Checkpoint(attempt);
         Progress(attempt,@"convert",@"Finalizing the virtual disk…",.96,.98,0,0);
         NSData *info=Convert(qemu,raw.path,@"apple-sparsebundle",At(stage,@"Disks/System.qcow2"),attempt,.96);
@@ -4083,7 +4110,7 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
             } @finally {
                 @try {
                     if(apfsRootMounted){Run(@"/sbin/umount",@[root.path],nil,NO);apfsRootMounted=NO;}
-                    Run(HDI,@[@"detach",device?:appleFiles.path],nil,NO);
+                    Detach(device?:appleFiles.path);
                     targetAttached=NO;
                 } @catch(NSException *cleanup) {
                     if(!stageFailure)@throw;
@@ -4102,11 +4129,11 @@ static void Assemble(NSURL *attempt,NSDictionary *request,NSData *password) {
             }
         } @finally {
             @try {
-                if(baseAttached){Run(HDI,@[@"detach",base.path],nil,NO);baseAttached=NO;}
-                if(recoverySourceAttached){Run(HDI,@[@"detach",recoverySource.path],nil,NO);recoverySourceAttached=NO;}
-                if(esdAttached){Run(HDI,@[@"detach",esdMount.path],nil,NO);esdAttached=NO;}
+                if(baseAttached){Detach(base.path);baseAttached=NO;}
+                if(recoverySourceAttached){Detach(recoverySource.path);recoverySourceAttached=NO;}
+                if(esdAttached){Detach(esdMount.path);esdAttached=NO;}
             } @finally {
-                Run(HDI,@[@"detach",mediaDevice?:media.path],nil,NO);
+                Detach(mediaDevice?:media.path);
                 // Leave scratch alone if a detach threw: no cleanup of a mount.
                 sourceAttached=NO;
             }

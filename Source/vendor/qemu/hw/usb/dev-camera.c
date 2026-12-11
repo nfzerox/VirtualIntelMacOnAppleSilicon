@@ -33,18 +33,21 @@ struct USBCameraState {
     VIMCameraIngress ingress;
     VIMCameraDirectory directory;
     uint8_t vc_header[VIM_CAMERA_MAX_FUNCTIONS][13];
-    uint8_t vs_header[VIM_CAMERA_MAX_FUNCTIONS][14];
+    uint8_t vs_header[VIM_CAMERA_MAX_FUNCTIONS][15];
     uint8_t isight_format[27];
     uint8_t isight_frame[30];
     uint8_t frame_desc[30];
     uint8_t frame_tall_desc[30];
+    uint8_t mjpeg_format[11];
+    uint8_t mjpeg_desc[VIM_CAMERA_MJPEG_MAX_FRAMES][30];
     uint32_t fps;
+    uint32_t mjpeg;
     USBDescEndpoint eps_high[VIM_CAMERA_MAX_FUNCTIONS];
     USBDescEndpoint eps_full[VIM_CAMERA_MAX_FUNCTIONS];
     USBDescEndpoint status_high;
     USBDescEndpoint status_full;
     USBDescOther control_descs[VIM_CAMERA_MAX_FUNCTIONS][4];
-    USBDescOther stream_descs[VIM_CAMERA_MAX_FUNCTIONS][5];
+    USBDescOther stream_descs[VIM_CAMERA_MAX_FUNCTIONS][8];
     USBDescIface ifaces_high[VIM_CAMERA_MAX_FUNCTIONS * 3];
     USBDescIface ifaces_full[VIM_CAMERA_MAX_FUNCTIONS * 3];
     USBDescIfaceAssoc groups_high[VIM_CAMERA_MAX_FUNCTIONS];
@@ -80,7 +83,7 @@ static void usb_camera_send_status(USBCameraState *s, unsigned function)
         return;
     }
     bytes[0] = (uint8_t)function;
-    bytes[1] = s->stream[function].streaming ? 1 : 0;
+    bytes[1] = vim_camera_stream_status(&s->stream[function]);
     while (offset < 2) {
         int wrote = qemu_chr_fe_write(&s->chr, bytes + offset, 2 - offset);
         if (wrote <= 0) {
@@ -124,7 +127,7 @@ static void usb_camera_send_all_status(USBCameraState *s)
 
 static void usb_camera_note(USBCameraState *s, unsigned function, uint8_t before)
 {
-    if (function < s->nfunctions && s->stream[function].streaming != before) {
+    if (function < s->nfunctions && vim_camera_stream_status(&s->stream[function]) != before) {
         usb_camera_send_status(s, function);
     }
 }
@@ -185,6 +188,13 @@ static void usb_camera_fill_video(USBCameraState *s, int high)
         s->stream_descs[i][1].data = vim_camera_format_uncompressed;
         s->stream_descs[i][2].data = s->frame_desc;
         s->stream_descs[i][3].data = s->frame_tall_desc;
+        if (s->mjpeg) {
+            unsigned frame;
+            s->stream_descs[i][4].data = s->mjpeg_format;
+            for (frame = 0; frame < s->mjpeg; frame++) {
+                s->stream_descs[i][5 + frame].data = s->mjpeg_desc[frame];
+            }
+        }
         eps[i].bEndpointAddress = USB_DIR_IN | (uint8_t)(i + 1);
         eps[i].bmAttributes = 0x05;
         eps[i].wMaxPacketSize = high ? VIM_CAMERA_HB_ENDPOINT_SIZE : packet;
@@ -201,7 +211,7 @@ static void usb_camera_fill_video(USBCameraState *s, int high)
         off->bInterfaceClass = VIM_CAMERA_CLASS_VIDEO;
         off->bInterfaceSubClass = VIM_CAMERA_SUBCLASS_STREAMING;
         off->iInterface = name;
-        off->ndesc = 4;
+        off->ndesc = 4 + (s->mjpeg ? 1 + s->mjpeg : 0);
         off->descs = s->stream_descs[i];
 
         on->bInterfaceNumber = (uint8_t)(2 * i + 1);
@@ -342,13 +352,32 @@ static void usb_camera_build(USBCameraState *s)
     memcpy(s->frame_tall_desc, vim_camera_frame_tall, sizeof s->frame_tall_desc);
     vim_camera_frame_set_rate(s->frame_desc, s->fps);
     vim_camera_frame_set_rate(s->frame_tall_desc, s->fps);
+    if (s->isight || s->mjpeg > VIM_CAMERA_MJPEG_MAX_FRAMES) {
+        s->mjpeg = s->isight ? 0 : VIM_CAMERA_MJPEG_MAX_FRAMES;
+    }
+    memcpy(s->mjpeg_format, vim_camera_format_mjpeg, sizeof s->mjpeg_format);
+    s->mjpeg_format[4] = (uint8_t)s->mjpeg;
+    for (i = 0; i < s->mjpeg; i++) {
+        vim_camera_mjpeg_frame(s->mjpeg_desc[i], i + 1, s->fps);
+    }
     for (i = 0; i < s->nfunctions; i++) {
         vim_camera_function_headers(i, s->vc_header[i], s->vs_header[i]);
+        if (s->mjpeg) {
+            /* Two formats: one more bmaControls byte, and the MJPEG format
+             * and frame descriptors in the class-specific total. */
+            uint16_t total = 15 + 27 + 30 + 30 + 11 + 30 * s->mjpeg;
+            s->vs_header[i][0] = 15;
+            s->vs_header[i][3] = 2;
+            s->vs_header[i][4] = (uint8_t)total;
+            s->vs_header[i][5] = (uint8_t)(total >> 8);
+            s->vs_header[i][14] = 0;
+        }
         s->strings[STR_NAME0 + i] = s->names[i];
         vim_camera_stream_init(&s->stream[i]);
         s->stream[i].control_interface = (uint8_t)(2 * i);
         s->stream[i].stream_interface = (uint8_t)(2 * i + 1);
         s->stream[i].isight = s->isight ? 1 : 0;
+        s->stream[i].mjpeg_frames = (uint8_t)s->mjpeg;
         if (!s->isight) {
             s->stream[i].max_payload = VIM_CAMERA_HB_PACKET - VIM_CAMERA_PAYLOAD_HEADER;
         }
@@ -408,7 +437,7 @@ static void usb_camera_handle_reset(USBDevice *dev)
 
     usb_camera_set_driver(s, false);
     for (i = 0; i < s->nfunctions; i++) {
-        uint8_t before = s->stream[i].streaming;
+        uint8_t before = vim_camera_stream_status(&s->stream[i]);
         vim_camera_stream_set_interface(&s->stream[i], s->stream[i].stream_interface, 0);
         s->stream[i].committed = 0;
         s->stream[i].streaming = 0;
@@ -512,7 +541,7 @@ static void usb_camera_handle_control(USBDevice *dev, USBPacket *p,
         p->status = USB_RET_STALL;
         return;
     }
-    before = s->stream[function].streaming;
+    before = vim_camera_stream_status(&s->stream[function]);
     ret = vim_camera_stream_control(&s->stream[function], (uint16_t)request,
         (uint16_t)value, (uint16_t)index, data, length < 0 ? 0 : (unsigned)length);
     usb_camera_note(s, (unsigned)function, before);
@@ -569,7 +598,7 @@ static void usb_camera_set_interface(USBDevice *dev, int iface, int old, int val
     if (function < 0) {
         return;
     }
-    before = s->stream[function].streaming;
+    before = vim_camera_stream_status(&s->stream[function]);
     vim_camera_stream_set_interface(&s->stream[function], iface, value);
     usb_camera_note(s, (unsigned)function, before);
 }
@@ -635,6 +664,8 @@ static const Property usb_camera_properties[] = {
     DEFINE_PROP_BOOL("isight", USBCameraState, isight, false),
     DEFINE_PROP_STRING("names", USBCameraState, names_path),
     DEFINE_PROP_UINT32("fps", USBCameraState, fps, VIM_CAMERA_FPS),
+    /* Motion-JPEG frames to offer: 0 none, 1 adds 1280x720, 2 also 1920x1080. */
+    DEFINE_PROP_UINT32("mjpeg", USBCameraState, mjpeg, 0),
 };
 
 static void usb_camera_class_init(ObjectClass *klass, const void *data)

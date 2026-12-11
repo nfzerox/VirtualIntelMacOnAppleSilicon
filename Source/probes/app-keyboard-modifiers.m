@@ -4,14 +4,21 @@
 
 @interface VIMMetalView (InputFixture)
 - (void)routeCapturedKey:(NSEvent *)event;
+- (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
 - (void)captureInput;
 @end
-// Exercise production routing without requesting Accessibility permission or
-// installing an event tap. Never post a key to the host or another process.
+// Exercise production routing without pausing the host's system shortcuts.
+// Never post a key to the host or another process.
 @interface VIMInputFixtureView : VIMMetalView
 @end
 @implementation VIMInputFixtureView
 - (void)captureInput {[self setValue:@YES forKey:@"inputCaptured"];}
+@end
+// Stands in for the frontmost VM window, which only a running app can have.
+@interface VIMKeyFixtureWindow : NSWindow
+@end
+@implementation VIMKeyFixtureWindow
+- (BOOL)isKeyWindow {return YES;}
 @end
 
 // Direct method test only: never injects events into another app or the OS.
@@ -60,7 +67,7 @@ int main(void) { @autoreleasepool {
     [view flagsChanged:Flags(55,NSEventModifierFlagCommand|NX_DEVICERCMDKEYMASK)];
     NSCAssert(events.count==count,@"Duplicate left release while right is held is idempotent");
     [view flagsChanged:Flags(54,0)];NSCAssert(![[view valueForKey:@"pressedKeys"] count],@"Both sides released");
-    NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,100,100) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    NSWindow *window=[[VIMKeyFixtureWindow alloc] initWithContentRect:NSMakeRect(0,0,100,100) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     window.contentView=view;[window makeFirstResponder:view];[events removeAllObjects];
     [view releaseInputCapture];[events removeAllObjects];
     NSCAssert(![view performKeyEquivalent:key]&&!events.count,@"Uncaptured Command-Q belongs to the host, not the guest");
@@ -69,8 +76,29 @@ int main(void) { @autoreleasepool {
     view.releaseWithControlOption=YES;
     [view captureInput];[view keyDown:key];
     [view routeCapturedKey:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    NSCAssert(view.inputCaptured,@"Pressing the release keys alone does not release yet");
+    [view routeCapturedKey:Flags(58,NSEventModifierFlagControl)];
     NSCAssert(!view.inputCaptured&&window.firstResponder!=view&&![[view valueForKey:@"pressedKeys"] count],@"Control-Option releases keyboard focus and all guest keys");
     NSCAssert(lastBatch.count==5,@"The two held keys and three mouse buttons release in one transport request");
+    // Once released, a tap of the same keys captures again; a shortcut does not.
+    NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)]&&!view.inputCaptured,@"Pressing the release keys alone does not capture yet");
+    NSCAssert(![view recaptureOnReleaseTap:Key(53,YES,@"\e")],@"A key during the press is a shortcut, not a tap");
+    NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl)]&&!view.inputCaptured,@"Control-Option-Escape does not capture");
+    [view recaptureOnReleaseTap:Flags(59,0)];
+    NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)],@"Pressing again arms a new tap");
+    NSCAssert([view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl)]&&view.inputCaptured&&window.firstResponder==view,@"A tap of Control-Option captures again");
+    NSTextView *field=[NSTextView new];[window.contentView addSubview:field];[view releaseInputCapture];[window makeFirstResponder:field];
+    [view recaptureOnReleaseTap:Flags(59,0)];[view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    NSCAssert(![view recaptureOnReleaseTap:Flags(58,NSEventModifierFlagControl)]&&!view.inputCaptured,@"A tap never takes focus from a text field");
+    [field removeFromSuperview];
+    // A shortcut that includes the release keys goes to the guest instead.
+    [window makeFirstResponder:view];[view captureInput];[events removeAllObjects];
+    [view routeCapturedKey:Flags(58,NSEventModifierFlagControl|NSEventModifierFlagOption)];
+    [view routeCapturedKey:Key(53,YES,@"\e")];[view routeCapturedKey:Key(53,NO,@"\e")];
+    [view routeCapturedKey:Flags(58,NSEventModifierFlagControl)];[view routeCapturedKey:Flags(59,0)];
+    NSCAssert(view.inputCaptured,@"Control-Option-Escape goes to the guest without releasing");
+    NSCAssert([[events valueForKeyPath:@"data.key.data"] containsObject:@"esc"],@"The guest receives Escape");
+    [view releaseInputCapture];
     [window makeFirstResponder:view];[view captureInput];[view keyDown:key];
     [window makeFirstResponder:window];
     NSCAssert(!view.inputCaptured&&![[view valueForKey:@"pressedKeys"] count],@"Moving keyboard focus within a window releases held guest keys");

@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include "PVGGLSwizzle.h"
@@ -211,6 +212,18 @@ static void setOpenGLMode(id self,SEL selector,BOOL value) {
 static BOOL openGLMode(id self,SEL selector) {
     (void)selector;return [objc_getAssociatedObject(self,&openGLModeKey) boolValue];
 }
+// Big Sur's renderer marks the compute pipelines it builds for OpenCL kernels (cl2Metal). Catalina's
+// descriptor has no such flag, and its compiler already built the kernel from OpenCL source: keep the
+// value for anyone who reads it back, and let the pipeline build as usual.
+static char openCLModeKey;
+static void setOpenCLMode(id self,SEL selector,BOOL value) {
+    (void)selector;objc_setAssociatedObject(self,&openCLModeKey,@(value),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static BOOL openCLMode(id self,SEL selector) {
+    (void)selector;return [objc_getAssociatedObject(self,&openCLModeKey) boolValue];
+}
+// Catalina's compute reflection has no plugin return data; the renderer reads it for each OpenCL kernel.
+static id noComputePluginData(id self,SEL selector) {(void)self;(void)selector;return nil;}
 // Monterey and later Metal has native OpenGL-mode accessors, so the adapter's
 // own ones above are never added, and the native bit reaches a paravirtual
 // plugin whose device answers supportsOpenGL NO: it then refuses the render
@@ -552,6 +565,439 @@ static id traceSimplePipeline(id self, SEL selector, id descriptor, NSError **er
     return result;
 }
 
+// GLDQueueRec::handleDstBuffer (fill, buffer copy and texture-to-buffer copy into a GL/CL buffer) adds a completion
+// block that copies the GPU result into the buffer's host copy, holding the GLDBufferRec by a raw pointer. A unified-
+// memory GPU never gets here (the host copy is the Metal buffer's contents). On PVG it does, and OpenCL can release the
+// buffer before the command buffer completes (Geekbench 5's Histogram Equalization, Catalina to Sonoma): the block then
+// copies into freed memory and the process dies. Hold a reference on the buffer from when the block is added until it
+// has run, through GLDObject's own retain and release (vtable slots 2 and 3).
+// The block is the same in Big Sur's renderer (Catalina's donor) and Sequoia's: the GLDBufferRec at +0x28, its data
+// record at +0x18 of that, the host pointer first in it. Matched by its code, and only in AppleMetalOpenGLRenderer.
+struct PVGBlock {void *isa; int flags, reserved; void (*invoke)(void *, id); void *descriptor; id buffer; void **object;};
+static const unsigned char handleDstBufferInvoke[] = {
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x7f, 0x20,
+    0x48, 0x8b, 0x43, 0x28, 0x48, 0x8b, 0x40, 0x18, 0x4c, 0x8b, 0x73, 0x30, 0x4c, 0x03, 0x30};
+static IMP originalAddCompleted;
+static BOOL isHandleDstBufferBlock(void *block) {
+    void *invoke = ((struct PVGBlock *)block)->invoke;
+    static void *known;
+    void *seen = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (seen) return invoke == seen;
+    Dl_info info;
+    if (!invoke || !dladdr(invoke, &info) || !info.dli_fname || !strstr(info.dli_fname, "/AppleMetalOpenGLRenderer")) return NO;
+    if (memcmp(invoke, handleDstBufferInvoke, sizeof handleDstBufferInvoke)) return NO;
+    __atomic_store_n(&known, invoke, __ATOMIC_RELAXED);
+    return YES;
+}
+static void gldObjectCall(void **object, unsigned slot) {((void (*)(void *))((void **)*object)[slot])(object);}
+static void guardedAddCompleted(id self, SEL selector, void (^handler)(id)) {
+    void **object = handler && isHandleDstBufferBlock((__bridge void *)handler) ? ((struct PVGBlock *)(__bridge void *)handler)->object : NULL;
+    if (object) {
+        void (^original)(id) = [handler copy];
+        gldObjectCall(object, 2); // retain
+        void (^held)(id) = ^(id commandBuffer) {
+            void **data = *(void ***)((char *)object + 0x18);
+            if (data && *data) original(commandBuffer);
+            gldObjectCall(object, 3); // release
+        };
+        ((void (*)(id, SEL, id))originalAddCompleted)(self, selector, held);
+        [original release];
+        return;
+    }
+    ((void (*)(id, SEL, id))originalAddCompleted)(self, selector, handler);
+}
+static void installCompletedHandlerGuard(void) {
+    Class commandBuffer = objc_getClass("_MTLCommandBuffer");
+    Method method = commandBuffer ? class_getInstanceMethod(commandBuffer, @selector(addCompletedHandler:)) : NULL;
+    if (method && !originalAddCompleted) {
+        originalAddCompleted = method_getImplementation(method);
+        method_setImplementation(method, (IMP)guardedAddCompleted);
+    }
+}
+
+
+// Big Sur to Sonoma: unaligned no-copy buffers. AppleParavirtBuffer has no field for a pointer's offset into its
+// first page, and the command serializer (Metal's MTLSerializer on Big Sur and Monterey, the driver's PGSerializer on
+// Ventura and Sonoma) sends the host only (resource, offset) pairs. So for an unaligned pointer
+// -newBufferWithBytesNoCopy: fails or, on Big Sur and Monterey, returns a buffer the GPU addresses from the start of
+// the page: GPU writes land early and GPU reads miss CPU writes. AppleMetalOpenGLRenderer wraps OpenCL's malloc'd host
+// memory this way, and when the wrap fails it keeps a second Metal buffer and copies every result back on the CPU.
+// Sequoia's driver wires trunc_page(pointer) for offset + length, keeps the offset in the buffer, and adds it to the
+// buffer offsets it encodes. Do the same here: wrap the whole pages (these releases also want a whole number of
+// them) as a PVGOffsetBuffer, an AppleParavirtBuffer that reports the caller's pointer and length, and add its
+// offset in every serializer method that takes a buffer.
+static Class pvgOffsetBufferClass;
+static ptrdiff_t pvgOffsetIvarOffset, pvgLengthIvarOffset;
+static IMP pvgOriginalNoCopy;
+NS_INLINE NSUInteger pvgBufferOffset(id buffer) {
+    return buffer && object_getClass(buffer) == pvgOffsetBufferClass ? *(NSUInteger *)((char *)buffer + pvgOffsetIvarOffset) : 0;
+}
+static void *pvgOffsetBufferContents(id self, SEL selector) {
+    struct objc_super superclass = {self, class_getSuperclass(pvgOffsetBufferClass)};
+    return (char *)((void *(*)(struct objc_super *, SEL))objc_msgSendSuper)(&superclass, selector) + pvgBufferOffset(self);
+}
+static NSUInteger pvgOffsetBufferLength(id self, SEL selector) {
+    return *(NSUInteger *)((char *)self + pvgLengthIvarOffset);
+}
+static id pvgNoCopy(id self, SEL selector, void *pointer, NSUInteger length, NSUInteger options, void (^deallocator)(void *, NSUInteger)) {
+    NSUInteger offset = (uintptr_t)pointer & PAGE_MASK;
+    if (!offset) {
+        // Aligned pointers wrap as before, unless the length ends inside a page whose successor is unmapped.
+        id buffer = ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))pvgOriginalNoCopy)(self, selector, pointer, length, options, deallocator);
+        if (buffer || !(length & PAGE_MASK)) return buffer;
+    }
+    if (!pvgOffsetBufferClass || !pointer || !length) return nil; // the renderer falls back to a copy
+    void (^release)(void *, NSUInteger) = deallocator ? [[^(void *bytes, NSUInteger size) { deallocator(pointer, length); } copy] autorelease] : nil;
+    id buffer = ((id (*)(id, SEL, id, NSUInteger, NSUInteger, void *, id))objc_msgSend)([pvgOffsetBufferClass alloc],
+        @selector(initWithDevice:withLength:withOptions:withPointer:withDeallocator:), self, round_page(offset + length), options, (char *)pointer - offset, release);
+    if (buffer) {
+        *(NSUInteger *)((char *)buffer + pvgOffsetIvarOffset) = offset;
+        *(NSUInteger *)((char *)buffer + pvgLengthIvarOffset) = length;
+    }
+    return buffer;
+}
+
+#define PVG_ORIGINAL(name) static IMP pvgOriginal_##name
+// Some serializer methods forward to a variant that is also hooked (-copyFromTexture:...toBuffer:... calls the
+// ...options: form); only the outermost hook on a thread adds the offset.
+static __thread unsigned pvgNesting;
+#define PVG_ADJUST(offset, buffer) do { if (!pvgNesting) (offset) += pvgBufferOffset(buffer); } while (0)
+#define PVG_CALL(name, type, ...) ({ pvgNesting++; __auto_type pvgResult = ((type)pvgOriginal_##name)(self, selector, __VA_ARGS__); pvgNesting--; pvgResult; })
+#define PVG_CALL_VOID(name, type, ...) do { pvgNesting++; ((type)pvgOriginal_##name)(self, selector, __VA_ARGS__); pvgNesting--; } while (0)
+PVG_ORIGINAL(setBuffers);
+static void pvgSetBuffers(id self, SEL selector, const id *buffers, const NSUInteger *offsets, NSRange range, uint32_t command, id *array, uint32_t rangeMax) {
+    typedef void (*F)(id, SEL, const id *, const NSUInteger *, NSRange, uint32_t, id *, uint32_t);
+    NSUInteger adjusted[64]; BOOL any = NO;
+    if (buffers && range.length <= 64 && !pvgNesting)
+        for (NSUInteger i = 0; i < range.length; i++) {
+            NSUInteger offset = pvgBufferOffset(buffers[i]);
+            adjusted[i] = (offsets ? offsets[i] : 0) + offset; any |= offset != 0;
+        }
+    PVG_CALL_VOID(setBuffers, F, buffers, any ? adjusted : offsets, range, command, array, rangeMax);
+}
+// Ventura and Sonoma: the same serializer, moved into the driver as PGSerializer, passes a bindings record.
+PVG_ORIGINAL(setBuffersBindings);
+static void pvgSetBuffersBindings(id self, SEL selector, const id *buffers, const NSUInteger *offsets, NSRange range, uint32_t command, void *bindings) {
+    typedef void (*F)(id, SEL, const id *, const NSUInteger *, NSRange, uint32_t, void *);
+    NSUInteger adjusted[64]; BOOL any = NO;
+    if (buffers && range.length <= 64 && !pvgNesting)
+        for (NSUInteger i = 0; i < range.length; i++) {
+            NSUInteger offset = pvgBufferOffset(buffers[i]);
+            adjusted[i] = (offsets ? offsets[i] : 0) + offset; any |= offset != 0;
+        }
+    PVG_CALL_VOID(setBuffersBindings, F, buffers, any ? adjusted : offsets, range, command, bindings);
+}
+// The serializer keeps the bound buffers in these arrays (first in PGSerializer's bindings records); -set...BufferOffset:atIndex: doesn't pass the buffer.
+static ptrdiff_t pvgComputeBuffersIvar = -1, pvgVertexBuffersIvar = -1, pvgFragmentBuffersIvar = -1;
+NS_INLINE NSUInteger pvgBoundBufferOffset(id encoder, ptrdiff_t ivar, NSUInteger index) {
+    return ivar >= 0 && index < 31 ? pvgBufferOffset(((id *)((char *)encoder + ivar))[index]) : 0;
+}
+PVG_ORIGINAL(computeBufferOffset);
+static void pvgComputeBufferOffset(id self, SEL selector, NSUInteger offset, NSUInteger index) {
+    if (!pvgNesting) offset += pvgBoundBufferOffset(self, pvgComputeBuffersIvar, index);
+    PVG_CALL_VOID(computeBufferOffset, void (*)(id, SEL, NSUInteger, NSUInteger), offset, index);
+}
+PVG_ORIGINAL(vertexBufferOffset);
+static void pvgVertexBufferOffset(id self, SEL selector, NSUInteger offset, NSUInteger index) {
+    if (!pvgNesting) offset += pvgBoundBufferOffset(self, pvgVertexBuffersIvar, index);
+    PVG_CALL_VOID(vertexBufferOffset, void (*)(id, SEL, NSUInteger, NSUInteger), offset, index);
+}
+PVG_ORIGINAL(fragmentBufferOffset);
+static void pvgFragmentBufferOffset(id self, SEL selector, NSUInteger offset, NSUInteger index) {
+    if (!pvgNesting) offset += pvgBoundBufferOffset(self, pvgFragmentBuffersIvar, index);
+    PVG_CALL_VOID(fragmentBufferOffset, void (*)(id, SEL, NSUInteger, NSUInteger), offset, index);
+}
+PVG_ORIGINAL(copyBufferToTexture);
+static void pvgCopyBufferToTexture(id self, SEL selector, id buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLSize size, id texture, NSUInteger slice, NSUInteger level, MTLOrigin origin) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(copyBufferToTexture, void (*)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin), buffer, offset, bytesPerRow, bytesPerImage, size, texture, slice, level, origin);
+}
+PVG_ORIGINAL(copyBufferToTextureOptions);
+static void pvgCopyBufferToTextureOptions(id self, SEL selector, id buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, MTLSize size, id texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, NSUInteger options) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(copyBufferToTextureOptions, void (*)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin, NSUInteger), buffer, offset, bytesPerRow, bytesPerImage, size, texture, slice, level, origin, options);
+}
+PVG_ORIGINAL(copyTextureToBuffer);
+static void pvgCopyTextureToBuffer(id self, SEL selector, id texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, id buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(copyTextureToBuffer, void (*)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger), texture, slice, level, origin, size, buffer, offset, bytesPerRow, bytesPerImage);
+}
+PVG_ORIGINAL(copyTextureToBufferOptions);
+static void pvgCopyTextureToBufferOptions(id self, SEL selector, id texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLSize size, id buffer, NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage, NSUInteger options) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(copyTextureToBufferOptions, void (*)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger, NSUInteger), texture, slice, level, origin, size, buffer, offset, bytesPerRow, bytesPerImage, options);
+}
+PVG_ORIGINAL(copyBufferToBuffer);
+static void pvgCopyBufferToBuffer(id self, SEL selector, id source, NSUInteger sourceOffset, id destination, NSUInteger destinationOffset, NSUInteger size) {
+    PVG_ADJUST(sourceOffset, source);
+    PVG_ADJUST(destinationOffset, destination);
+    PVG_CALL_VOID(copyBufferToBuffer, void (*)(id, SEL, id, NSUInteger, id, NSUInteger, NSUInteger), source, sourceOffset, destination, destinationOffset, size);
+}
+PVG_ORIGINAL(fillBuffer);
+static void pvgFillBuffer(id self, SEL selector, id buffer, NSRange range, uint8_t value) {
+    PVG_ADJUST(range.location, buffer);
+    PVG_CALL_VOID(fillBuffer, void (*)(id, SEL, id, NSRange, uint8_t), buffer, range, value);
+}
+PVG_ORIGINAL(fillPattern);
+static void pvgFillPattern(id self, SEL selector, id buffer, NSRange range, uint32_t pattern) {
+    PVG_ADJUST(range.location, buffer);
+    PVG_CALL_VOID(fillPattern, void (*)(id, SEL, id, NSRange, uint32_t), buffer, range, pattern);
+}
+PVG_ORIGINAL(resolveCounters);
+static void pvgResolveCounters(id self, SEL selector, id heap, NSRange range, id buffer, NSUInteger offset) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(resolveCounters, void (*)(id, SEL, id, NSRange, id, NSUInteger), heap, range, buffer, offset);
+}
+PVG_ORIGINAL(dispatchIndirect);
+static void pvgDispatchIndirect(id self, SEL selector, id buffer, NSUInteger offset, MTLSize threads) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(dispatchIndirect, void (*)(id, SEL, id, NSUInteger, MTLSize), buffer, offset, threads);
+}
+PVG_ORIGINAL(stageInIndirect);
+static void pvgStageInIndirect(id self, SEL selector, id buffer, NSUInteger offset) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(stageInIndirect, void (*)(id, SEL, id, NSUInteger), buffer, offset);
+}
+PVG_ORIGINAL(computeExecuteIndirect);
+static void pvgComputeExecuteIndirect(id self, SEL selector, id commands, id buffer, NSUInteger offset) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(computeExecuteIndirect, void (*)(id, SEL, id, id, NSUInteger), commands, buffer, offset);
+}
+PVG_ORIGINAL(renderExecuteIndirect);
+static void pvgRenderExecuteIndirect(id self, SEL selector, id commands, id buffer, NSUInteger offset) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(renderExecuteIndirect, void (*)(id, SEL, id, id, NSUInteger), commands, buffer, offset);
+}
+PVG_ORIGINAL(drawIndirect);
+static void pvgDrawIndirect(id self, SEL selector, NSUInteger type, id buffer, NSUInteger offset) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(drawIndirect, void (*)(id, SEL, NSUInteger, id, NSUInteger), type, buffer, offset);
+}
+PVG_ORIGINAL(drawIndexed);
+static void pvgDrawIndexed(id self, SEL selector, NSUInteger type, NSUInteger count, NSUInteger indexType, id buffer, NSUInteger offset) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(drawIndexed, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger), type, count, indexType, buffer, offset);
+}
+PVG_ORIGINAL(drawIndexedInstanced);
+static void pvgDrawIndexedInstanced(id self, SEL selector, NSUInteger type, NSUInteger count, NSUInteger indexType, id buffer, NSUInteger offset, NSUInteger instances) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(drawIndexedInstanced, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger), type, count, indexType, buffer, offset, instances);
+}
+PVG_ORIGINAL(drawIndexedBase);
+static void pvgDrawIndexedBase(id self, SEL selector, NSUInteger type, NSUInteger count, NSUInteger indexType, id buffer, NSUInteger offset, NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(drawIndexedBase, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger, NSInteger, NSUInteger), type, count, indexType, buffer, offset, instances, baseVertex, baseInstance);
+}
+PVG_ORIGINAL(drawIndexedIndirect);
+static void pvgDrawIndexedIndirect(id self, SEL selector, NSUInteger type, NSUInteger indexType, id indices, NSUInteger indexOffset, id indirect, NSUInteger indirectOffset) {
+    PVG_ADJUST(indexOffset, indices);
+    PVG_ADJUST(indirectOffset, indirect);
+    PVG_CALL_VOID(drawIndexedIndirect, void (*)(id, SEL, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger), type, indexType, indices, indexOffset, indirect, indirectOffset);
+}
+PVG_ORIGINAL(drawPatchesIndirect);
+static void pvgDrawPatchesIndirect(id self, SEL selector, NSUInteger points, id patches, NSUInteger patchOffset, id indirect, NSUInteger indirectOffset) {
+    PVG_ADJUST(patchOffset, patches);
+    PVG_ADJUST(indirectOffset, indirect);
+    PVG_CALL_VOID(drawPatchesIndirect, void (*)(id, SEL, NSUInteger, id, NSUInteger, id, NSUInteger), points, patches, patchOffset, indirect, indirectOffset);
+}
+PVG_ORIGINAL(drawPatches);
+static void pvgDrawPatches(id self, SEL selector, NSUInteger points, NSUInteger start, NSUInteger count, id patches, NSUInteger patchOffset, NSUInteger instances, NSUInteger baseInstance) {
+    PVG_ADJUST(patchOffset, patches);
+    PVG_CALL_VOID(drawPatches, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger, NSUInteger), points, start, count, patches, patchOffset, instances, baseInstance);
+}
+PVG_ORIGINAL(drawIndexedPatchesIndirect);
+static void pvgDrawIndexedPatchesIndirect(id self, SEL selector, NSUInteger points, id patches, NSUInteger patchOffset, id controls, NSUInteger controlOffset, id indirect, NSUInteger indirectOffset) {
+    PVG_ADJUST(patchOffset, patches);
+    PVG_ADJUST(controlOffset, controls);
+    PVG_ADJUST(indirectOffset, indirect);
+    PVG_CALL_VOID(drawIndexedPatchesIndirect, void (*)(id, SEL, NSUInteger, id, NSUInteger, id, NSUInteger, id, NSUInteger), points, patches, patchOffset, controls, controlOffset, indirect, indirectOffset);
+}
+PVG_ORIGINAL(drawIndexedPatches);
+static void pvgDrawIndexedPatches(id self, SEL selector, NSUInteger points, NSUInteger start, NSUInteger count, id patches, NSUInteger patchOffset, id controls, NSUInteger controlOffset, NSUInteger instances, NSUInteger baseInstance) {
+    PVG_ADJUST(patchOffset, patches);
+    PVG_ADJUST(controlOffset, controls);
+    PVG_CALL_VOID(drawIndexedPatches, void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger, NSUInteger, NSUInteger), points, start, count, patches, patchOffset, controls, controlOffset, instances, baseInstance);
+}
+PVG_ORIGINAL(tessellationFactors);
+static void pvgTessellationFactors(id self, SEL selector, id buffer, NSUInteger offset, NSUInteger stride) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(tessellationFactors, void (*)(id, SEL, id, NSUInteger, NSUInteger), buffer, offset, stride);
+}
+PVG_ORIGINAL(argumentBuffer);
+static void pvgArgumentBuffer(id self, SEL selector, id buffer, NSUInteger offset, uint32_t encoder, id allocator) {
+    PVG_ADJUST(offset, buffer);
+    PVG_CALL_VOID(argumentBuffer, void (*)(id, SEL, id, NSUInteger, uint32_t, id), buffer, offset, encoder, allocator);
+}
+PVG_ORIGINAL(argumentBuffers);
+static void pvgArgumentBuffers(id self, SEL selector, const id *buffers, const NSUInteger *offsets, NSRange range, uint32_t encoder, id allocator) {
+    typedef void (*F)(id, SEL, const id *, const NSUInteger *, NSRange, uint32_t, id);
+    NSUInteger adjusted[64]; BOOL any = NO;
+    if (buffers && range.length <= 64 && !pvgNesting)
+        for (NSUInteger i = 0; i < range.length; i++) {
+            NSUInteger offset = pvgBufferOffset(buffers[i]);
+            adjusted[i] = (offsets ? offsets[i] : 0) + offset; any |= offset != 0;
+        }
+    PVG_CALL_VOID(argumentBuffers, F, buffers, any ? adjusted : offsets, range, encoder, allocator);
+}
+PVG_ORIGINAL(textureWithBuffer);
+static uint32_t pvgTextureWithBuffer(id self, SEL selector, id buffer, id descriptor, NSUInteger offset, NSUInteger bytesPerRow, id allocator) {
+    PVG_ADJUST(offset, buffer);
+    return PVG_CALL(textureWithBuffer, uint32_t (*)(id, SEL, id, id, NSUInteger, NSUInteger, id), buffer, descriptor, offset, bytesPerRow, allocator);
+}
+PVG_ORIGINAL(tiledTextureWithBuffer);
+static uint32_t pvgTiledTextureWithBuffer(id self, SEL selector, id buffer, id descriptor, NSUInteger offset, NSUInteger bytesPerRow, id allocator) {
+    PVG_ADJUST(offset, buffer);
+    return PVG_CALL(tiledTextureWithBuffer, uint32_t (*)(id, SEL, id, id, NSUInteger, NSUInteger, id), buffer, descriptor, offset, bytesPerRow, allocator);
+}
+
+// A texture over an offset buffer starts at offset + the buffer's offset in its first page. The host asserts (and the
+// VM stops) when that is not a multiple of the linear texture alignment, so fail those as Metal does, with nil.
+static id pvgOffsetBufferTexture(id self, SEL selector, MTLTextureDescriptor *descriptor, NSUInteger offset, NSUInteger bytesPerRow) {
+    NSUInteger total = offset + pvgBufferOffset(self);
+    NSUInteger alignment = [[self device] minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
+    if (alignment && total % alignment) return nil;
+    struct objc_super superclass = {self, class_getSuperclass(pvgOffsetBufferClass)};
+    pvgNesting++;
+    id texture = ((id (*)(struct objc_super *, SEL, id, NSUInteger, NSUInteger))objc_msgSendSuper)(&superclass, selector, descriptor, total, bytesPerRow);
+    pvgNesting--;
+    return texture;
+}
+
+static BOOL pvgHookMethod(const char *className, SEL selector, IMP replacement, IMP *original) {
+    Class cls = objc_getClass(className);
+    Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+    if (!method) return NO;
+    *original = method_setImplementation(method, replacement);
+    return YES;
+}
+#define PVG_HOOK(cls, sel, name, function) pvgHookMethod(cls, @selector(sel), (IMP)function, &pvgOriginal_##name)
+
+static ptrdiff_t pvgBufferArrayIvarByName(Class cls, const char *name);
+static ptrdiff_t pvgBufferArrayIvar(const char *className, const char *name, size_t donorSize, ptrdiff_t donorOffset) {
+    // Catalina runs Big Sur's MetalSerializer from our payload, and its ivar names cannot be read there (looking one
+    // up crashes in strcmp). Its layout is Big Sur's: use the offsets measured on Big Sur when the class sizes match.
+    Dl_info image;
+    Class cls = objc_getClass(className);
+    if (cls && dladdr((__bridge void *)cls, &image) && image.dli_fname && strstr(image.dli_fname, "/MetalSerializer"))
+        return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 11 ?
+            (class_getInstanceSize(cls) == donorSize ? donorOffset : -1) : pvgBufferArrayIvarByName(cls, name);
+    return cls ? pvgBufferArrayIvarByName(cls, name) : -1;
+}
+
+static ptrdiff_t pvgBufferArrayIvarByName(Class cls, const char *name) {
+    static const char *const layouts[] = {"[31@\"<MTLSerializerBuffer>\"]",
+        "{PGSerializerBindings=\"_buffers\"[31{PGPtr<id<PGSerializerBuffer>>=\"_obj\"@\"<PGSerializerBuffer>\"}]"};
+    Ivar ivar = class_getInstanceVariable(cls, name);
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    for (unsigned i = 0; type && i < sizeof layouts / sizeof *layouts; i++)
+        if (!strncmp(type, layouts[i], strlen(layouts[i]))) return ivar_getOffset(ivar);
+    return -1;
+}
+
+static void pvgInstallOffsetBuffers(Class deviceClass) {
+    if (pvgOriginalNoCopy || NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 15) return;
+    Method noCopy = class_getInstanceMethod(deviceClass, @selector(newBufferWithBytesNoCopy:length:options:deallocator:));
+    Class bufferClass = objc_getClass("AppleParavirtBuffer");
+    if (!noCopy || !bufferClass || !class_getInstanceMethod(bufferClass, @selector(initWithDevice:withLength:withOptions:withPointer:withDeallocator:))) return;
+    // Big Sur and Monterey use Metal's MTLSerializer encoders; Ventura and Sonoma the driver's PGSerializer ones.
+    BOOL pg = objc_getClass("PGSerializerCommandEncoder") != Nil;
+    const char *encoder = pg ? "PGSerializerCommandEncoder" : "MTLSerializerCommandEncoder";
+    const char *blit = pg ? "PGSerializerBlitCommandEncoder" : "MTLSerializerBlitCommandEncoder";
+    const char *compute = pg ? "PGSerializerComputeCommandEncoder" : "MTLSerializerComputeCommandEncoder";
+    const char *render = pg ? "PGSerializerRenderCommandEncoder" : "MTLSerializerRenderCommandEncoder";
+    const char *serializer = pg ? "PGSerializer" : "MTLSerializer";
+    pvgComputeBuffersIvar = pvgBufferArrayIvar(compute, pg ? "_bindings" : "buffers", 0x610, 0x88);
+    pvgVertexBuffersIvar = pvgBufferArrayIvar(render, pg ? "_vertexBindings" : "vertexBuffers", 0xbc0, 0x620);
+    pvgFragmentBuffersIvar = pvgBufferArrayIvar(render, pg ? "_fragmentBindings" : "fragmentBuffers", 0xbc0, 0xa8);
+    // Without these an offset buffer would be addressed wrongly; refuse unaligned wraps instead.
+    BOOL required = pvgComputeBuffersIvar >= 0 && pvgVertexBuffersIvar >= 0 && pvgFragmentBuffersIvar >= 0
+        && (pg ? PVG_HOOK(encoder, setBuffers:offsets:withRange:withCommand:bindings:, setBuffersBindings, pvgSetBuffersBindings)
+               : PVG_HOOK(encoder, setBuffers:offsets:withRange:withCommand:array:rangeMax:, setBuffers, pvgSetBuffers))
+        && PVG_HOOK(blit, copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:, copyBufferToTexture, pvgCopyBufferToTexture)
+        && PVG_HOOK(blit, copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:, copyTextureToBuffer, pvgCopyTextureToBuffer)
+        && PVG_HOOK(blit, copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:, copyBufferToBuffer, pvgCopyBufferToBuffer)
+        && PVG_HOOK(blit, fillBuffer:range:value:, fillBuffer, pvgFillBuffer);
+    pvgOriginalNoCopy = method_setImplementation(noCopy, (IMP)pvgNoCopy);
+    if (!required) return;
+    PVG_HOOK(blit, fillBuffer:range:pattern4:, fillPattern, pvgFillPattern);
+    PVG_HOOK(blit, copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:, copyBufferToTextureOptions, pvgCopyBufferToTextureOptions);
+    PVG_HOOK(blit, copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:, copyTextureToBufferOptions, pvgCopyTextureToBufferOptions);
+    PVG_HOOK(blit, resolveCounters:inRange:destinationBuffer:destinationOffset:, resolveCounters, pvgResolveCounters);
+    PVG_HOOK(compute, setBufferOffset:atIndex:, computeBufferOffset, pvgComputeBufferOffset);
+    PVG_HOOK(render, setVertexBufferOffset:atIndex:, vertexBufferOffset, pvgVertexBufferOffset);
+    PVG_HOOK(render, setFragmentBufferOffset:atIndex:, fragmentBufferOffset, pvgFragmentBufferOffset);
+    PVG_HOOK(compute, dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:, dispatchIndirect, pvgDispatchIndirect);
+    PVG_HOOK(compute, setStageInRegionWithIndirectBuffer:indirectBufferOffset:, stageInIndirect, pvgStageInIndirect);
+    PVG_HOOK(compute, executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:, computeExecuteIndirect, pvgComputeExecuteIndirect);
+    PVG_HOOK(render, executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:, renderExecuteIndirect, pvgRenderExecuteIndirect);
+    PVG_HOOK(render, drawPrimitives:indirectBuffer:indirectBufferOffset:, drawIndirect, pvgDrawIndirect);
+    PVG_HOOK(render, drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:, drawIndexed, pvgDrawIndexed);
+    PVG_HOOK(render, drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:, drawIndexedInstanced, pvgDrawIndexedInstanced);
+    PVG_HOOK(render, drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:, drawIndexedBase, pvgDrawIndexedBase);
+    PVG_HOOK(render, drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:, drawIndexedIndirect, pvgDrawIndexedIndirect);
+    PVG_HOOK(render, drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:, drawPatchesIndirect, pvgDrawPatchesIndirect);
+    PVG_HOOK(render, drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:, drawPatches, pvgDrawPatches);
+    PVG_HOOK(render, drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:, drawIndexedPatchesIndirect, pvgDrawIndexedPatchesIndirect);
+    PVG_HOOK(render, drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:, drawIndexedPatches, pvgDrawIndexedPatches);
+    PVG_HOOK(render, setTessellationFactorBuffer:offset:instanceStride:, tessellationFactors, pvgTessellationFactors);
+    PVG_HOOK(serializer, argumentEncoderSetArgumentBuffer:offset:encoderRef:allocator:, argumentBuffer, pvgArgumentBuffer);
+    PVG_HOOK(serializer, argumentEncoderSetBuffers:offsets:withRange:encoderRef:allocator:, argumentBuffers, pvgArgumentBuffers);
+    PVG_HOOK(serializer, newTextureWithBuffer:descriptor:offset:bytesPerRow:allocator:, textureWithBuffer, pvgTextureWithBuffer);
+    PVG_HOOK(serializer, newTiledTextureWithBuffer:descriptor:offset:bytesPerRow:allocator:, tiledTextureWithBuffer, pvgTiledTextureWithBuffer);
+    Class offsetClass = objc_allocateClassPair(bufferClass, "PVGOffsetBuffer", 0);
+    if (!offsetClass || !class_addIvar(offsetClass, "_pvgOffset", sizeof(NSUInteger), 3, @encode(NSUInteger))
+        || !class_addIvar(offsetClass, "_pvgLength", sizeof(NSUInteger), 3, @encode(NSUInteger))) return;
+    class_addMethod(offsetClass, @selector(contents), (IMP)pvgOffsetBufferContents, "^v16@0:8");
+    class_addMethod(offsetClass, @selector(length), (IMP)pvgOffsetBufferLength, "Q16@0:8");
+    class_addMethod(offsetClass, @selector(newTextureWithDescriptor:offset:bytesPerRow:), (IMP)pvgOffsetBufferTexture, "@40@0:8@16Q24Q32");
+    if (class_getInstanceMethod(bufferClass, sel_registerName("newTiledTextureWithDescriptor:offset:bytesPerRow:")))
+        class_addMethod(offsetClass, sel_registerName("newTiledTextureWithDescriptor:offset:bytesPerRow:"), (IMP)pvgOffsetBufferTexture, "@40@0:8@16Q24Q32");
+    objc_registerClassPair(offsetClass);
+    pvgOffsetIvarOffset = ivar_getOffset(class_getInstanceVariable(offsetClass, "_pvgOffset"));
+    pvgLengthIvarOffset = ivar_getOffset(class_getInstanceVariable(offsetClass, "_pvgLength"));
+    pvgOffsetBufferClass = offsetClass;
+}
+// Big Sur's renderer builds OpenCL kernels with -fapplecl-* options, which it passes through
+// -[MTLCompileOptionsInternal setAdditionalCompilerArguments:]. Catalina's Metal compiler rejects them
+// (clBuildProgram fails with -11); they only select Big Sur's OpenCL extensions, so drop them on Catalina.
+static IMP originalSetCompilerArguments;
+static void setCompilerArgumentsWithoutAppleCL(id self, SEL selector, NSString *arguments) {
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSString *token in [arguments componentsSeparatedByString:@" "])
+        if (token.length && ![token hasPrefix:@"-fapplecl-"]) [kept addObject:token];
+    ((void (*)(id, SEL, NSString *))originalSetCompilerArguments)(self, selector, arguments ? [kept componentsJoinedByString:@" "] : nil);
+}
+
+// Big Sur's renderer uploads 2vuy (UYVY) CoreVideo frames, such as the camera's decoded Motion-JPEG,
+// as MTLPixelFormatYCBCR8_422_1P_REV (562), a format Big Sur added. Catalina's Metal asserts on it in
+// -[MTLTextureDescriptorInternal setPixelFormat:] and Photo Booth aborts, though the paravirtual device
+// hands the texture to the host, whose Metal supports it (Big Sur guests use the same path). On Catalina,
+// pass the check with BGRG422, the public format with the same byte order, then store 562 in the
+// descriptor's pixelFormat (MTLTextureDescriptorPrivate, after textureType) for the host.
+enum { PVGYCbCr422Rev = 562 };
+static IMP originalSetPixelFormat;
+static ptrdiff_t pvgPixelFormatOffset = -1;
+static void setPixelFormatWithYCbCr422Rev(id self, SEL selector, NSUInteger format) {
+    if (format != PVGYCbCr422Rev || pvgPixelFormatOffset < 0) {
+        ((void (*)(id, SEL, NSUInteger))originalSetPixelFormat)(self, selector, format);
+        return;
+    }
+    ((void (*)(id, SEL, NSUInteger))originalSetPixelFormat)(self, selector, MTLPixelFormatBGRG422);
+    NSUInteger *stored = (NSUInteger *)((char *)self + pvgPixelFormatOffset);
+    if (*stored == MTLPixelFormatBGRG422) *stored = format;
+}
+static void installCatalinaYCbCr422Rev(void) {
+    static const char layout[] = "{MTLTextureDescriptorPrivate=\"textureType\"Q\"pixelFormat\"Q";
+    Class cls = objc_getClass("MTLTextureDescriptorInternal");
+    Ivar storage = cls ? class_getInstanceVariable(cls, "_private") : NULL;
+    const char *type = storage ? ivar_getTypeEncoding(storage) : NULL;
+    Method setter = cls ? class_getInstanceMethod(cls, @selector(setPixelFormat:)) : NULL;
+    if (!setter || !type || originalSetPixelFormat ||
+        strncmp(type, layout, sizeof layout - 1) != 0) return;
+    pvgPixelFormatOffset = ivar_getOffset(storage) + (ptrdiff_t)sizeof(uint64_t);
+    originalSetPixelFormat = method_setImplementation(setter, (IMP)setPixelFormatWithYCbCr422Rev);
+}
+
 __attribute__((constructor)) static void enablePVGProfile(void) {
     // Enable the donor renderer's compatibility profile only for PVG devices.
     // The Big Sur x86 renderer chooses desktop profiles by vendorName, then
@@ -567,7 +1013,18 @@ __attribute__((constructor)) static void enablePVGProfile(void) {
         for(id device in devices)
             if([NSStringFromClass([device class]) isEqualToString:@"AppleParavirtDevice"])hasPVG=YES;
         if(!hasPVG)return;
+        // Keep the devices for the life of the process, as on real hardware. Metal's device cleanup
+        // queue can otherwise run after OpenCL released the last reference (Geekbench 5 on Big Sur).
+        static NSArray *pinnedDevices; pinnedDevices=[devices retain];
+        for(id device in devices)
+            if([NSStringFromClass([device class]) isEqualToString:@"AppleParavirtDevice"])pvgInstallOffsetBuffers([device class]);
         pvgInstallBigSurTextureUsage();
+        installCompletedHandlerGuard();
+        NSOperatingSystemVersion os=NSProcessInfo.processInfo.operatingSystemVersion;
+        Method compilerArguments=class_getInstanceMethod(object_getClass([[MTLCompileOptions new] autorelease]),sel_registerName("setAdditionalCompilerArguments:"));
+        if(os.majorVersion==10&&os.minorVersion==15&&compilerArguments&&!originalSetCompilerArguments)
+            originalSetCompilerArguments=method_setImplementation(compilerArguments,(IMP)setCompilerArgumentsWithoutAppleCL);
+        if(os.majorVersion==10&&os.minorVersion==15)installCatalinaYCbCr422Rev();
         // Catalina stores this descriptor flag and copies it into the queue;
         // the donor PVG implementation has no uses of the flag. Preserve its
         // observable state on Mojave rather than discarding the setter.
@@ -584,6 +1041,11 @@ __attribute__((constructor)) static void enablePVGProfile(void) {
         class_addMethod(objc_getClass("MTLIOAccelDevice"),sel_registerName("newGLDrawable"),(IMP)PVGNewGLDrawable,"@@:");
         BOOL openGLQueue=class_addMethod(queueDescriptor,sel_registerName("setIsOpenGLQueue:"),(IMP)setOpenGLQueue,"v@:c");
         if(openGLQueue)class_addMethod(queueDescriptor,sel_registerName("isOpenGLQueue"),(IMP)isOpenGLQueue,"c@:");
+        Class computeDescriptor=objc_getClass("MTLComputePipelineDescriptorInternal");
+        if(computeDescriptor&&class_addMethod(computeDescriptor,sel_registerName("setOpenCLModeEnabled:"),(IMP)setOpenCLMode,"v@:c"))
+            class_addMethod(computeDescriptor,sel_registerName("openCLModeEnabled"),(IMP)openCLMode,"c@:");
+        Class computeReflection=objc_getClass("MTLComputePipelineReflectionInternal");
+        if(computeReflection)class_addMethod(computeReflection,sel_registerName("pluginReturnData"),(IMP)noComputePluginData,"@@:");
         Class descriptor = objc_getClass("MTLRenderPipelineDescriptorInternal");
         // Research only: Catalina's PVG pipeline serializer does not transmit
         // the native OpenGL-mode bit (private flags bit7). Lowering is handled

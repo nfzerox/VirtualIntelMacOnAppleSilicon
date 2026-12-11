@@ -7,5 +7,5 @@ xcrun clang -fobjc-arc -fmodules -Wall -Werror -Wno-unused-function -Wno-depreca
     probes/camera-routing-tests.m VirtualIntelMac/VIMCameraCapture.m \
     vendor/qemu/hw/usb/vim-camera-stream.c \
     -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo \
-    -framework IOKit -o "$out"
+    -framework IOKit -framework Accelerate -framework ImageIO -framework CoreGraphics -o "$out"
 "$out"

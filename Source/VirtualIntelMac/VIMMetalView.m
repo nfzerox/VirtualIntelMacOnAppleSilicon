@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <math.h>
+#include <dlfcn.h>
 @import ApplicationServices;
 
 // Both presentation and GPU completion resolve on the main queue. Neither
@@ -89,8 +90,8 @@
 @property(nonatomic) BOOL ownsResponderFocus;
 @property id keyMonitor;
 @property id focusObserver;
-@property CFMachPortRef eventTap;
-@property CFRunLoopSourceRef eventTapSource;
+@property BOOL pausesSystemShortcuts;
+@property BOOL releaseArmed,releaseSpoiled;
 @property CGFloat wheelRemainderX;
 @property CGFloat wheelRemainderY;
 @property NSMutableDictionary<id, NSNumber *> *trackpadTouchIDs;
@@ -100,6 +101,8 @@
 @property(nonatomic, copy, readwrite) NSString *activeColorSpaceName;
 @property id<MTLRenderPipelineState> hdrCopyPipeline;
 - (void)routeCapturedKey:(NSEvent *)event;
+- (BOOL)releaseKeysTapped:(NSEvent *)event;
+- (BOOL)recaptureOnReleaseTap:(NSEvent *)event;
 - (void)cancelPendingSurface;
 - (void)drainPendingSurface;
 @end
@@ -116,12 +119,36 @@ typedef struct {
     double cpuCompletionSeconds;
 } VIMPresentationTiming;
 
-static CGEventRef VIMCapturedKey(CGEventTapProxy proxy,CGEventType type,CGEventRef event,void *context) {
-    VIMMetalView *view=(__bridge VIMMetalView *)context;
-    if(type==kCGEventTapDisabledByTimeout||type==kCGEventTapDisabledByUserInput){if(view.inputCaptured)CGEventTapEnable(view.eventTap,true);return event;}
-    if(!view.inputCaptured||!view.window.isKeyWindow||view.window.firstResponder!=view)return event;
-    [view routeCapturedKey:[NSEvent eventWithCGEvent:event]];
-    return NULL;
+// While the guest has the keyboard, pausing the window server's system
+// shortcuts makes ⌘Space, ⌘Tab, ⇧⌘3 and ⌥⌘⎋ arrive as ordinary key events,
+// with no permission. VM and remote desktop apps use the same private call.
+// The pause covers the whole login session, so it is held only while input
+// is captured, counted across windows; macOS lifts it if the app quits or
+// crashes. Without the call, ordinary typing still works and system
+// shortcuts stay with the host.
+typedef int32_t (*VIMHotKeyConnection)(void);
+typedef int32_t (*VIMSetHotKeyMode)(int32_t connection,int32_t mode);
+static VIMSetHotKeyMode VIMHotKeyModeSetter(int32_t *connection) {
+    static VIMSetHotKeyMode setter;static int32_t cid;static dispatch_once_t once;
+    dispatch_once(&once,^{
+        void *skyLight=dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",RTLD_LAZY);
+        VIMHotKeyConnection main=skyLight?(VIMHotKeyConnection)dlsym(skyLight,"SLSMainConnectionID"):NULL;
+        VIMSetHotKeyMode set=skyLight?(VIMSetHotKeyMode)dlsym(skyLight,"SLSSetGlobalHotKeyOperatingMode"):NULL;
+        if(!main||!set){   // the older CoreGraphics names
+            main=(VIMHotKeyConnection)dlsym(RTLD_DEFAULT,"CGSMainConnectionID");
+            set=(VIMSetHotKeyMode)dlsym(RTLD_DEFAULT,"CGSSetGlobalHotKeyOperatingMode");
+        }
+        if(main&&set){cid=main();if(cid)setter=set;}
+    });
+    if(connection)*connection=cid;
+    return setter;
+}
+static BOOL VIMSetSystemShortcutsPaused(BOOL paused) {
+    static NSInteger holders;int32_t connection;VIMSetHotKeyMode set=VIMHotKeyModeSetter(&connection);
+    if(!set)return NO;
+    if(paused){if(holders++==0&&set(connection,1)!=0){holders=0;return NO;}}   // 1: all system shortcuts off
+    else if(holders>0&&--holders==0)set(connection,0);                         // 0: back on
+    return YES;
 }
 static NSArray<NSArray *> *VIMModifierGroups(void) {
     static NSArray *groups;static dispatch_once_t once;
@@ -381,7 +408,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         [self refreshColorSpace];
         __weak VIMMetalView *weakSelf=self;
         self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event){
-            VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}return event;
+            VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}
+            return [view recaptureOnReleaseTap:event]?nil:event;
         }];
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note){if(note.object==weakSelf.window)[weakSelf releaseInputCapture];}];
     }
@@ -452,41 +480,47 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self cancelPendingSurface];
     if(self.keyMonitor)[NSEvent removeMonitor:self.keyMonitor];
     if(self.focusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];
-    if(_eventTapSource){CFRunLoopRemoveSource(CFRunLoopGetMain(),_eventTapSource,kCFRunLoopCommonModes);CFRelease(_eventTapSource);}
-    if(_eventTap){CFMachPortInvalidate(_eventTap);CFRelease(_eventTap);}
+    if(_pausesSystemShortcuts)VIMSetSystemShortcutsPaused(NO);
 }
 - (void)captureInput {
     self.inputCaptured=YES;
-    if(!self.eventTap) {
-        CGEventMask mask=CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp)|CGEventMaskBit(kCGEventFlagsChanged);
-        self.eventTap=CGEventTapCreate(kCGSessionEventTap,kCGHeadInsertEventTap,kCGEventTapOptionDefault,mask,VIMCapturedKey,(__bridge void *)self);
-        if(self.eventTap){self.eventTapSource=CFMachPortCreateRunLoopSource(NULL,self.eventTap,0);CFRunLoopAddSource(CFRunLoopGetMain(),self.eventTapSource,kCFRunLoopCommonModes);}
-        else {
-            // Stock macOS requires user-approved Accessibility access to route
-            // system-reserved shortcuts such as Cmd-Tab and Cmd-Space. Ask only
-            // once; without it ordinary typing still works, and the tap is
-            // created automatically on a later capture once access is granted.
-            NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-            if(![defaults boolForKey:@"VIMAccessibilityPrompted"]) {
-                [defaults setBool:YES forKey:@"VIMAccessibilityPrompted"];
-                AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES});
-            }
-        }
-    }
-    if(self.eventTap)CGEventTapEnable(self.eventTap,true);
+    if(!self.pausesSystemShortcuts&&VIMSetSystemShortcutsPaused(YES))self.pausesSystemShortcuts=YES;
     [self refreshNativeCursor];
 }
 - (void)releaseInputCapture {
-    self.inputCaptured=NO;[self releasePressedKeys];
+    self.inputCaptured=NO;self.releaseArmed=NO;[self releasePressedKeys];
     self.wheelRemainderX=0;self.wheelRemainderY=0;
-    if(self.eventTap)CGEventTapEnable(self.eventTap,false);
+    if(self.pausesSystemShortcuts){VIMSetSystemShortcutsPaused(NO);self.pausesSystemShortcuts=NO;}
     [self refreshNativeCursor];
 }
-- (void)routeCapturedKey:(NSEvent *)event {
+// The release keys act on a tap: pressed together and let go with no other
+// key in between. So shortcuts that include them, such as ⌥⌘⎋ and ⌥⌘Space,
+// still go to the guest, which sees the modifiers meanwhile. Returns YES when
+// `event` completes a tap.
+- (BOOL)releaseKeysTapped:(NSEvent *)event {
     NSEventModifierFlags release=NSEventModifierFlagOption|(self.releaseWithControlOption?NSEventModifierFlagControl:NSEventModifierFlagCommand);
-    if((event.modifierFlags&release)==release) {
+    NSEventModifierFlags held=event.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagOption|NSEventModifierFlagControl|NSEventModifierFlagShift);
+    if(event.type==NSEventTypeKeyDown&&self.releaseArmed)self.releaseSpoiled=YES;
+    if(event.type!=NSEventTypeFlagsChanged)return NO;
+    if(held==release){if(!self.releaseArmed){self.releaseArmed=YES;self.releaseSpoiled=NO;}return NO;}
+    if(!self.releaseArmed)return NO;
+    if(held&~release)self.releaseSpoiled=YES;
+    if((held&release)==release)return NO;
+    self.releaseArmed=NO;
+    return !self.releaseSpoiled;
+}
+// The release keys toggle: once released, a tap captures again, unless
+// something else in the window (a text field) has keyboard focus.
+- (BOOL)recaptureOnReleaseTap:(NSEvent *)event {
+    NSResponder *focus=self.window.firstResponder;
+    if(self.inputCaptured||!self.window.isKeyWindow||(focus&&focus!=self&&focus!=self.window))return NO;
+    if(![self releaseKeysTapped:event])return NO;
+    [self.window makeFirstResponder:self];[self captureInput];return YES;
+}
+- (void)routeCapturedKey:(NSEvent *)event {
+    if([self releaseKeysTapped:event]) {
         [self releaseInputCapture];
-        // Releasing only the tap leaves AppKit's first responder forwarding
+        // Releasing capture alone leaves AppKit's first responder forwarding
         // Command equivalents (and later key-ups) straight back to the guest.
         if(self.window.firstResponder==self)[self.window makeFirstResponder:nil];
         return;

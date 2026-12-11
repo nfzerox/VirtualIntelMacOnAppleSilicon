@@ -19,3 +19,4 @@
 /Library/Extensions/PVGOpenGLProbe.kext
 /System/Library/Extensions/AppleMetalOpenGLRenderer.bundle
 /System/Library/Extensions/AppleMetalGLRenderer.bundle
+/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/3902/Libraries/lib/clang/902.14/lib/darwin/libopencl_rt_osx_air2.2.a

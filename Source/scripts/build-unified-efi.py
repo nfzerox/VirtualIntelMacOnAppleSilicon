@@ -44,6 +44,23 @@ def early_xhci_config(data):
     return plistlib.dumps(config, sort_keys=False)
 
 
+# Profiles whose About This Mac shows "Unknown" processor for our vCPU.
+CORE_I7_PROFILES = ('mojave',)
+
+
+def core_i7_config(data):
+    config = plistlib.loads(data)
+    # Our vCPU is a Penryn (family 6 model 23) with the machine's CPU count
+    # as cores. OpenCore's auto-detected SMBIOS type is a Core 2 code, which
+    # AppleSystemInfo names only for one or two cores, so About This Mac read
+    # "1.2 GHz Unknown". Mojave's table names the Core i7 code (0x0701) for
+    # 1-4, 6 and 8 cores, the widest coverage of any code (Penryn Xeon 0x0402
+    # stops at four); Catalina already shows Core i7. Metadata only: no
+    # CPUID or topology change.
+    config['PlatformInfo']['Generic']['ProcessorType'] = 0x0701
+    return plistlib.dumps(config, sort_keys=False)
+
+
 def lion_namecache_config(data):
     config = plistlib.loads(data)
     # Lion 11G63 / xnu-1699.32.7 publishes nchashmask from hashinit before
@@ -159,6 +176,8 @@ def build(firmware, selector, output):
     for guest in EARLY_XHCI_PROFILES:
         profiles[guest]['config.plist'] = early_xhci_config(profiles[guest]['config.plist'])
     profiles['lion']['config.plist'] = lion_namecache_config(profiles['lion']['config.plist'])
+    for guest in CORE_I7_PROFILES:
+        profiles[guest]['config.plist'] = core_i7_config(profiles[guest]['config.plist'])
     # Ensure every OS profile loads VIMBootPolicy.efi so custom boot arguments
     # work uniformly across Tiger through Tahoe (pre-Metal profiles have no
     # boot-policy fw_cfg item and only apply user-supplied boot-args).

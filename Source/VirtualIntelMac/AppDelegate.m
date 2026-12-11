@@ -66,6 +66,7 @@
 @property (strong) NSTimer *quitTimer;
 @property (strong) NSButton *updatesCheckbox;
 @property (strong) NSButton *hideMenuBarInFullScreenCheckbox;
+@property NSTimeInterval activatedAt;
 @property (strong) NSTextField *updateResult;
 @property BOOL quitConfirmationPending;
 @property BOOL quitApproved;
@@ -125,7 +126,7 @@
         [usb prepareWithCompletion:^(NSError *error){[usb stop];record(@"USB",error);}];
         [network startMode:@"host" bridge:@"" completion:^(NSError *error){[network stop];record(@"Network",error);}];
     }
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"VIMAutomaticUpdateChecks": @YES}];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"VIMAutomaticUpdateChecks": @YES, @"VIMDockClickShowsLibrary": @YES}];
     NSError *layoutError=nil;
     if(![VIMLibraryLocation prepareLayout:&layoutError]&&layoutError.code!=EBUSY)
         dispatch_async(dispatch_get_main_queue(),^{VIMPresentError(layoutError,self.window);});
@@ -353,13 +354,28 @@
     }
     [self.libraryController reloadLibrary];
 }
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    self.activatedAt=NSProcessInfo.processInfo.systemUptime;
+}
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
-    if (!visible) {
-        for (NSWindow *window in sender.windows)
-            if (window.isMiniaturized) return YES;
-        [self.libraryController showLibrary];
+    // With "Click the Dock icon to show Library" off (Settings > Advanced), a
+    // Dock click never opens the library while a window is open, and brings
+    // back a minimized window before opening it.
+    if(![NSUserDefaults.standardUserDefaults boolForKey:@"VIMDockClickShowsLibrary"]){
+        if (!visible) {
+            for (NSWindow *window in sender.windows)
+                if (window.isMiniaturized) return YES;
+            [self.libraryController showLibrary];
+        }
+        return YES;
     }
-    return YES;
+    // A Dock click that only brings the app forward keeps the user's existing
+    // windows; a click while already frontmost (or with no window) opens the
+    // library. The reopen event can arrive just before or just after
+    // activation; either way the app was in the background when clicked.
+    BOOL background=!NSApp.isActive||NSProcessInfo.processInfo.systemUptime-self.activatedAt<0.5;
+    if(!visible||!background)[self.libraryController showLibrary];
+    return NO;
 }
 - (void)chooseLibraryFolder:(id)sender {
     [VIMLibraryLocation chooseFromWindow:self.settingsWindow?:self.window completion:^(BOOL changed) {
@@ -548,13 +564,11 @@
         NSButton *hideMenuBar=[NSButton checkboxWithTitle:VIMLocalized(@"app.hide-menu-bar-in-full-screen", @"Hide macOS menu bar in Full Screen") target:self action:@selector(changeHideMenuBarInFullScreen:)];
         self.hideMenuBarInFullScreenCheckbox=hideMenuBar;
         hideMenuBar.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMHideMenuBarInFullScreen"]?NSControlStateValueOn:NSControlStateValueOff;
+        NSButton *dockClick=[NSButton checkboxWithTitle:VIMLocalized(@"app.dock-click-shows-library", @"Click the Dock icon to show Library") target:self action:@selector(changeDockClickShowsLibrary:)];
+        dockClick.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMDockClickShowsLibrary"]?NSControlStateValueOn:NSControlStateValueOff;
         NSButton *guestInstaller=[NSButton checkboxWithTitle:VIMLocalized(@"appdelegate.use-slower-guest-side-installation-for-troubleshooting", @"Use slower guest-side installation for troubleshooting") target:self action:@selector(changeGuestInstaller:)];
         guestInstaller.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMUseGuestInstaller"]?NSControlStateValueOn:NSControlStateValueOff;
-        NSButton *testPattern=[NSButton checkboxWithTitle:VIMLocalized(@"appdelegate.show-camera-test-pattern", @"Show the camera Test Pattern mode") target:self action:@selector(changeCameraTestPattern:)];
-        testPattern.state=[NSUserDefaults.standardUserDefaults boolForKey:@"VIMShowCameraTestPattern"]?NSControlStateValueOn:NSControlStateValueOff;
-        NSButton *resetOnboarding=[NSButton buttonWithTitle:VIMLocalized(@"appdelegate.reset-onboarding-values", @"Reset Onboarding Values") target:self action:@selector(resetOnboarding:)];
-        [resetOnboarding bind:NSEnabledBinding toObject:NSUserDefaultsController.sharedUserDefaultsController withKeyPath:@"values.VIMAutosenseOnboardingSeen" options:nil];
-        NSStackView *options=[NSStackView stackViewWithViews:@[keep,hideMenuBar,guestInstaller,testPattern,resetOnboarding]];options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=16;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
+        NSStackView *options=[NSStackView stackViewWithViews:@[keep,hideMenuBar,dockClick,guestInstaller]];options.orientation=NSUserInterfaceLayoutOrientationVertical;options.alignment=NSLayoutAttributeLeading;options.spacing=16;options.translatesAutoresizingMaskIntoConstraints=NO;[advanced.view addSubview:options];
         [NSLayoutConstraint activateConstraints:@[[options.leadingAnchor constraintEqualToAnchor:advanced.view.leadingAnchor constant:32],[options.trailingAnchor constraintEqualToAnchor:advanced.view.trailingAnchor constant:-32],[options.topAnchor constraintEqualToAnchor:advanced.view.topAnchor constant:28],[options.bottomAnchor constraintEqualToAnchor:advanced.view.bottomAnchor constant:-24],[advanced.view.widthAnchor constraintEqualToConstant:640]]];
         NSTabViewItem *advancedItem=[NSTabViewItem tabViewItemWithViewController:advanced];advancedItem.label=VIMLocalized(@"app.advanced", @"Advanced");advancedItem.image=[NSImage imageWithSystemSymbolName:@"gearshape.2" accessibilityDescription:VIMLocalized(@"app.advanced", @"Advanced")];[tabs addTabViewItem:advancedItem];
         self.settingsWindow.contentViewController=tabs;
@@ -576,15 +590,11 @@
     [VIMSession fullScreenMenuBarPreferenceChanged];
     [NSNotificationCenter.defaultCenter postNotificationName:@"VIMLibraryChanged" object:nil];
 }
+- (void)changeDockClickShowsLibrary:(NSButton *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMDockClickShowsLibrary"];
+}
 - (void)changeGuestInstaller:(NSButton *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMUseGuestInstaller"];
-}
-- (void)changeCameraTestPattern:(NSButton *)sender {
-    [NSUserDefaults.standardUserDefaults setBool:sender.state==NSControlStateValueOn forKey:@"VIMShowCameraTestPattern"];
-    [NSNotificationCenter.defaultCenter postNotificationName:@"VIMCameraTestPatternChanged" object:nil];
-}
-- (void)resetOnboarding:(id)sender {
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMAutosenseOnboardingSeen"];
 }
 - (void)exportDiagnostics:(id)sender {[VIMDiagnostics exportFromWindow:self.settingsWindow];}
 - (void)showAbout:(id)sender {

@@ -43,6 +43,10 @@ NS_INLINE NSString *VIMCameraDeviceSuffix(NSString *guest) {return VIMIsPreLionG
 
 NS_INLINE unsigned VIMCameraFrameRate(NSString *guest) {return VIMIsPreLionGuest(guest)?10:30;}
 
+/// Lion and later get the standard UVC camera, which also offers Motion-JPEG
+/// 16:9 frames. The pre-Lion iSight personality stays uncompressed 4:3.
+NS_INLINE BOOL VIMCameraOffersMJPEG(NSString *guest) {return !VIMIsPreLionGuest(guest);}
+
 /// macOS 13 and later: no Intel 8254x Ethernet driver; VirtIO networking.
 NS_INLINE BOOL VIMUsesVirtIONetwork(NSString *guest) {
     return VIMIsPostBigSurGuest(guest)&&![guest isEqual:@"monterey"];
@@ -63,12 +67,13 @@ NS_INLINE NSString *VIMNetworkDeviceModel(NSString *guest,NSDictionary *configur
 /// Catalina/Big Sur/Monterey VMs to load every framework privately (5-10x slower).
 /// On Haswell, macOS 10.15-12 dyld automatically falls back to x86_64 if x86_64h
 /// is absent. QEMU's noTSX alias defaults to stepping 1, which XNU rejects as pre-C0.
-/// Mavericks through Mojave know Haswell, but ship with Penryn (no AVX/AVX2/
-/// FMA/BMI) until the wider CPU is qualified on them: opt in with
-/// `defaults write com.mac.virtualintelmac VIMEnableHaswellForOlderGuests -bool YES`.
+/// Mountain Lion through Mojave know Haswell and get it too (AVX/AVX2/FMA/BMI) as
+/// of 2.3.2; 10.8.4 was the first release to ship on a Haswell Mac. Opt back out to Penryn with
+/// `defaults write com.mac.virtualintelmac VIMEnableHaswellForOlderGuests -bool NO`.
 NS_INLINE BOOL VIMOlderGuestUsesHaswell(NSString *guest) {
-    return [@[@"mavericks",@"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"] containsObject:guest?:@""]&&
-        [NSUserDefaults.standardUserDefaults boolForKey:@"VIMEnableHaswellForOlderGuests"];
+    if(![@[@"mountainlion",@"mavericks",@"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"] containsObject:guest?:@""])return NO;
+    id enabled=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMEnableHaswellForOlderGuests"];
+    return enabled?[enabled boolValue]:YES;
 }
 NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
     BOOL modern=[@[@"catalina",@"bigsur",@"monterey",@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];

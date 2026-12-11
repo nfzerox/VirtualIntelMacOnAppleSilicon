@@ -5,11 +5,16 @@
 // copies when this is zero. Preserve the caller's actual descriptor, as the
 // older-guest adapter already does. This does not change storage or wire data.
 // Resolve the ivar from runtime metadata, never an OS-build-specific offset.
+// MTLTextureUsageUnknown (0) permits every use. Core Animation creates a
+// drawable that is not framebufferOnly with it, and Core Image's render
+// destination then refuses the texture unless ShaderWrite is set (Photo
+// Booth's preview stayed black on Sonoma), so report Unknown as the full set.
 static ptrdiff_t pvgBigSurUsageOffset=-1;
 static IMP pvgBigSurDeviceInit,pvgBigSurBufferInit,pvgBigSurTiledInit,pvgBigSurSurfaceInit;
 static void pvgBigSurRestoreUsage(id texture,MTLTextureDescriptor *descriptor) {
     if(texture&&descriptor&&pvgBigSurUsageOffset>=0)
-        *(NSUInteger *)((uint8_t *)(__bridge void *)texture+pvgBigSurUsageOffset)=descriptor.usage;
+        *(NSUInteger *)((uint8_t *)(__bridge void *)texture+pvgBigSurUsageOffset)=descriptor.usage?:
+            (MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView);
 }
 static id pvgBigSurInitDevice(id self,SEL selector,id device,MTLTextureDescriptor *descriptor) {
     id texture=((id(*)(id,SEL,id,id))pvgBigSurDeviceInit)(self,selector,device,descriptor);

@@ -160,6 +160,11 @@ typedef struct {
         u32 leaf, sub, r[4];
     } cpuid_seen[8];
     u64 cpuid_stamp, cpuid_cr4, cpuid_xcr0;
+    // Directory entries this vCPU cleared in its own address space from a 32-bit kernel, kept for it as a TLB keeps them
+    // until its next CR0, CR3 or CR4 write or INVLPG: see pt_retain_begin. pt_old is the slot's value before the store being applied.
+    u64 pt_old, retain_cr3, retain_slot[4], retain_val[4];
+    bool pt_old_valid;
+    u32 retain_n;
 } MonCpu;
 _Static_assert(sizeof(MonCpu) <= CTX_SLOT / 2, "the rest of the slot is the stack");
 _Static_assert(sizeof(EngineCtx) <= CTX_SLOT, "EngineCtx outgrew its slot");
@@ -497,6 +502,7 @@ typedef struct {
     bool user, write, nx; // effective permissions
     bool dirty;
     bool all_tracked; // true iff every guest PT frame traversed already had PI_PT set
+    u8 retained; // levels whose entry came from this vCPU's retained entries, not from memory
 } Walk;
 
 static inline bool canonical(u64 va) { return (u64)((i64)(va << 16) >> 16) == va; }
@@ -528,6 +534,15 @@ static Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
             w.all_tracked = false;
         u64 *ep = (u64 *)RAM(table + ((va >> (12 + 9 * level)) & 0x1ff) * 8);
         u64 e = *ep;
+        if (!(e & X_P) && me->retain_n && (cr3 & X_ADDR) == me->retain_cr3) {
+            u64 slot = table + ((va >> (12 + 9 * level)) & 0x1ff) * 8;
+            for (u32 k = 0; k < me->retain_n; k++)
+                if (me->retain_slot[k] == slot) {
+                    e = me->retain_val[k];
+                    w.retained |= 1u << level;
+                    break;
+                }
+        }
         w.chain[level] = ep;
         w.read[level] = e;
         if (!(e & X_P))
@@ -554,6 +569,8 @@ static Walk x86_walk(u64 cr3, u64 va, u32 access, bool set_ad) {
                 return w; // SMEP
             if (set_ad) {
                 for (int l = 3; l >= level; l--) {
+                    if (w.retained & (1u << l))
+                        continue; // memory no longer holds it: a TLB sets no bits in a table it only remembers
                     u64 want = w.read[l] | X_A | (l == level && (access & 2) ? X_D : 0);
                     if (want != w.read[l]) {
                         if (!__atomic_compare_exchange_n(w.chain[l], &w.read[l], want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
@@ -2671,9 +2688,68 @@ static inline bool pt_flood_decision(ShadowDesc *d, bool nobody_home) {
     return true;
 }
 
+// Mac OS X 10.4's pmap_clear_4GB_pagezero clears the four directory entries through which a 64-bit process's tables map
+// the kernel, while it still runs on those tables, and only then loads the kernel's CR3. A real CPU carries on from its
+// TLB until that CR3 write; this shadow follows every table store at once, so the kernel lost its own stack and the
+// fault that followed ended in a triple fault. So when a vCPU in a 32-bit kernel (compatibility mode, CPL 0) clears a
+// present page-directory-pointer entry (1 GB) of the address space it is in, it keeps that entry, for its own walks and
+// in its own view, until its next CR0, CR3 or CR4 write, its next INVLPG or INVPCID, or until the slot is written
+// again. Other address spaces drop it at once. Only that level: Leopard's 32-bit kernel clears page-directory entries
+// whenever it frees a page table and flushes them with INVLPG or on another vCPU, and keeping those let processes read
+// freed tables (mktemp, syslogd and automount died with SIGBUS in dyld on the first RC5 boot of Leopard 3).
+static void pt_retain_forget(u64 gpa_slot) {
+    for (u32 k = 0; k < me->retain_n; k++)
+        if (me->retain_slot[k] == gpa_slot) {
+            me->retain_n--;
+            me->retain_slot[k] = me->retain_slot[me->retain_n];
+            me->retain_val[k] = me->retain_val[me->retain_n];
+            return;
+        }
+}
+static bool pt_retain_begin(u64 gpa_slot) {
+    bool known = me->pt_old_valid;
+    u64 old = me->pt_old;
+    me->pt_old_valid = false;
+    if (me->retain_n)
+        pt_retain_forget(gpa_slot);
+    if (!known || !c->hybrid || !c->compat || c->cpl != 0 || !(old & X_P) || (old & X_PS) || !is_ram(gpa_slot))
+        return false;
+    if (__atomic_load_n((u64 *)RAM(gpa_slot), __ATOMIC_RELAXED) & X_P)
+        return false;
+    u64 root = c->cr3 & X_ADDR;
+    if (me->retain_n == 4 || (me->retain_n && me->retain_cr3 != root))
+        return false;
+    u32 fr = (u32)(gpa_slot >> 12), i = (u32)((gpa_slot & 0xfff) >> 3);
+    bool mine = false;
+    for (u32 it = mirror_head[fr]; it && !mine; it = desc[it - 1].next_mirror)
+        mine = desc[it - 1].view == c->view && desc[it - 1].level == 2 && (pool_page(it - 1)[i] & 1);
+    if (!mine)
+        return false;
+    me->retain_cr3 = root;
+    me->retain_slot[me->retain_n] = gpa_slot;
+    me->retain_val[me->retain_n++] = old;
+    return true;
+}
+static void pt_slot_changed(u64 gpa_slot);
+// The CR0, CR3 or CR4 write, or the INVLPG, that ends what a TLB would have kept.
+static void pt_retain_release(void) {
+    if (!me->retain_n)
+        return;
+    u64 slots[4];
+    u32 n = me->retain_n;
+    for (u32 k = 0; k < n; k++)
+        slots[k] = me->retain_slot[k];
+    me->retain_n = 0;
+    mon_lock();
+    for (u32 k = 0; k < n; k++)
+        pt_slot_changed(slots[k]);
+    mon_unlock();
+}
+
 static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
     if (!same64)
         __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
+    bool retain = (me->pt_old_valid || me->retain_n) && pt_retain_begin(gpa_slot);
     u32 fr = (u32)(gpa_slot >> 12), i = (u32)((gpa_slot & 0xfff) >> 3);
     bool prev_tlbi_va = me->batch_tlbi_va;
     bool prev_inv = me->batch_inv;
@@ -2684,6 +2760,8 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
         ShadowDesc *d = &desc[it - 1];
         u64 *t = pool_page(it - 1);
         next = d->next_mirror;
+        if (retain && d->view == c->view)
+            continue;
         if (d->level == 0 && t[i] && exec_same64 && (t[i] & PTE_X_MARK) && c->hybrid) {
             u64 v = t[i];
             t[i] = PTE_X_MARK;
@@ -3424,7 +3502,7 @@ static void handle_data_abort(bool lower) {
         // needed if a PTE actually changed since the unlocked walk.
         bool stale = false;
         for (int l = 3; l >= w.leaf_level; l--) {
-            if (__atomic_load_n(w.chain[l], __ATOMIC_RELAXED) != w.read[l]) {
+            if (!(w.retained & (1u << l)) && __atomic_load_n(w.chain[l], __ATOMIC_RELAXED) != w.read[l]) {
                 stale = true;
                 break;
             }
@@ -3507,6 +3585,8 @@ static void handle_data_abort(bool lower) {
                     mon_unlock();
                     return;
                 }
+                me->pt_old = old;
+                me->pt_old_valid = true;
                 bool same64 = c->pte_same64 && (old == val);
                 u64 exec_mask = c->hybrid ? (X_P | X_US | X_NX | X_ADDR) : (X_P | X_US | X_NX | X_A | X_ADDR);
                 bool exec_same64 = !same64 && ((old ^ val) & exec_mask) == 0 && (val & X_P) && !(val & X_NX);
@@ -3566,6 +3646,8 @@ static void handle_data_abort(bool lower) {
                         u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
                         exec_same = (full & X_P) && !(full & X_NX);
                     }
+                    me->pt_old = old;
+                    me->pt_old_valid = wide_atomic;
                     pt_slot_changed_impl(w.gpa & ~7ULL, false, exec_same);
                 }
             }
@@ -3612,6 +3694,8 @@ static void handle_data_abort(bool lower) {
                         u64 full = __atomic_load_n((u64 *)RAM(w.gpa), __ATOMIC_RELAXED);
                         exec_same = (full & X_P) && !(full & X_NX);
                     }
+                    me->pt_old = old;
+                    me->pt_old_valid = wide;
                     pt_slot_changed_impl(w.gpa & ~7ULL, false, exec_same);
                 }
             }
@@ -3657,7 +3741,7 @@ static void handle_data_abort(bool lower) {
         // for a second full x86_walk() + shadow_slot() under mon_lock.
         bool changed = false;
         for (int l = 3; l >= w.leaf_level; l--) {
-            if (__atomic_load_n(w.chain[l], __ATOMIC_ACQUIRE) != w.read[l]) {
+            if (!(w.retained & (1u << l)) && __atomic_load_n(w.chain[l], __ATOMIC_ACQUIRE) != w.read[l]) {
                 changed = true;
                 break;
             }
@@ -5096,6 +5180,7 @@ static void do_mov_cr_write(void) {
         case 0: {
             if ((v & 0x80000001ULL) != 0x80000001ULL)
                 stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 10, v, 0); // paging or protection off
+            pt_retain_release();
             u64 old = c->cr0;
             c->cr0 = v;
             fp_trap_sync();
@@ -5111,6 +5196,7 @@ static void do_mov_cr_write(void) {
             break;
         case 3: {
             c->stat_cr3++;
+            pt_retain_release();
             u64 next = next_rip_lit();
             note_event('C', next, v, 0);
             c->cr3 = v & ~(1ULL << 63);
@@ -5123,6 +5209,7 @@ static void do_mov_cr_write(void) {
         case 4:
             if (v & ~CR4_OK)
                 stop(STOP_UNSUPPORTED, rip_here(c->elr - 4), 11, v, 0);
+            pt_retain_release();
             c->cr4 = v;
             break;
         case 8:
@@ -6185,8 +6272,10 @@ void mon_sync(void) {
                 break;
             case SVC_INVLPG:
             case SVC_INVPCID:
+                pt_retain_release(); // ends what pt_retain_begin kept, as it would end a TLB entry
+                break; // otherwise the shadow is always in step: see the CR3 note
             case SVC_WBINVD:
-                break; // the shadow is always in step: see the CR3 note
+                break;
             case SVC_CLTS:
                 if (c->clts_on_host)
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CLTS, 0, 0);

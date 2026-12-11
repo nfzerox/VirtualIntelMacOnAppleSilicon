@@ -1,4 +1,6 @@
 #import "VIMCameraCapture.h"
+#import <Accelerate/Accelerate.h>
+#import <ImageIO/ImageIO.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -15,21 +17,21 @@ static void VIMCameraYUY2Sample(uint8_t r,uint8_t g,uint8_t b,uint8_t *y,uint8_t
     *u=VIMCameraByte(((-38*r-74*g+112*b+128)/256)+128);
     *v=VIMCameraByte(((112*r-94*g-18*b+128)/256)+128);
 }
-// The guest picture is 4:3: VIM_CAMERA_HEIGHT rows, each shown twice. Scale
-// a centered 4:3 crop of the host image, so 16:9 cameras keep their shape.
+// The guest picture is 4:3, 640x480. Scale a centered 4:3 crop of the host
+// image, so 16:9 cameras keep their shape.
 NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger height,NSInteger bytesPerRow) {
     if(!pixels||width<1||height<1||bytesPerRow<width*4)return nil;
-    const NSInteger pictureWidth=VIM_CAMERA_WIDTH,pictureHeight=2*VIM_CAMERA_HEIGHT;
+    const NSInteger pictureWidth=VIM_CAMERA_WIDTH,pictureHeight=VIM_CAMERA_SOURCE_HEIGHT;
     NSInteger cropWidth=width,cropHeight=height;
     if(width*pictureHeight>height*pictureWidth)cropWidth=height*pictureWidth/pictureHeight;
     else cropHeight=width*pictureHeight/pictureWidth;
     if(cropWidth<1)cropWidth=1;
     if(cropHeight<1)cropHeight=1;
     const NSInteger left=(width-cropWidth)/2,top=(height-cropHeight)/2;
-    NSMutableData *frame=[NSMutableData dataWithLength:VIM_CAMERA_FRAME_BYTES];
+    NSMutableData *frame=[NSMutableData dataWithLength:VIM_CAMERA_SOURCE_BYTES];
     uint8_t *out=frame.mutableBytes;
-    for(NSInteger y=0;y<VIM_CAMERA_HEIGHT;y++) {
-        NSInteger sourceY=top+(2*y+1)*cropHeight/pictureHeight;
+    for(NSInteger y=0;y<VIM_CAMERA_SOURCE_HEIGHT;y++) {
+        NSInteger sourceY=top+(2*y+1)*cropHeight/(2*pictureHeight);
         const uint8_t *row=pixels+sourceY*bytesPerRow;
         for(NSInteger x=0;x<VIM_CAMERA_WIDTH;x+=2) {
             NSInteger sourceX0=left+x*cropWidth/VIM_CAMERA_WIDTH,sourceX1=left+(x+1)*cropWidth/VIM_CAMERA_WIDTH;
@@ -39,6 +41,65 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
             VIMCameraYUY2Sample(p1[2],p1[1],p1[0],&y1,&u,&v);
             out[0]=y0;out[1]=u;out[2]=y1;out[3]=v;out+=4;
         }
+    }
+    return frame;
+}
+
+// A Motion-JPEG frame for frame index 1 (1280x720) or 2 (1920x1080): a
+// centered crop of the host image at the frame's aspect ratio, scaled to it.
+// Lower the quality until it fits the device's buffer; nil if it never does.
+NSData *VIMCameraJPEGFromBGRA(const uint8_t *pixels,NSInteger width,NSInteger height,NSInteger bytesPerRow,unsigned frameIndex) {
+    if(!pixels||width<1||height<1||bytesPerRow<width*4||frameIndex<1||frameIndex>VIM_CAMERA_MJPEG_MAX_FRAMES)return nil;
+    unsigned pictureWidth,pictureHeight;
+    vim_camera_mjpeg_size(frameIndex,&pictureWidth,&pictureHeight);
+    NSInteger cropWidth=width,cropHeight=height;
+    if(width*(NSInteger)pictureHeight>height*(NSInteger)pictureWidth)cropWidth=height*pictureWidth/pictureHeight;
+    else cropHeight=width*pictureHeight/pictureWidth;
+    if(cropWidth<1)cropWidth=1;
+    if(cropHeight<1)cropHeight=1;
+    const NSInteger left=(width-cropWidth)/2,top=(height-cropHeight)/2;
+    NSMutableData *scaled=[NSMutableData dataWithLength:(NSUInteger)pictureWidth*pictureHeight*4];
+    vImage_Buffer source={(void *)(pixels+top*bytesPerRow+left*4),(vImagePixelCount)cropHeight,(vImagePixelCount)cropWidth,(size_t)bytesPerRow};
+    vImage_Buffer destination={scaled.mutableBytes,pictureHeight,pictureWidth,(size_t)pictureWidth*4};
+    if(vImageScale_ARGB8888(&source,&destination,NULL,kvImageNoFlags)!=kvImageNoError)return nil;
+    CGColorSpaceRef space=CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)scaled);
+    CGImageRef image=CGImageCreate(pictureWidth,pictureHeight,8,32,(size_t)pictureWidth*4,space,
+        kCGBitmapByteOrder32Little|(CGBitmapInfo)kCGImageAlphaNoneSkipFirst,provider,NULL,false,kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(space);
+    if(!image)return nil;
+    NSData *result=nil;
+    for(double quality=0.8;quality>0.15&&!result;quality-=0.2) {
+        NSMutableData *jpeg=[NSMutableData data];
+        CGImageDestinationRef out=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg,CFSTR("public.jpeg"),1,NULL);
+        if(!out)break;
+        CGImageDestinationAddImage(out,image,(__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality:@(quality)});
+        BOOL written=CGImageDestinationFinalize(out);
+        CFRelease(out);
+        if(written&&jpeg.length&&jpeg.length<=VIM_CAMERA_JPEG_MAX_BYTES)result=jpeg;
+    }
+    CGImageRelease(image);
+    return result;
+}
+// The test pattern as BGRA at any size: colour bars, a grid of squares a sixth
+// of the height and a centered circle, which show any stretch or crop.
+static NSData *VIMCameraPatternBGRA(NSInteger width,NSInteger height,unsigned phase) {
+    static const uint8_t bars[][3]={
+        {255,255,255},{255,255,0},{0,255,255},{0,255,0},
+        {255,0,255},{255,0,0},{0,0,255},{0,0,0}
+    };
+    NSMutableData *frame=[NSMutableData dataWithLength:(NSUInteger)(width*height*4)];
+    uint8_t *out=frame.mutableBytes;
+    const NSInteger cx=width/2,cy=height/2,radius=height*3/8,cell=height/6,line=MAX(height/240,(NSInteger)2);
+    const NSInteger ring=MAX(height/80,(NSInteger)6);
+    for(NSInteger y=0;y<height;y++)for(NSInteger x=0;x<width;x++) {
+        NSInteger bar=((x+(NSInteger)phase*width/80)%width)/(width/8);
+        const uint8_t *color=bars[bar];
+        NSInteger dx=x-cx,dy=y-cy,d2=dx*dx+dy*dy;
+        if(d2<=radius*radius)color=d2>=(radius-ring)*(radius-ring)?bars[7]:bars[0];
+        if(((x-cx)%cell+cell)%cell<line||((y-cy)%cell+cell)%cell<line)color=bars[7];
+        out[0]=color[2];out[1]=color[1];out[2]=color[0];out[3]=255;out+=4;
     }
     return frame;
 }
@@ -56,6 +117,10 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
     BOOL autosenseActive;
     BOOL driverLoaded;
     unsigned patternPhase;
+    // Per host-camera slot: the Motion-JPEG frame index its guest function
+    // streams (0 for the uncompressed format). Read by the sample queue.
+    volatile uint8_t jpegFrame[VIM_CAMERA_MAX_FUNCTIONS];
+    uint8_t sessionJPEG[VIM_CAMERA_MAX_FUNCTIONS];
     int fd;
 }
 @property dispatch_queue_t queue;
@@ -71,7 +136,8 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
 @property NSMutableDictionary<NSNumber *,NSArray *> *observers;
 @property(copy) void (^log)(NSString *message);
 @property(copy) void (^guestOpened)(NSString *uid);
-- (void)deliverFrame:(NSData *)frame slot:(unsigned)slot;
+- (void)deliverFrame:(NSData *)frame slot:(unsigned)slot jpeg:(BOOL)jpeg;
+- (unsigned)jpegFrameForSlot:(unsigned)slot;
 - (void)note:(NSString *)message;
 @end
 
@@ -90,17 +156,20 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
     CVPixelBufferRef image=CMSampleBufferGetImageBuffer(sample);
     if(!image||CVPixelBufferGetPixelFormatType(image)!=kCVPixelFormatType_32BGRA)return;
     if(CVPixelBufferLockBaseAddress(image,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess)return;
-    NSData *frame=VIMCameraYUY2FromBGRA(CVPixelBufferGetBaseAddress(image),(NSInteger)CVPixelBufferGetWidth(image),
-        (NSInteger)CVPixelBufferGetHeight(image),(NSInteger)CVPixelBufferGetBytesPerRow(image));
+    unsigned jpeg=[self.owner jpegFrameForSlot:self.slot];
+    NSData *frame=jpeg?VIMCameraJPEGFromBGRA(CVPixelBufferGetBaseAddress(image),(NSInteger)CVPixelBufferGetWidth(image),
+            (NSInteger)CVPixelBufferGetHeight(image),(NSInteger)CVPixelBufferGetBytesPerRow(image),jpeg):
+        VIMCameraYUY2FromBGRA(CVPixelBufferGetBaseAddress(image),(NSInteger)CVPixelBufferGetWidth(image),
+            (NSInteger)CVPixelBufferGetHeight(image),(NSInteger)CVPixelBufferGetBytesPerRow(image));
     CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
-    if(frame.length!=VIM_CAMERA_FRAME_BYTES)return;
+    if(jpeg?!frame.length:frame.length!=VIM_CAMERA_SOURCE_BYTES)return;
     if(CVPixelBufferGetWidth(image)!=self.reportedWidth||CVPixelBufferGetHeight(image)!=self.reportedHeight){
         self.reportedWidth=CVPixelBufferGetWidth(image);self.reportedHeight=CVPixelBufferGetHeight(image);
-        [self.owner note:[NSString stringWithFormat:@"Camera routing: host frames are %zux%zu, shown to the guest as a centered 4:3 picture.",
-            CVPixelBufferGetWidth(image),CVPixelBufferGetHeight(image)]];
+        [self.owner note:[NSString stringWithFormat:@"Camera routing: host frames are %zux%zu, shown to the guest as a centered %@ picture.",
+            CVPixelBufferGetWidth(image),CVPixelBufferGetHeight(image),jpeg?@"16:9":@"4:3"]];
     }
     self.previous=now;
-    [self.owner deliverFrame:frame slot:self.slot];
+    [self.owner deliverFrame:frame slot:self.slot jpeg:jpeg!=0];
 }
 @end
 
@@ -212,24 +281,33 @@ NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger he
 
 #pragma mark Frames
 
-- (void)deliverFrame:(NSData *)frame slot:(unsigned)slot {
+- (unsigned)jpegFrameForSlot:(unsigned)slot {
+    return slot<VIM_CAMERA_MAX_FUNCTIONS?jpegFrame[slot]:0;
+}
+static NSData *VIMCameraFrameMessage(NSData *frame,unsigned function,BOOL jpeg) {
+    uint8_t header[VIM_CAMERA_FRAME_HEADER_BYTES];
+    if(jpeg)vim_camera_jpeg_header(header,(uint8_t)function,(uint32_t)frame.length);
+    else vim_camera_frame_header(header,(uint8_t)function);
+    NSMutableData *message=[NSMutableData dataWithBytes:header length:sizeof header];
+    [message appendData:frame];
+    return message;
+}
+- (void)deliverFrame:(NSData *)frame slot:(unsigned)slot jpeg:(BOOL)jpeg {
     dispatch_async(self.queue,^{
         if(self.stopped||self->fd<0||self.pending.length)return;
         int function=vim_camera_function_for_slot(slot,self->preferred,self->functions);
         if(function<0)return;
-        uint8_t header[VIM_CAMERA_FRAME_HEADER_BYTES];
-        vim_camera_frame_header(header,(uint8_t)function);
-        NSMutableData *message=[NSMutableData dataWithBytes:header length:sizeof header];
-        [message appendData:frame];
-        [self send:message];
+        // The guest changed format since this frame was made: drop it.
+        if(jpeg!=((self->status.streaming[function]>>4)!=0))return;
+        [self send:VIMCameraFrameMessage(frame,(unsigned)function,jpeg)];
     });
 }
 static NSData *VIMCameraBlackFrame(void) {
     static NSData *frame;static dispatch_once_t once;
     dispatch_once(&once,^{
-        NSMutableData *black=[NSMutableData dataWithLength:VIM_CAMERA_FRAME_BYTES];
+        NSMutableData *black=[NSMutableData dataWithLength:VIM_CAMERA_SOURCE_BYTES];
         uint8_t *out=black.mutableBytes;
-        for(NSUInteger i=0;i<VIM_CAMERA_FRAME_BYTES;i+=4){out[i]=16;out[i+1]=128;out[i+2]=16;out[i+3]=128;}
+        for(NSUInteger i=0;i<VIM_CAMERA_SOURCE_BYTES;i+=4){out[i]=16;out[i+1]=128;out[i+2]=16;out[i+3]=128;}
         frame=black;
     });
     return frame;
@@ -239,14 +317,14 @@ static NSData *VIMCameraBlackFrame(void) {
         {255,255,255},{255,255,0},{0,255,255},{0,255,0},
         {255,0,255},{255,0,0},{0,0,255},{0,0,0}
     };
-    NSMutableData *frame=[NSMutableData dataWithLength:VIM_CAMERA_FRAME_BYTES];
+    NSMutableData *frame=[NSMutableData dataWithLength:VIM_CAMERA_SOURCE_BYTES];
     uint8_t *out=frame.mutableBytes;
     unsigned phase=patternPhase++;
-    // Geometry on the 4:3 picture the guest shows (each stored row twice): a
-    // black grid of 80-pixel squares and a centered circle reveal any stretch.
-    const NSInteger pictureHeight=2*VIM_CAMERA_HEIGHT,cx=VIM_CAMERA_WIDTH/2,cy=pictureHeight/2,radius=pictureHeight*3/8;
-    for(NSInteger y=0;y<VIM_CAMERA_HEIGHT;y++) {
-        const NSInteger py=2*y+1;
+    // Geometry on the 4:3 picture the guest shows: a black grid of 80-pixel
+    // squares and a centered circle reveal any stretch.
+    const NSInteger pictureHeight=VIM_CAMERA_SOURCE_HEIGHT,cx=VIM_CAMERA_WIDTH/2,cy=pictureHeight/2,radius=pictureHeight*3/8;
+    for(NSInteger y=0;y<VIM_CAMERA_SOURCE_HEIGHT;y++) {
+        const NSInteger py=y;
         for(NSInteger x=0;x<VIM_CAMERA_WIDTH;x+=2) {
             NSInteger bar=((x+(NSInteger)(phase*8))%VIM_CAMERA_WIDTH)/(VIM_CAMERA_WIDTH/8);
             const uint8_t *color=bars[bar];
@@ -259,6 +337,23 @@ static NSData *VIMCameraBlackFrame(void) {
         }
     }
     return frame;
+}
+- (NSData *)jpegPatternFrame:(unsigned)frameIndex black:(BOOL)black {
+    static NSData *blackFrames[VIM_CAMERA_MJPEG_MAX_FRAMES+1];
+    if(frameIndex<1||frameIndex>VIM_CAMERA_MJPEG_MAX_FRAMES)return nil;
+    if(black&&blackFrames[frameIndex])return blackFrames[frameIndex];
+    unsigned width,height;
+    vim_camera_mjpeg_size(frameIndex,&width,&height);
+    NSData *bgra;
+    if(black){
+        NSMutableData *dark=[NSMutableData dataWithLength:(NSUInteger)width*height*4];
+        uint8_t *bytes=dark.mutableBytes;
+        for(NSUInteger i=3;i<dark.length;i+=4)bytes[i]=255;
+        bgra=dark;
+    } else bgra=VIMCameraPatternBGRA(width,height,patternPhase++);
+    NSData *jpeg=VIMCameraJPEGFromBGRA(bgra.bytes,width,height,(NSInteger)width*4,frameIndex);
+    if(black)blackFrames[frameIndex]=jpeg;
+    return jpeg;
 }
 - (void)stopPattern {
     if(!self.pattern)return;
@@ -275,14 +370,12 @@ static NSData *VIMCameraBlackFrame(void) {
         VIMCameraCapture *capture=weakSelf;
         if(!capture||capture.stopped||capture->fd<0||capture.pending.length)return;
         BOOL pattern=capture->testPattern&&capture->enabled;
-        NSData *frame=pattern?[capture testPatternFrame]:VIMCameraBlackFrame();
         for(unsigned function=0;function<(pattern?1:capture->functions);function++) {
             if(!pattern&&!capture->status.streaming[function])continue;
-            uint8_t header[VIM_CAMERA_FRAME_HEADER_BYTES];
-            vim_camera_frame_header(header,(uint8_t)function);
-            NSMutableData *message=[NSMutableData dataWithBytes:header length:sizeof header];
-            [message appendData:frame];
-            [capture send:message];
+            unsigned jpeg=capture->status.streaming[function]>>4;
+            NSData *frame=jpeg?[capture jpegPatternFrame:jpeg black:!pattern]:
+                pattern?[capture testPatternFrame]:VIMCameraBlackFrame();
+            if(frame.length)[capture send:VIMCameraFrameMessage(frame,function,jpeg!=0)];
         }
     });
     dispatch_resume(timer);
@@ -329,7 +422,12 @@ static void VIMCameraSetFrameRate(AVCaptureDevice *device,unsigned fps) {
     output.alwaysDiscardsLateVideoFrames=YES;
     [output setSampleBufferDelegate:sink queue:self.samples];
     [session beginConfiguration];
-    if([session canSetSessionPreset:AVCaptureSessionPreset640x480])session.sessionPreset=AVCaptureSessionPreset640x480;
+    // Ask the host camera for at least the picture the guest streams.
+    unsigned jpeg=jpegFrame[index];
+    NSArray *presets=jpeg>=2?@[AVCaptureSessionPreset1920x1080,AVCaptureSessionPreset1280x720,AVCaptureSessionPresetHigh]:
+        jpeg?@[AVCaptureSessionPreset1280x720,AVCaptureSessionPreset1920x1080,AVCaptureSessionPresetHigh]:@[AVCaptureSessionPreset640x480];
+    for(AVCaptureSessionPreset preset in presets)if([session canSetSessionPreset:preset]){session.sessionPreset=preset;break;}
+    sessionJPEG[index]=(uint8_t)jpeg;
     if(!input||![session canAddInput:input]||![session canAddOutput:output]){
         [session commitConfiguration];
         [self note:error.localizedDescription?:@"Camera routing skipped: the camera could not be opened."];return;
@@ -377,6 +475,8 @@ static void VIMCameraSetFrameRate(AVCaptureDevice *device,unsigned fps) {
         uint8_t streaming=function>=0?status.streaming[function]:0;
         BOOL run=slots.present[index]&&enabled&&function>=0&&
             vim_camera_function_should_run(mode,index==preferred,streaming);
+        jpegFrame[index]=(uint8_t)(streaming>>4);
+        if(run&&self.sessions[@(index)]&&sessionJPEG[index]!=jpegFrame[index])[self stopSession:index];
         if(run)[self startSession:index];
         else [self stopSession:index];
         anyRunning=anyRunning||run;

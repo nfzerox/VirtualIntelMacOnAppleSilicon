@@ -53,7 +53,13 @@ int main(void){@autoreleasepool {
     graphics[@"GraphicsSupportRevision"]=@13;
     for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
         NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
-        BOOL affected=[@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest];
+        BOOL affected=[@[@"tiger",@"leopard",@"snowleopard",@"lion"] containsObject:guest];
+        assert(VIMOpenGLBundledSupportMatches(guest,report,bundled)==!affected);
+    }
+    graphics[@"GraphicsSupportRevision"]=@14;
+    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
+        NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
+        BOOL affected=[@[@"tiger",@"leopard"] containsObject:guest]; // 2.3.2: Leopard's PR #65 GLEngine
         assert(VIMOpenGLBundledSupportMatches(guest,report,bundled)==!affected);
     }
     [graphics removeObjectForKey:@"GraphicsSupportRevision"];

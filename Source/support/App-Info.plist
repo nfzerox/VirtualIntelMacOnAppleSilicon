@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+<!-- Finder, the Dock and System Settings show CFBundleDisplayName from each
+     language's InfoPlist.strings only when this flag is set. -->
+<key>CFBundleDisplayName</key><string>Virtual Intel Mac</string>
+<key>LSHasLocalizedDisplayName</key><true/>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Virtual Intel Mac</string>
 <key>CFBundleTypeRole</key><string>Editor</string>

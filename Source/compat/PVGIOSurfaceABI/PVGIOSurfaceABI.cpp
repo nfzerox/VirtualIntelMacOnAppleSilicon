@@ -635,6 +635,47 @@ void processIOSurface(
     SYSLOG("iosabi", "installed native-to-Big-Sur IOSurface ABI bridge (Darwin %d)", getKernelVersion());
 }
 
+using ResourceMap = bool (*)(void *);
+ResourceMap originalResourceMap = nullptr;
+
+// IOAccelSharedUserClient2::new_resource maps every new buffer and texture,
+// and so does the donor's AppleParavirtResource::setupWithArgs. The second
+// map() finds the map already at +0x40, logs a fault ("resource already has a
+// map") and returns true without changing anything. Return that same true
+// without the fault, which otherwise floods the log: about 130 a minute on
+// Mojave and 380 a minute on Catalina. Both run IOAcceleratorFamily2 442.10.
+bool wrappedResourceMap(void *resource) {
+    if (resource && *reinterpret_cast<void *const *>(
+            static_cast<const uint8_t *>(resource)+0x40)) return true;
+    return originalResourceMap(resource);
+}
+
+void installQuietResourceMap(KernelPatcher &patcher, size_t index,
+    mach_vm_address_t address, size_t size) {
+    if (getKernelVersion()!=KernelVersion::Mojave &&
+        getKernelVersion()!=KernelVersion::Catalina) return;
+    const char *symbol="__ZN16IOAccelResource23mapEv";
+    // IOAcceleratorFamily2 442.10 (Mojave 10.14.6, Catalina 10.15.7), from the prologue through
+    // "cmpq $0x0, 0x40(%r13); je": the already-mapped test this route repeats.
+    static const uint8_t expected[]={
+        0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,
+        0x49,0x89,0xfd,0x48,0x8b,0x47,0x68,0x48,0x85,0xc0,0x74,0x06,0x48,0x83,
+        0xc0,0x48,0xeb,0x09,0xb8,0x50,0x01,0x00,0x00,0x49,0x03,0x45,0x18,0x49,
+        0x83,0x7d,0x40,0x00,0x74,0x2d};
+    const auto map=patcher.solveSymbol(index,symbol);
+    if (!map || map<address || map-address>size || size-(map-address)<sizeof(expected) ||
+        memcmp(reinterpret_cast<const void *>(map),expected,sizeof(expected))!=0) {
+        SYSLOG("iosabi","unknown IOAccelResource2::map layout; retained native map");
+        patcher.clearError(); return;
+    }
+    KernelPatcher::RouteRequest request {symbol,wrappedResourceMap,originalResourceMap};
+    if (!patcher.routeMultiple(index,&request,1)) {
+        SYSLOG("iosabi","could not route IOAccelResource2::map");
+        patcher.clearError(); return;
+    }
+    SYSLOG("iosabi","installed quiet repeated IOAccelResource2::map");
+}
+
 void processIOAccelerator(
     void *, KernelPatcher &patcher, size_t index,
     mach_vm_address_t address, size_t size) {
@@ -643,6 +684,7 @@ void processIOAccelerator(
     }
 
     discoverSurfaceDimensions(patcher, index, address, size);
+    installQuietResourceMap(patcher, index, address, size);
 
     getPlaneIOSurface = reinterpret_cast<GetPlaneIOSurface>(
         patcher.solveSymbol(index,

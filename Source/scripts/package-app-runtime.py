@@ -319,6 +319,23 @@ def main():
     inputs['PassthroughMojave/GLEngine']=mojave_prebuilt/'GuestTools/GLEngine'
     inputs['PassthroughMojave/libVIMPassthroughOpenGL.dylib']=mojave_prebuilt/'GuestTools/libVIMPassthroughOpenGL.dylib'
     inputs['PassthroughMojave/PassthroughOpenGLTransport']=mojave_prebuilt/'Kernel/PassthroughOpenGLTransport.kext/Contents/MacOS/PassthroughOpenGLTransport'
+    # Existing guests get the GL renderer helper (and Catalina its completed OpenCL
+    # runtime) through acceleration provisioning; install payloads reach new VMs only.
+    gl_helpers = guest_tools if (guest_tools/'PVGOpenGLMetal.dylib').is_file() else source/'prebuilt/bigsur'
+    inputs['PassthroughVideo/PVGOpenGLMetal-bigsur.dylib'] = gl_helpers/'PVGOpenGLMetal.dylib'
+    catalina_gl = Path(tempfile.mkdtemp(prefix='vim-catalina-gl-'))
+    with tarfile.open(source/'prebuilt/catalina-gl/catalina-gl.tar.gz', 'r:gz') as archive:
+        for leaf, name in (('System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/PVGOpenGLMetal.dylib', 'PVGOpenGLMetal-catalina.dylib'),
+                           ('System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/3902/Libraries/lib/clang/902.14/lib/darwin/libopencl_rt_osx_air2.2.a', 'libopencl_rt_osx_air2.2.a')):
+            (catalina_gl/name).write_bytes(archive.extractfile('payload/'+leaf).read())
+            inputs['PassthroughVideo/'+name] = catalina_gl/name
+    # Existing Mojave and Catalina guests get the rebuilt IOSurface ABI driver
+    # through acceleration provisioning; the install payloads only reach new VMs.
+    iosurface_root = guest_tools/'IOSurfaceABI' if (guest_tools/'IOSurfaceABI').is_dir() else source/'prebuilt/iosurface'
+    for guest in ('mojave', 'catalina'):
+        kext = iosurface_root/guest/'PVGIOSurfaceABI.kext/Contents'
+        for leaf in ('MacOS/PVGIOSurfaceABI', 'Info.plist', '_CodeSignature/CodeResources'):
+            inputs[f'IOSurfaceABI/{guest}/{leaf}'] = kext/leaf
     opengl_guests={guest:source/'prebuilt/PassthroughOpenGL'/guest/'GuestTools'
                    for guest in ('highsierra','sierra','elcapitan','yosemite','mavericks','mountainlion','lion','snowleopard','leopard')}
     verify_opengl=runpy.run_path(str(source/'scripts/package-opengl-guest-support.py'))['verify']

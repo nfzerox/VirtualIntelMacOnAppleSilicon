@@ -10,7 +10,10 @@ static inline unsigned VIMOpenGLSupportRevision(NSString *guest)
     // 16: Wire Tiger WindowServer local GL_TEXTURE test/finish and idle drawable connection reuse.
     // 17/14/13: Pre-Mojave back-buffer glFlush skip, GL_TEXTURE_RECTANGLE_ARB /
     //   GL_TEXTURE_CUBE_MAP state queries, and share-group PBO sync (aa5899e3).
+    // 15 (Leopard): ship PR #65's GLEngine, renderer memory in bytes (4051c8cb).
+    // 14 (Lion): rectangle texture levels above 0 answer 0 (c6f6c966).
     if([guest isEqualToString:@"tiger"])return 17;
-    if([guest isEqualToString:@"leopard"]||[guest isEqualToString:@"snowleopard"])return 14;
+    if([guest isEqualToString:@"leopard"])return 15;
+    if([guest isEqualToString:@"snowleopard"]||[guest isEqualToString:@"lion"])return 14;
     return 13;
 }

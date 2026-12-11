@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import "../VirtualIntelMac/VIMGuestFamilies.h"
 #import "../VirtualIntelMac/VIMCameraCapture.h"
 
@@ -93,7 +94,7 @@ static void CheckDescriptors(void) {
 static void CheckHighBandwidth(void) {
     VIMCameraStream stream;
     uint8_t packet[VIM_CAMERA_MAX_PACKET], probe[VIM_CAMERA_PROBE_BYTES];
-    static uint8_t frame[VIM_CAMERA_FRAME_BYTES];
+    static uint8_t frame[VIM_CAMERA_SOURCE_BYTES];
     vim_camera_stream_init(&stream);
     stream.max_payload = VIM_CAMERA_HB_PACKET - VIM_CAMERA_PAYLOAD_HEADER;
     if (vim_camera_stream_control(&stream, 0xa181, 0x0100, 1, probe, sizeof probe) != VIM_CAMERA_PROBE_BYTES ||
@@ -109,7 +110,7 @@ static void CheckHighBandwidth(void) {
 static void CheckTallStream(void) {
     VIMCameraStream stream;
     uint8_t packet[1024], probe[VIM_CAMERA_PROBE_BYTES];
-    static uint8_t frame[VIM_CAMERA_FRAME_BYTES], received[2 * VIM_CAMERA_FRAME_BYTES];
+    static uint8_t frame[VIM_CAMERA_SOURCE_BYTES], received[2 * VIM_CAMERA_FRAME_BYTES];
     uint32_t filled = 0, line = VIM_CAMERA_WIDTH * 2, y;
     int result;
     vim_camera_stream_init(&stream);
@@ -123,7 +124,7 @@ static void CheckTallStream(void) {
         probe[3] != VIM_CAMERA_FRAME_TALL ||
         (uint32_t)(probe[18] | probe[19] << 8 | probe[20] << 16) != 2 * VIM_CAMERA_FRAME_BYTES)
         Fail("the 640x480 commit does not report its frame size");
-    for (y = 0; y < VIM_CAMERA_HEIGHT; y++) memset(frame + y * line, (int)(y & 0xff), line);
+    for (y = 0; y < VIM_CAMERA_SOURCE_HEIGHT; y++) memset(frame + y * line, (int)(y & 0xff), line);
     vim_camera_stream_push_frame(&stream, frame, sizeof frame);
     for (;;) {
         result = vim_camera_stream_iso(&stream, packet, sizeof packet);
@@ -134,8 +135,8 @@ static void CheckTallStream(void) {
     }
     if (filled != sizeof received) Fail("the 640x480 frame has the wrong length");
     for (y = 0; y < 480; y++)
-        if (received[y * line] != (uint8_t)(y / 2) || received[y * line + line - 1] != (uint8_t)(y / 2))
-            Fail("640x480 lines are not the stored lines doubled");
+        if (received[y * line] != (uint8_t)y || received[y * line + line - 1] != (uint8_t)y)
+            Fail("640x480 lines are not the host's 480 lines");
     vim_camera_stream_fini(&stream);
 }
 
@@ -143,7 +144,8 @@ static void CheckPlainStream(void) {
     VIMCameraStream stream;
     VIMCameraAssembly assembly;
     uint8_t packet[1024], probe[VIM_CAMERA_PROBE_BYTES];
-    static uint8_t frame[VIM_CAMERA_FRAME_BYTES];
+    static uint8_t frame[VIM_CAMERA_SOURCE_BYTES], expected[VIM_CAMERA_FRAME_BYTES];
+    const uint32_t line = VIM_CAMERA_WIDTH * 2;
     int result, packets = 0;
     vim_camera_stream_init(&stream);
     vim_camera_stream_set_interface(&stream, 1, 1);
@@ -160,8 +162,9 @@ static void CheckPlainStream(void) {
 
     vim_camera_stream_init(&stream);
     Commit(&stream);
-    memset(frame, 0x5a, sizeof frame);
+    for (uint32_t y = 0; y < VIM_CAMERA_SOURCE_HEIGHT; y++) memset(frame + y * line, (int)(y & 0xff), line);
     frame[0] = 0x42;
+    frame[line] = 0x99;
     if (vim_camera_stream_push_frame(&stream, frame, sizeof frame) != 0)
         Fail("the camera rejected a full frame");
     vim_camera_assembly_init(&assembly);
@@ -173,15 +176,16 @@ static void CheckPlainStream(void) {
     }
     if (packets != (int)(VIM_CAMERA_FRAME_BYTES / VIM_CAMERA_PAYLOAD_BYTES))
         Fail("a frame is not exactly 320 full packets");
-    if (memcmp(assembly.frame, frame, sizeof frame) != 0)
-        Fail("the isochronous frame did not match the picture that was sent");
+    for (uint32_t y = 0; y < VIM_CAMERA_HEIGHT; y++) memcpy(expected + y * line, frame + 2 * y * line, line);
+    if (memcmp(assembly.frame, expected, sizeof expected) != 0)
+        Fail("the 640x240 frame is not every other row of the picture that was sent");
     vim_camera_stream_fini(&stream);
 }
 
 static void CheckISightStream(void) {
     VIMCameraStream stream;
     uint8_t packet[1024];
-    static uint8_t frame[VIM_CAMERA_FRAME_BYTES];
+    static uint8_t frame[VIM_CAMERA_SOURCE_BYTES];
     int result;
     uint32_t received = 0;
     vim_camera_stream_init(&stream);
@@ -212,7 +216,7 @@ static void CheckFeedAndDirectory(void) {
     VIMCameraIngress ingress;
     VIMCameraFeed feed;
     VIMCameraStream streams[2];
-    static uint8_t frame[VIM_CAMERA_FRAME_BYTES];
+    static uint8_t frame[VIM_CAMERA_SOURCE_BYTES];
     uint8_t message[2048], header[VIM_CAMERA_FRAME_HEADER_BYTES];
     const char *keys[] = {"builtin", "iphone"};
     const char *names[] = {"MacBook Pro Camera", "iPhone de Th\xc3\xa9o Camera"};
@@ -249,13 +253,13 @@ static void CheckFeedAndDirectory(void) {
         memcmp(streams[1].frame[streams[1].active], frame, sizeof frame) != 0)
         Fail("a picture after the directory did not reach its own camera");
     {
-        static uint8_t joined[2 * (VIM_CAMERA_FRAME_HEADER_BYTES + VIM_CAMERA_FRAME_BYTES)];
+        static uint8_t joined[2 * (VIM_CAMERA_FRAME_HEADER_BYTES + VIM_CAMERA_SOURCE_BYTES)];
         size_t at = 0, step = 3, sizes[] = {3, 4093, 7, 65536, 1};
         unsigned k = 0;
         vim_camera_frame_header(joined, 0);
-        memset(joined + VIM_CAMERA_FRAME_HEADER_BYTES, 0x22, VIM_CAMERA_FRAME_BYTES);
-        vim_camera_frame_header(joined + VIM_CAMERA_FRAME_HEADER_BYTES + VIM_CAMERA_FRAME_BYTES, 1);
-        memset(joined + 2 * VIM_CAMERA_FRAME_HEADER_BYTES + VIM_CAMERA_FRAME_BYTES, 0x33, VIM_CAMERA_FRAME_BYTES);
+        memset(joined + VIM_CAMERA_FRAME_HEADER_BYTES, 0x22, VIM_CAMERA_SOURCE_BYTES);
+        vim_camera_frame_header(joined + VIM_CAMERA_FRAME_HEADER_BYTES + VIM_CAMERA_SOURCE_BYTES, 1);
+        memset(joined + 2 * VIM_CAMERA_FRAME_HEADER_BYTES + VIM_CAMERA_SOURCE_BYTES, 0x33, VIM_CAMERA_SOURCE_BYTES);
         while (at < sizeof joined) {
             step = sizes[k++ % 5];
             if (step > sizeof joined - at) step = sizeof joined - at;
@@ -263,15 +267,140 @@ static void CheckFeedAndDirectory(void) {
             at += step;
         }
         if (!streams[0].have_frame || streams[0].frame[streams[0].active][0] != 0x22 ||
-            streams[0].frame[streams[0].active][VIM_CAMERA_FRAME_BYTES - 1] != 0x22 ||
+            streams[0].frame[streams[0].active][VIM_CAMERA_SOURCE_BYTES - 1] != 0x22 ||
             !streams[1].pending_valid ||
             streams[1].frame[streams[1].active ^ 1][0] != 0x33 ||
-            streams[1].frame[streams[1].active ^ 1][VIM_CAMERA_FRAME_BYTES - 1] != 0x33)
+            streams[1].frame[streams[1].active ^ 1][VIM_CAMERA_SOURCE_BYTES - 1] != 0x33)
             Fail("pictures split across reads were misrouted or misaligned");
     }
     vim_camera_stream_fini(&streams[0]);
     vim_camera_stream_fini(&streams[1]);
     vim_camera_feed_fini(&feed);
+}
+
+static void CheckMJPEG(void) {
+    VIMCameraStream stream;
+    VIMCameraIngress ingress;
+    VIMCameraFeed feed;
+    VIMCameraDirectory directory;
+    uint8_t packet[VIM_CAMERA_MAX_PACKET], probe[VIM_CAMERA_PROBE_BYTES], desc[30];
+    uint8_t header[VIM_CAMERA_FRAME_HEADER_BYTES];
+    static uint8_t yuy2[VIM_CAMERA_SOURCE_BYTES], jpeg[20000], received[20000];
+    uint32_t filled = 0, i;
+    int result, updated = 0, eof = 0;
+
+    vim_camera_mjpeg_frame(desc, 2, 30);
+    if (desc[0] != 30 || desc[2] != 0x07 || desc[3] != 2 || LE16(desc + 5) != 1920 || LE16(desc + 7) != 1080 ||
+        desc[25] != 1 || (uint32_t)(desc[17] | desc[18] << 8 | desc[19] << 16) != VIM_CAMERA_JPEG_MAX_BYTES)
+        Fail("the 1080p Motion-JPEG frame descriptor is wrong");
+    if (vim_camera_format_mjpeg[2] != 0x06 || vim_camera_format_mjpeg[3] != VIM_CAMERA_FORMAT_MJPEG)
+        Fail("the Motion-JPEG format descriptor is not format 2");
+
+    vim_camera_stream_init(&stream);
+    vim_camera_probe_bytes(probe);
+    probe[2] = VIM_CAMERA_FORMAT_MJPEG; probe[3] = 1;
+    if (vim_camera_stream_control(&stream, 0x2101, 0x0100, 1, probe, sizeof probe) == 0)
+        Fail("a device without Motion-JPEG frames accepted one");
+    vim_camera_stream_fini(&stream);
+
+    vim_camera_stream_init(&stream);
+    stream.mjpeg_frames = 2;
+    stream.max_payload = VIM_CAMERA_HB_PACKET - VIM_CAMERA_PAYLOAD_HEADER;
+    probe[3] = 3;
+    if (vim_camera_stream_control(&stream, 0x2101, 0x0100, 1, probe, sizeof probe) == 0)
+        Fail("a Motion-JPEG frame index past the advertised ones was accepted");
+    probe[3] = 2;
+    if (vim_camera_stream_control(&stream, 0x2101, 0x0100, 1, probe, sizeof probe) != 0 ||
+        vim_camera_stream_control(&stream, 0x2101, 0x0200, 1, probe, sizeof probe) != 0)
+        Fail("the device rejected 1080p Motion-JPEG");
+    vim_camera_stream_set_interface(&stream, 1, 1);
+    if (vim_camera_stream_control(&stream, 0xa181, 0x0200, 1, probe, sizeof probe) != VIM_CAMERA_PROBE_BYTES ||
+        probe[2] != VIM_CAMERA_FORMAT_MJPEG || probe[3] != 2 ||
+        (uint32_t)(probe[18] | probe[19] << 8 | probe[20] << 16) != VIM_CAMERA_JPEG_MAX_BYTES)
+        Fail("the Motion-JPEG commit does not report its format, frame and buffer size");
+    if (vim_camera_stream_status(&stream) != 0x21) Fail("the status byte does not carry the Motion-JPEG frame");
+    if (vim_camera_stream_iso(&stream, packet, sizeof packet) != 0)
+        Fail("a Motion-JPEG stream sent a picture before the first JPEG");
+    if (vim_camera_stream_push_frame(&stream, yuy2, sizeof yuy2) == 0)
+        Fail("an uncompressed picture reached a Motion-JPEG stream");
+    for (i = 0; i < sizeof jpeg; i++) jpeg[i] = (uint8_t)(i * 7);
+    if (vim_camera_stream_push_jpeg(&stream, jpeg, 12345) != 0) Fail("a JPEG was refused");
+    for (;;) {
+        result = vim_camera_stream_iso(&stream, packet, sizeof packet);
+        if (result < 12 || filled + (uint32_t)result - 12 > sizeof received) Fail("the JPEG overran");
+        memcpy(received + filled, packet + 12, (size_t)result - 12);
+        filled += (uint32_t)result - 12;
+        if (packet[1] & 0x02) { eof = 1; break; }
+    }
+    if (!eof || filled != 12345 || memcmp(received, jpeg, filled) != 0) Fail("the JPEG did not cross the bus intact");
+
+    /* Switching back to YUY2 drops the JPEG and reports no Motion-JPEG frame. */
+    vim_camera_probe_bytes(probe);
+    if (vim_camera_stream_control(&stream, 0x2101, 0x0200, 1, probe, sizeof probe) != 0 ||
+        vim_camera_stream_status(&stream) != 1 || stream.have_frame)
+        Fail("switching to the uncompressed format kept Motion-JPEG state");
+    probe[2] = VIM_CAMERA_FORMAT_MJPEG; probe[3] = 1;
+    vim_camera_stream_control(&stream, 0x2101, 0x0200, 1, probe, sizeof probe);
+
+    /* A JPEG message split across reads reaches the stream. */
+    vim_camera_ingress_init(&ingress);
+    vim_camera_feed_init(&feed);
+    vim_camera_jpeg_header(header, 0, 777);
+    for (i = 0; i < sizeof header; i++)
+        vim_camera_ingress(&ingress, &feed, &stream, 1, &directory, &updated, header + i, 1);
+    vim_camera_ingress(&ingress, &feed, &stream, 1, &directory, &updated, jpeg, 500);
+    vim_camera_ingress(&ingress, &feed, &stream, 1, &directory, &updated, jpeg + 500, 277);
+    if (!stream.have_frame || stream.frame_length[stream.active] != 777 ||
+        memcmp(stream.frame[stream.active], jpeg, 777) != 0)
+        Fail("a JPEG message did not reach its camera");
+    /* An uncompressed frame after it is dropped, and the stream stays aligned. */
+    vim_camera_frame_header(header, 0);
+    vim_camera_ingress(&ingress, &feed, &stream, 1, &directory, &updated, header, sizeof header);
+    vim_camera_ingress(&ingress, &feed, &stream, 1, &directory, &updated, yuy2, sizeof yuy2);
+    vim_camera_jpeg_header(header, 0, 99);
+    vim_camera_ingress(&ingress, &feed, &stream, 1, &directory, &updated, header, sizeof header);
+    vim_camera_ingress(&ingress, &feed, &stream, 1, &directory, &updated, jpeg, 99);
+    if (!stream.pending_valid || stream.frame_length[stream.active ^ 1] != 99)
+        Fail("the stream lost alignment after a dropped picture");
+    vim_camera_feed_fini(&feed);
+    vim_camera_stream_fini(&stream);
+
+    if (VIMCameraMJPEGFramesForSize(1920, 1080) != 2 || VIMCameraMJPEGFramesForSize(1280, 720) != 1 ||
+        VIMCameraMJPEGFramesForSize(640, 480) != 0)
+        Fail("Motion-JPEG frames do not follow the host camera");
+    {
+        /* A 4:3 host picture: red bands above and below its centered 16:9 area. */
+        const NSInteger width = 160, height = 120, band = (height - width * 9 / 16) / 2;
+        NSMutableData *tall = [NSMutableData dataWithLength:(NSUInteger)(width * height * 4)];
+        uint8_t *bgra = tall.mutableBytes;
+        for (NSInteger p = 0; p < width * height; p++) {
+            NSInteger y = p / width;
+            BOOL outside = y < band || y >= height - band;
+            bgra[p * 4] = 0; bgra[p * 4 + 1] = outside ? 0 : 255;
+            bgra[p * 4 + 2] = outside ? 255 : 0; bgra[p * 4 + 3] = 255;
+        }
+        NSData *encoded = VIMCameraJPEGFromBGRA(bgra, width, height, width * 4, 1);
+        const uint8_t *bytes = encoded.bytes;
+        if (encoded.length < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 || encoded.length > VIM_CAMERA_JPEG_MAX_BYTES)
+            Fail("the host did not make a JPEG");
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)encoded, NULL);
+        CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
+        if (!image || CGImageGetWidth(image) != 1280 || CGImageGetHeight(image) != 720)
+            Fail("the JPEG is not 1280x720");
+        uint8_t rgba[4 * 1280];
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(rgba, 1280, 1, 8, 4 * 1280, space,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        for (int row = 0; row < 720; row += 40) {
+            CGContextDrawImage(context, CGRectMake(0, -row, 1280, 720), image);
+            for (int x = 0; x < 1280; x += 64)
+                if (rgba[x * 4] > 128) Fail("a 4:3 camera was squeezed instead of center-cropped to 16:9");
+        }
+        CGContextRelease(context);
+        CGColorSpaceRelease(space);
+        CGImageRelease(image);
+        CFRelease(source);
+    }
 }
 
 static void CheckRouting(void) {
@@ -356,13 +485,18 @@ int main(void) {
         CheckHighBandwidth();
         CheckISightStream();
         CheckFeedAndDirectory();
+        CheckMJPEG();
+        for (NSString *guest in @[@"tiger", @"leopard", @"snowleopard"])
+            if (VIMCameraOffersMJPEG(guest)) Fail("MJPEG offered to a YUY2-only guest");
+        for (NSString *guest in @[@"lion", @"mountainlion", @"mojave", @"catalina", @"bigsur", @"sonoma", @"tahoe"])
+            if (!VIMCameraOffersMJPEG(guest)) Fail("MJPEG missing for a UVC guest");
         CheckRouting();
         CheckNoGuestPayloads();
         picture = VIMCameraYUY2FromBGRA(red, 1, 1, 4);
         pixels = picture.bytes;
-        if (picture.length != VIM_CAMERA_FRAME_BYTES || pixels[0] != 82 || pixels[1] != 91 ||
+        if (picture.length != VIM_CAMERA_SOURCE_BYTES || pixels[0] != 82 || pixels[1] != 91 ||
             pixels[2] != 82 || pixels[3] != 240)
-            Fail("a camera buffer was not scaled to 640x240 YUY2");
+            Fail("a camera buffer was not scaled to 640x480 YUY2");
         {
             // A 16:9 host picture: red side bars outside its centered 4:3 area.
             const NSInteger width = 160, height = 90, side = (width - height * 4 / 3) / 2;

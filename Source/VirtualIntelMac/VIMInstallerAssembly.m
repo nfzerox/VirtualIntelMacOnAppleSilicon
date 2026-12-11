@@ -989,6 +989,21 @@ static bool HFSExtractionProgress(uint64_t completed,uint64_t total,void *contex
     }
     [reader closeFile];
     [output closeFile];
+    // A wedged diskimagesiod (seen after a library drive disconnected) makes
+    // every attach time out until the Mac restarts. Say so instead of offering
+    // a retry that cannot succeed.
+    BOOL imageService=([path.lastPathComponent isEqual:@"hdiutil"]&&[@[@"attach",@"detach",@"info",@"imageinfo"] containsObject:arguments.firstObject?:@""])||
+        ([path.lastPathComponent isEqual:@"diskutil"]&&[arguments.firstObject isEqual:@"image"]);
+    if(imageService&&!(self.cancelled&&!cleanup)) {
+        NSString *text=[NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:NULL]?:@"";
+        if((interrupted||task.terminationStatus)&&(interrupted||[text rangeOfString:@"timed out" options:NSCaseInsensitiveSearch].location!=NSNotFound)) {
+            if(error)*error=[NSError errorWithDomain:@"VirtualIntelMac.InstallerAssembly" code:ETIMEDOUT userInfo:@{
+                NSLocalizedDescriptionKey:VIMLocalized(@"installerassembly.disk-image-service-not-responding", @"This Mac’s disk image service isn’t responding."),
+                NSLocalizedRecoverySuggestionErrorKey:VIMLocalized(@"installerassembly.restart-your-mac-then-try-again-downloads-saved", @"Restart your Mac, then try again. Your downloads are saved."),
+                @"PreparationLog":log.path}];
+            return NO;
+        }
+    }
     if(interrupted)return AssemblyError(error,VIMLocalized(@"installerassembly.preparing-the-installer-took-longer-than-expected-or-was-cancelled", @"Preparing the installer took longer than expected or was cancelled. Your downloads are saved. Try again to resume setup."));
     if(task.terminationStatus==0) {
         if(end>begin) {

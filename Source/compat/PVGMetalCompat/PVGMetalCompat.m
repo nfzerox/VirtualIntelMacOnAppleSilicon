@@ -1751,6 +1751,133 @@ static void pvgLoadHardwareVideoPlugin(void) {
     });
 }
 
+#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 101500
+// Catalina runs Big Sur's MetalSerializer (MetalSerializerOriginal), whose
+// serializeTextureDescriptor() reads MTLTextureDescriptorPrivate at Big Sur's
+// offsets. Catalina's struct has no rotation, compressionMode or
+// sparseSurfaceDefaultValue, so every texture reached the host with
+// framebufferOnly taken from usage, usage from protectionOptions and
+// allowGPUOptimizedContents from storageMode. The host tolerated that for
+// ordinary textures but asserts (and stops the VM) for a texture made from a
+// buffer, which OpenCL images use. Serialize from Catalina's layout instead.
+typedef struct {
+    uint64_t textureType, pixelFormat, width, height, depth, mipmapLevelCount,
+        sampleCount, arrayLength;
+    uint8_t zeroFill, framebufferOnly, isDrawable;
+    uint32_t swizzle;
+    uint8_t writeSwizzleEnabled;
+    uint64_t usage, resourceOptions;
+    uint8_t allowGPUOptimizedContents, forceResourceIndex;
+    uint32_t resourceIndex;
+    uint64_t protectionOptions, resolvedUsage, cpuCacheMode, storageMode;
+} PVGCatalinaTextureDescriptorPrivate;
+_Static_assert(__builtin_offsetof(PVGCatalinaTextureDescriptorPrivate, protectionOptions) == 0x68 &&
+               sizeof(PVGCatalinaTextureDescriptorPrivate) == 0x88, "Catalina MTLTextureDescriptorPrivate");
+
+static void pvgSerializeCatalinaTextureDescriptor(uint32_t *out, id descriptor) {
+    const PVGCatalinaTextureDescriptorPrivate *in =
+        ((const PVGCatalinaTextureDescriptorPrivate *(*)(id, SEL))objc_msgSend)(
+            descriptor, sel_registerName("descriptorPrivate"));
+    uint8_t *bytes = (uint8_t *)out;
+    out[0] = (out[0] & ~0xffffff7fu) | (uint32_t)(in->textureType & 0xf) |
+        (uint32_t)(in->framebufferOnly & 1) << 4 |
+        (uint32_t)(in->isDrawable & 1) << 5 |
+        (uint32_t)(in->allowGPUOptimizedContents & 1) << 6 |
+        (uint32_t)(in->usage & 0xff) << 8 |
+        (uint32_t)(in->pixelFormat & 0xffff) << 16;
+    out[1] = (uint32_t)in->width;
+    out[2] = (uint32_t)in->height;
+    out[3] = (uint32_t)in->depth;
+    *(uint16_t *)(bytes + 0x10) = (uint16_t)in->mipmapLevelCount;
+    *(uint16_t *)(bytes + 0x12) = (uint16_t)in->sampleCount;
+    *(uint16_t *)(bytes + 0x14) = (uint16_t)in->arrayLength;
+    *(uint16_t *)(bytes + 0x16) = (uint16_t)in->resourceOptions;
+    *(uint64_t *)(bytes + 0x18) = in->protectionOptions;
+}
+
+static void *pvgFindLocalSymbol(const char *imageSuffix, const char *name) {
+    for (uint32_t image = 0; image < _dyld_image_count(); ++image) {
+        const char *path = _dyld_get_image_name(image);
+        size_t length = path ? strlen(path) : 0, suffix = strlen(imageSuffix);
+        const struct mach_header_64 *header =
+            (const struct mach_header_64 *)_dyld_get_image_header(image);
+        if (length < suffix || strcmp(path + length - suffix, imageSuffix) ||
+            !header || header->magic != MH_MAGIC_64)
+            continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(image);
+        const struct segment_command_64 *linkedit = NULL;
+        const struct symtab_command *symtab = NULL;
+        const struct load_command *command =
+            (const struct load_command *)(header + 1);
+        for (uint32_t index = 0; index < header->ncmds; ++index) {
+            if (command->cmd == LC_SEGMENT_64 &&
+                !strcmp(((const struct segment_command_64 *)command)->segname,
+                        SEG_LINKEDIT))
+                linkedit = (const struct segment_command_64 *)command;
+            else if (command->cmd == LC_SYMTAB)
+                symtab = (const struct symtab_command *)command;
+            command = (const struct load_command *)((const uint8_t *)command +
+                                                     command->cmdsize);
+        }
+        if (!linkedit || !symtab)
+            return NULL;
+        uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+        const struct nlist_64 *symbols =
+            (const struct nlist_64 *)(base + symtab->symoff);
+        const char *strings = (const char *)(base + symtab->stroff);
+        for (uint32_t index = 0; index < symtab->nsyms; ++index)
+            if ((symbols[index].n_type & N_TYPE) == N_SECT &&
+                !strcmp(strings + symbols[index].n_un.n_strx, name))
+                return (void *)(symbols[index].n_value + (uintptr_t)slide);
+        return NULL;
+    }
+    return NULL;
+}
+
+static void pvgInstallCatalinaTextureDescriptorSerializer(void) {
+    static const uint8_t bigSurSerializer[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xf0, 0x48, 0x89, 0xfb,
+        0x48, 0x8b, 0x35, 0x43, 0xa4, 0x93, 0x14, 0x48, 0x89, 0xc7, 0xff, 0x15,
+        0xd2, 0xb7, 0xc4, 0x1b, 0x8b, 0x10, 0x8b, 0x0b, 0x83, 0xe2, 0x0f, 0x83,
+        0xe1, 0xf0, 0x09, 0xd1, 0x89, 0x0b, 0x8b, 0x50, 0x50, 0xc1};
+    Ivar ivar = class_getInstanceVariable(
+        objc_getClass("MTLTextureDescriptorInternal"), "_private");
+    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    // Only Catalina's own layout: zeroFill, framebufferOnly and isDrawable
+    // adjacent, no rotation.
+    if (!type || strstr(type, "\"rotation\"") ||
+        !strstr(type, "\"zeroFill\"c\"framebufferOnly\"c\"isDrawable\"c\"swizzle\"I"
+                      "\"writeSwizzleEnabled\"c\"\"(?=\"textureUsage\"Q\"usage\"Q)"
+                      "\"resourceOptions\"Q\"allowGPUOptimizedContents\"c"
+                      "\"forceResourceIndex\"c\"resourceIndex\"I"
+                      "\"protectionOptions\"Q"))
+        return;
+    uint8_t *site = pvgFindLocalSymbol("/MetalSerializerOriginal",
+        "__ZL26serializeTextureDescriptorR30MTLSerializedTextureDescriptorPK20MTLTextureDescriptor");
+    if (!site || memcmp(site, bigSurSerializer, sizeof bigSurSerializer)) {
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR,
+                         "PVG texture descriptor repair: serializer not found");
+        return;
+    }
+    uint8_t jump[14] = {0xff, 0x25, 0, 0, 0, 0};  // jmp *0(%rip)
+    uintptr_t target = (uintptr_t)pvgSerializeCatalinaTextureDescriptor;
+    memcpy(jump + 6, &target, sizeof target);
+    mach_vm_address_t page = (mach_vm_address_t)(uintptr_t)site &
+        ~((mach_vm_address_t)vm_page_size - 1);
+    mach_vm_size_t span = (((mach_vm_address_t)(uintptr_t)site + sizeof jump +
+        vm_page_size - 1) & ~((mach_vm_address_t)vm_page_size - 1)) - page;
+    if (mach_vm_protect(mach_task_self(), page, span, FALSE,
+                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
+        return;
+    memcpy(site, jump, sizeof jump);
+    __builtin___clear_cache((char *)site, (char *)site + sizeof jump);
+    (void)mach_vm_protect(mach_task_self(), page, span, FALSE,
+                          VM_PROT_READ | VM_PROT_EXECUTE);
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                     "PVG texture descriptor repair installed");
+}
+#endif
+
 __attribute__((constructor)) static void installPVGResourceABIAdapter(void) {
     pvgEnableSkyLightClientStorage();
     (void)pvgInstallIOAccelDisplayCompletionABIRepair();
@@ -1763,6 +1890,7 @@ __attribute__((constructor)) static void installPVGResourceABIAdapter(void) {
     // VideoToolbox; loading a second copy from MetalSerializer recurses into
     // VideoToolboS's pthread_once and aborts with _os_once_gate_recursive_abort.
     pvgLoadHardwareVideoPlugin();
+    pvgInstallCatalinaTextureDescriptorSerializer();
 #endif
 
     // MetalSerializer can be preloaded before the first resource object is

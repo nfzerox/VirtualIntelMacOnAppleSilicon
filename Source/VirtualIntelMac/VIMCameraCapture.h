@@ -84,6 +84,26 @@ static inline NSString *VIMCameraPreferredUID(NSDictionary *configuration) {
 }
 
 NSData *VIMCameraYUY2FromBGRA(const uint8_t *pixels,NSInteger width,NSInteger height,NSInteger bytesPerRow);
+NSData *VIMCameraJPEGFromBGRA(const uint8_t *pixels,NSInteger width,NSInteger height,NSInteger bytesPerRow,unsigned frameIndex);
+/// Motion-JPEG frames to offer the guest, fixed at launch: 1920x1080 and
+/// 1280x720 when the host camera makes 1080p, only 1280x720 when it makes
+/// 720p, none below that. The test pattern offers both.
+static inline unsigned VIMCameraMJPEGFramesForSize(int32_t width,int32_t height) {
+    if(width>=1920&&height>=1080)return 2;
+    if(width>=1280&&height>=720)return 1;
+    return 0;
+}
+static inline unsigned VIMCameraMJPEGFrames(NSDictionary *configuration) {
+    if([VIMCameraMode(configuration) isEqual:@"testpattern"])return VIM_CAMERA_MJPEG_MAX_FRAMES;
+    NSString *uid=VIMCameraFunctions(configuration).firstObject[@"UID"]?:VIMCameraPreferredUID(configuration);
+    AVCaptureDevice *device=uid.length?[AVCaptureDevice deviceWithUniqueID:uid]:nil;
+    unsigned frames=0;
+    for(AVCaptureDeviceFormat *format in device.formats) {
+        CMVideoDimensions size=CMVideoFormatDescriptionGetDimensions(format.formatDescription);
+        frames=MAX(frames,VIMCameraMJPEGFramesForSize(size.width,size.height));
+    }
+    return frames;
+}
 @interface VIMCameraCapture : NSObject
 - (void)startWithSocketPath:(NSString *)path functions:(NSUInteger)functions guestOpened:(void (^)(NSString *uid))guestOpened log:(void (^)(NSString *message))log;
 - (void)updateWithCameras:(NSArray<NSDictionary<NSString *,NSString *> *> *)cameras mode:(NSString *)mode preferredUID:(NSString *)uid enabled:(BOOL)enabled;

@@ -82,6 +82,10 @@ static NSArray<NSString *> *InstallTargets(NSString *guest,BOOL passthroughOpenG
 static BOOL TransactionTargetsMatchPolicy(NSArray *actual,NSString *guest,BOOL passthroughOpenGL) {
     NSArray *current=InstallTargets(guest,passthroughOpenGL);
     if([actual isEqual:current])return YES;
+    // Catalina transactions from before the completed OpenCL runtime lack only that last target.
+    NSString *openCLRuntime=@"System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/3902/Libraries/lib/clang/902.14/lib/darwin/libopencl_rt_osx_air2.2.a";
+    if([guest isEqual:@"catalina"]&&[current.lastObject isEqual:openCLRuntime]&&
+       [actual isEqual:[current subarrayWithRange:NSMakeRange(0,current.count-1)]])return YES;
     // Older transactions included mutable app preferences. Retire exactly
     // those two targets, not any graphics binary or boot-policy preference.
     if(![guest isEqual:@"mojave"])return NO;

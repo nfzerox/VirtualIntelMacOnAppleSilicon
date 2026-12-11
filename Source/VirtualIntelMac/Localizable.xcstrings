@@ -199,6 +199,24 @@
         }
       }
     },
+    "app.dock-click-shows-library": {
+      "comment": "AppDelegate.m: Click the Dock icon to show Library",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Click the Dock icon to show Library"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点按程序坞图标时显示资源库"
+          }
+        }
+      }
+    },
     "app.downloads-will-appear-here-when-you-create-a-mac": {
       "comment": "AppDelegate.m: Downloads will appear here when you create a Mac.",
       "extractionState": "manual",
@@ -930,42 +948,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "GPU加速和应用界面由nfzerox开发\n融合式硬件加速虚拟化由Sam Henri Gold开发\n%@"
-          }
-        }
-      }
-    },
-    "appdelegate.reset-onboarding-values": {
-      "comment": "AppDelegate.m: Reset Onboarding Values",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reset Onboarding Values"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重置新手引导状态"
-          }
-        }
-      }
-    },
-    "appdelegate.show-camera-test-pattern": {
-      "comment": "AppDelegate.m: Show the camera Test Pattern mode",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show the camera Test Pattern mode"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "显示相机测试图案模式"
           }
         }
       }
@@ -8273,6 +8255,24 @@
         }
       }
     },
+    "installerassembly.disk-image-service-not-responding": {
+      "comment": "VIMInstallerAssembly.m: This Mac’s disk image service isn’t responding.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Mac’s disk image service isn’t responding."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台Mac的磁盘映像服务没有响应。"
+          }
+        }
+      }
+    },
     "installerassembly.installer-assembled-bootable-media-preparation-is-next": {
       "comment": "VIMInstallerAssembly.m: Installer assembled. Bootable media preparation is next.",
       "extractionState": "manual",
@@ -8575,6 +8575,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "恢复系统版本或启动文件与所选macOS不符。"
+          }
+        }
+      }
+    },
+    "installerassembly.restart-your-mac-then-try-again-downloads-saved": {
+      "comment": "VIMInstallerAssembly.m: Restart your Mac, then try again. Your downloads are saved.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart your Mac, then try again. Your downloads are saved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请重新启动Mac后再试。你的下载已保留。"
           }
         }
       }
@@ -23685,7 +23703,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此开发构建不包含USB捕获功能。请打开完整的虚拟Intel Mac应用。"
+            "value": "此开发构建不包含USB捕捉功能。请打开完整的虚拟Intel Mac应用。"
           }
         }
       }
@@ -23757,7 +23775,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "USB捕获尚未就绪。"
+            "value": "USB捕捉尚未就绪。"
           }
         }
       }

@@ -35,6 +35,12 @@ const uint8_t vim_camera_frame_tall[30] = {
     0x01, 0x2a, 0x2c, 0x0a, 0x00
 };
 
+/* Motion-JPEG format, format index 2. Its frames are built by
+ * vim_camera_mjpeg_frame. bmFlags 0: samples are not a fixed size. */
+const uint8_t vim_camera_format_mjpeg[11] = {
+    0x0b, 0x24, 0x06, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00
+};
+
 void vim_camera_function_headers(unsigned index, uint8_t vc[13], uint8_t vs[14]) {
     memcpy(vc, vim_camera_vc_header, 13);
     memcpy(vs, vim_camera_vs_header, 14);
@@ -141,6 +147,23 @@ void vim_camera_ingress(VIMCameraIngress *ingress, VIMCameraFeed *feed, VIMCamer
             if (!ingress->phase) ingress->magic_got = 0;
             continue;
         }
+        if (ingress->phase == 4) {
+            uint32_t length;
+            ingress->length[ingress->length_got++] = byte;
+            if (ingress->length_got < 4) continue;
+            memcpy(&length, ingress->length, 4);
+            ingress->magic_got = 0;
+            ingress->length_got = 0;
+            if (!length || length > VIM_CAMERA_JPEG_MAX_BYTES) {
+                ingress->phase = 0;
+                continue;
+            }
+            ingress_feed(feed, streams, stream_count, ingress->magic, 4);
+            ingress_feed(feed, streams, stream_count, ingress->length, 4);
+            ingress->phase = 1;
+            ingress->frame_left = 1u + length;
+            continue;
+        }
         if (ingress->phase == 3) {
             ingress->body[ingress->body_got++] = byte;
             if (ingress->body_got < ingress->body_left) continue;
@@ -158,8 +181,11 @@ void vim_camera_ingress(VIMCameraIngress *ingress, VIMCameraFeed *feed, VIMCamer
             ingress->body_got = 0;
         } else if (magic == VIM_CAMERA_FRAME_MAGIC) {
             ingress->phase = 1;
-            ingress->frame_left = 5u + VIM_CAMERA_FRAME_BYTES;
+            ingress->frame_left = 5u + VIM_CAMERA_SOURCE_BYTES;
             ingress_feed(feed, streams, stream_count, ingress->magic, 4);
+        } else if (magic == VIM_CAMERA_JPEG_MAGIC) {
+            ingress->phase = 4;
+            ingress->length_got = 0;
         } else {
             memmove(ingress->magic, ingress->magic + 1, 3);
             ingress->magic_got = 3;
@@ -171,8 +197,9 @@ void vim_camera_stream_init(VIMCameraStream *stream) {
     memset(stream, 0, sizeof *stream);
     stream->control_interface = 0;
     stream->stream_interface = 1;
-    stream->frame[0] = calloc(1, VIM_CAMERA_FRAME_BYTES);
-    stream->frame[1] = calloc(1, VIM_CAMERA_FRAME_BYTES);
+    stream->format_index = VIM_CAMERA_FORMAT_YUY2;
+    stream->frame[0] = calloc(1, VIM_CAMERA_BUFFER_BYTES);
+    stream->frame[1] = calloc(1, VIM_CAMERA_BUFFER_BYTES);
 }
 
 void vim_camera_stream_fini(VIMCameraStream *stream) {
@@ -181,8 +208,10 @@ void vim_camera_stream_fini(VIMCameraStream *stream) {
     memset(stream, 0, sizeof *stream);
 }
 
-static int probe_acceptable(const uint8_t *data, unsigned length) {
+static int probe_acceptable(const VIMCameraStream *stream, const uint8_t *data, unsigned length) {
     if (length < VIM_CAMERA_PROBE_BYTES) return 0;
+    if (data[2] == VIM_CAMERA_FORMAT_MJPEG)
+        return stream->mjpeg_frames && data[3] <= stream->mjpeg_frames;
     return data[2] <= 1 && data[3] <= VIM_CAMERA_FRAME_TALL;
 }
 
@@ -200,7 +229,36 @@ void vim_camera_frame_set_rate(uint8_t desc[30], unsigned fps) {
     put32(desc + 26, interval);
 }
 
+void vim_camera_mjpeg_frame(uint8_t desc[30], unsigned index, unsigned fps) {
+    unsigned width, height;
+    uint32_t bits, interval;
+    if (fps < 1) fps = 1;
+    vim_camera_mjpeg_size(index, &width, &height);
+    bits = VIM_CAMERA_JPEG_MAX_BYTES * 8u * fps;
+    interval = 10000000u / fps;
+    memset(desc, 0, 30);
+    desc[0] = 30;
+    desc[1] = 0x24;
+    desc[2] = 0x07;
+    desc[3] = (uint8_t)index;
+    desc[5] = (uint8_t)width; desc[6] = (uint8_t)(width >> 8);
+    desc[7] = (uint8_t)height; desc[8] = (uint8_t)(height >> 8);
+    put32(desc + 9, bits);
+    put32(desc + 13, bits);
+    put32(desc + 17, VIM_CAMERA_JPEG_MAX_BYTES);
+    put32(desc + 21, interval);
+    desc[25] = 1;
+    put32(desc + 26, interval);
+}
+
+static uint32_t max_frame_bytes(const VIMCameraStream *stream) {
+    if (!stream->isight && stream->format_index == VIM_CAMERA_FORMAT_MJPEG) return VIM_CAMERA_JPEG_MAX_BYTES;
+    return vim_camera_stream_frame_bytes(stream);
+}
+
 uint32_t vim_camera_stream_frame_bytes(const VIMCameraStream *stream) {
+    if (!stream->isight && stream->format_index == VIM_CAMERA_FORMAT_MJPEG)
+        return stream->frame_length[stream->active & 1];
     return stream->isight || stream->frame_index == VIM_CAMERA_FRAME_TALL ?
         2u * VIM_CAMERA_FRAME_BYTES : VIM_CAMERA_FRAME_BYTES;
 }
@@ -218,12 +276,29 @@ static uint32_t packet_bytes(const VIMCameraStream *stream) {
 static void remember_commit(VIMCameraStream *stream, const uint8_t *data) {
     uint32_t frame, packet = packet_bytes(stream);
     if (!stream->isight) {
-        stream->frame_index = data[3] == VIM_CAMERA_FRAME_TALL ? VIM_CAMERA_FRAME_TALL : 1;
+        uint8_t format = data[2] == VIM_CAMERA_FORMAT_MJPEG && stream->mjpeg_frames ?
+            VIM_CAMERA_FORMAT_MJPEG : VIM_CAMERA_FORMAT_YUY2;
+        uint8_t index;
+        if (format == VIM_CAMERA_FORMAT_MJPEG)
+            index = data[3] >= 1 && data[3] <= stream->mjpeg_frames ? data[3] : 1;
+        else index = data[3] == VIM_CAMERA_FRAME_TALL ? VIM_CAMERA_FRAME_TALL : 1;
+        if (format != stream->format_index || index != stream->frame_index) {
+            /* A frame of the old format or size must not reach the new one. */
+            stream->active_valid = 0;
+            stream->pending_valid = 0;
+            stream->have_frame = 0;
+            stream->frame_length[0] = stream->frame_length[1] = 0;
+        }
+        stream->format_index = format;
+        stream->frame_index = index;
         stream->offset = 0;
     }
-    frame = vim_camera_stream_frame_bytes(stream);
+    frame = max_frame_bytes(stream);
     memcpy(stream->negotiated, data, VIM_CAMERA_PROBE_BYTES);
-    if (!stream->isight) stream->negotiated[3] = stream->frame_index;
+    if (!stream->isight) {
+        stream->negotiated[2] = stream->format_index;
+        stream->negotiated[3] = stream->frame_index;
+    }
     memcpy(stream->negotiated + 18, &frame, 4);
     memcpy(stream->negotiated + 22, &packet, 4);
     stream->have_negotiated = 1;
@@ -296,7 +371,7 @@ int vim_camera_stream_control(VIMCameraStream *stream, uint16_t request,
     if (!inbound && operation == 0x01) {
         if (stream->isight && length >= VIM_CAMERA_PROBE_BYTES) {
             remember_commit(stream, data);
-        } else if (!probe_acceptable(data, length)) {
+        } else if (!probe_acceptable(stream, data, length)) {
             return -1;
         } else {
             remember_commit(stream, data);
@@ -316,9 +391,11 @@ void vim_camera_stream_set_interface(VIMCameraStream *stream, int interface, int
     refresh_streaming(stream);
 }
 
-int vim_camera_stream_push_frame(VIMCameraStream *stream, const uint8_t *yuy2, uint32_t length) {
+static int push_frame(VIMCameraStream *stream, const uint8_t *bytes, uint32_t length, int jpeg) {
     int slot;
-    if (!yuy2 || length != VIM_CAMERA_FRAME_BYTES || !stream->frame[0] || !stream->frame[1]) return -1;
+    if (!bytes || !stream->frame[0] || !stream->frame[1]) return -1;
+    if (jpeg != (!stream->isight && stream->format_index == VIM_CAMERA_FORMAT_MJPEG)) return -1;
+    if (jpeg ? !length || length > VIM_CAMERA_JPEG_MAX_BYTES : length != VIM_CAMERA_SOURCE_BYTES) return -1;
     if (!stream->active_valid && !stream->pending_valid) {
         slot = stream->active;
         stream->offset = 0;
@@ -328,10 +405,19 @@ int vim_camera_stream_push_frame(VIMCameraStream *stream, const uint8_t *yuy2, u
         slot = stream->active ^ 1;
         stream->pending_valid = 1;
     }
-    memcpy(stream->frame[slot], yuy2, VIM_CAMERA_FRAME_BYTES);
+    memcpy(stream->frame[slot], bytes, length);
+    stream->frame_length[slot] = length;
     stream->have_frame = 1;
     stream->sequence++;
     return 0;
+}
+
+int vim_camera_stream_push_frame(VIMCameraStream *stream, const uint8_t *yuy2, uint32_t length) {
+    return push_frame(stream, yuy2, length, 0);
+}
+
+int vim_camera_stream_push_jpeg(VIMCameraStream *stream, const uint8_t *jpeg, uint32_t length) {
+    return push_frame(stream, jpeg, length, 1);
 }
 
 static uint32_t vim_bus_frindex;
@@ -368,10 +454,12 @@ int vim_camera_stream_iso(VIMCameraStream *stream, uint8_t *packet, int capacity
     }
     if (!stream->active_valid) {
         if (stream->isight) return 0;
+        /* No JPEG yet: send nothing rather than a picture of another format. */
+        if (stream->format_index == VIM_CAMERA_FORMAT_MJPEG && !stream->have_frame) return 0;
         if (!stream->have_frame) {
             uint32_t i;
             uint8_t *dest = stream->frame[stream->active];
-            for (i = 0; i + 3 < VIM_CAMERA_FRAME_BYTES; i += 4) {
+            for (i = 0; i + 3 < VIM_CAMERA_SOURCE_BYTES; i += 4) {
                 dest[i] = 0;
                 dest[i + 1] = 128;
                 dest[i + 2] = 0;
@@ -406,20 +494,22 @@ int vim_camera_stream_iso(VIMCameraStream *stream, uint8_t *packet, int capacity
         memcpy(packet + 10, &sof, 2);
     }
     total = vim_camera_stream_frame_bytes(stream);
+    if (!total) return 0;
     chunk = total - stream->offset;
     if (chunk > (uint32_t)(capacity - (int)header))
         chunk = (uint32_t)(capacity - (int)header);
     finishing = stream->offset + chunk >= total;
-    if (total == VIM_CAMERA_FRAME_BYTES) {
+    if (total == VIM_CAMERA_SOURCE_BYTES || stream->format_index == VIM_CAMERA_FORMAT_MJPEG) {
         memcpy(packet + header, stream->frame[stream->active] + stream->offset, chunk);
     } else {
+        /* The 640x240 frame: every other row of the 640x480 source. */
         const uint32_t line = VIM_CAMERA_WIDTH * 2;
         uint32_t done = 0;
         while (done < chunk) {
             uint32_t at = stream->offset + done, column = at % line;
             uint32_t piece = line - column;
             if (piece > chunk - done) piece = chunk - done;
-            memcpy(packet + header + done, stream->frame[stream->active] + (at / line / 2) * line + column, piece);
+            memcpy(packet + header + done, stream->frame[stream->active] + (at / line * 2) * line + column, piece);
             done += piece;
         }
     }
@@ -444,7 +534,7 @@ int vim_camera_stream_iso(VIMCameraStream *stream, uint8_t *packet, int capacity
 
 void vim_camera_feed_init(VIMCameraFeed *feed) {
     memset(feed, 0, sizeof *feed);
-    feed->payload = calloc(1, VIM_CAMERA_FRAME_BYTES);
+    feed->payload = calloc(1, VIM_CAMERA_BUFFER_BYTES);
 }
 
 void vim_camera_feed_fini(VIMCameraFeed *feed) {
@@ -458,7 +548,10 @@ static void vim_camera_feed_header(VIMCameraFeed *feed, unsigned count, int stre
     if (feed->header_got < VIM_CAMERA_FRAME_HEADER_BYTES) return;
     memcpy(&magic, feed->header, 4);
     memcpy(&length, feed->header + 4, 4);
-    if (magic == VIM_CAMERA_FRAME_MAGIC && length == VIM_CAMERA_FRAME_BYTES) {
+    if ((magic == VIM_CAMERA_FRAME_MAGIC && length == VIM_CAMERA_SOURCE_BYTES) ||
+        (magic == VIM_CAMERA_JPEG_MAGIC && length && length <= VIM_CAMERA_JPEG_MAX_BYTES)) {
+        feed->jpeg = magic == VIM_CAMERA_JPEG_MAGIC;
+        feed->expected = length;
         feed->function = feed->header[8];
         feed->drop = !streams || feed->function >= count;
         feed->in_payload = 1;
@@ -475,14 +568,14 @@ void vim_camera_feed(VIMCameraFeed *feed, VIMCameraStream *streams, unsigned cou
     if (!feed->payload) return;
     while (i < nbytes) {
         if (feed->in_payload) {
-            size_t run = VIM_CAMERA_FRAME_BYTES - feed->payload_got;
+            size_t run = feed->expected - feed->payload_got;
             if (run > nbytes - i) run = nbytes - i;
             memcpy(feed->payload + feed->payload_got, bytes + i, run);
             feed->payload_got += (uint32_t)run;
             i += run;
-            if (feed->payload_got < VIM_CAMERA_FRAME_BYTES) continue;
+            if (feed->payload_got < feed->expected) continue;
             if (!feed->drop)
-                vim_camera_stream_push_frame(&streams[feed->function], feed->payload, VIM_CAMERA_FRAME_BYTES);
+                push_frame(&streams[feed->function], feed->payload, feed->expected, feed->jpeg);
             feed->in_payload = 0;
             feed->header_got = 0;
             continue;

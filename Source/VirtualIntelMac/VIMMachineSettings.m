@@ -23,6 +23,8 @@
 #include <sys/stat.h>
 #include <math.h>
 @import AVFoundation;
+@import ApplicationServices;
+@import UniformTypeIdentifiers;
 
 @interface VIMConfigurationDocument : NSView
 @property BOOL drawsWindowBackground;
@@ -300,7 +302,6 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMNetworkChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(packageRelocated:) name:@"VIMMachineRelocated" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cameraDriverChanged:) name:@"VIMCameraDriverChanged" object:nil];
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cameraDriverChanged:) name:@"VIMCameraTestPatternChanged" object:nil];
         window.title=[NSString stringWithFormat:VIMLocalized(@"ui.configuration", @"“%@” Configuration"),machine.name];
         NSToolbar *toolbar=[[NSToolbar alloc] initWithIdentifier:@"VIMConfigurationToolbar"];
         toolbar.delegate=self;toolbar.displayMode=NSToolbarDisplayModeIconAndLabel;

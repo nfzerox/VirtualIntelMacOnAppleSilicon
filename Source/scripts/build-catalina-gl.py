@@ -12,8 +12,14 @@ import tarfile
 import tempfile
 
 
-def rebuild_adapters(output):
-    """Refresh project code without re-extracting or changing Apple donors."""
+OPENCL_RUNTIME = 'System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/3902/Libraries/lib/clang/902.14/lib/darwin/libopencl_rt_osx_air2.2.a'
+
+
+def rebuild_adapters(output, opencl_clang=None):
+    """Refresh project code without re-extracting or changing Apple donors.
+
+    With opencl_clang (a Catalina guest's GPUCompiler 3902 clang/902.14 directory), also rebuild the
+    completed OpenCL runtime (build-catalina-opencl-rt.py); otherwise keep the archived one."""
     source = Path(__file__).resolve().parents[1]
     output.mkdir(parents=True, exist_ok=False)
     with tarfile.open(source/'prebuilt/catalina-gl/catalina-gl.tar.gz', 'r:gz') as archive:
@@ -33,6 +39,11 @@ def rebuild_adapters(output):
                     '-o', str(serializer/'Versions/A/MetalSerializer')], check=True)
     renderer = payload/'System/Library/Extensions/AppleMetalOpenGLRenderer.bundle'
     helper = renderer/'Contents/MacOS/PVGOpenGLMetal.dylib'
+    if opencl_clang:
+        runtime = payload/OPENCL_RUNTIME
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        runtime.unlink(missing_ok=True)
+        runpy.run_path(str(source/'scripts/build-catalina-opencl-rt.py'))['build'](opencl_clang, runtime)
     helper.unlink()
     subprocess.run(['/bin/zsh', str(source/'scripts/build-opengl-metal-probe'), str(helper)], check=True)
     for path in (serializer/'Versions/A/MetalSerializer', serializer, renderer):
@@ -153,5 +164,11 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--adapters-only', action='store_true',
                         help='Rebuild project adapters from the vendored donor archive; no dsce/extraction required')
+    parser.add_argument('--opencl-runtime', type=Path, metavar='CLANG_DIR',
+                        help="With --adapters-only: rebuild the completed OpenCL runtime from a Catalina guest's "
+                             'GPUCompiler.framework/Versions/3902/Libraries/lib/clang/902.14')
     args = parser.parse_args()
-    print((rebuild_adapters if args.adapters_only else build)(args.output))
+    if args.adapters_only:
+        print(rebuild_adapters(args.output, args.opencl_runtime))
+    else:
+        print(build(args.output))
