@@ -41,6 +41,7 @@
 #import "VIMNetworkDefaults.h"
 #import "VIMNetworkClient.h"
 #import "VIMClipboardBridge.h"
+#import "VIMSetupClipboardPolicy.h"
 #import "VIMVideoBridge.h"
 #import "VIMWindowGeometry.h"
 #import "../compat/VIMForceTermination.h"
@@ -3186,13 +3187,26 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
             // boot the guest bootstrap checks native files for update repair.
             session.openGLDesktopMonitoring=YES;[session refreshGuestStatus];return;
         }
-        if(([@[@"desktop-wait",@"desktop-services-wait"] containsObject:phase])&&
+        if(([@[@"desktop-wait",@"desktop-services-wait",@"file-sharing-busy"] containsObject:phase])&&
            [session.machine.configuration[@"InstallState"] isEqual:@"installed"]){
             NSDictionary *rep=[outcome[@"Report"] isKindOfClass:NSDictionary.class]?outcome[@"Report"]:nil;
             NSString *boot=[rep[@"BootSessionUUID"] isKindOfClass:NSString.class]&&[rep[@"BootSessionUUID"] length]?rep[@"BootSessionUUID"]:@"installed-pre-desktop";
-            [session suppressProblemDialogsForBoot:boot];
-            [session mountSharedFoldersForBoot:boot];
-            [session provisionVideoBridgeForBoot:boot];
+            NSNumber *consoleUID=nil;NSString *desktopBoot=nil;
+            if(VIMSetupOutcomeClipboardIdentity(outcome,session.machine.configuration[@"InstallState"],&consoleUID,&desktopBoot)) {
+                // First installed boot: setup may wait minutes on desktop
+                // services. Start clipboard sharing for the signed-in user now
+                // rather than only after setup completes (the same boot UUID
+                // keeps it from being provisioned twice afterward).
+                [session adoptClipboardConsoleUID:consoleUID];
+                [session updateClipboardForBoot:desktopBoot];
+            }
+            // A started clipboard provision owns the agent; its completion
+            // runs these same steps, as after the normal desktop status.
+            if(!session.clipboardPending){
+                [session suppressProblemDialogsForBoot:boot];
+                [session mountSharedFoldersForBoot:boot];
+                [session provisionVideoBridgeForBoot:boot];
+            }
         }
         session.guestStatus.stringValue=[phase isEqual:@"payload-media-wait"]?VIMLocalized(@"session.waiting-for-the-graphics-update-disc", @"Waiting for the graphics update disc…"):
             [phase isEqual:@"root-volume-wait"]?VIMLocalized(@"session.waiting-for-this-mac-s-startup-disk", @"Waiting for this Mac’s startup disk…"):
@@ -3261,18 +3275,19 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
     }];
     return YES;
 }
+- (void)adoptClipboardConsoleUID:(NSNumber *)uid {
+    if(uid==self.clipboardUID||[uid isEqual:self.clipboardUID])return;
+    [self.clipboard stop];self.clipboard=nil;self.clipboardConfiguredBoot=nil;
+    self.clipboardUID=uid;self.clipboardRetryAfter=nil;
+    self.usernameBoot=nil;
+    // Preserve an explicitly entered Remote Login account while no
+    // console user is known; a fresh valid observation replaces it.
+}
 - (void)finishGuestStatus:(NSDictionary *)report error:(NSError *)error {
     self.guestPending=NO;if(!self.task.running)return;
     NSArray *previousAddresses=self.guestIPAddresses;
     if(!error&&[report[@"ConsoleUID"] isKindOfClass:NSNumber.class]) {
-        NSNumber *uid=[report[@"ConsoleUID"] unsignedIntValue]>=501?report[@"ConsoleUID"]:nil;
-        if(uid!=self.clipboardUID&&![uid isEqual:self.clipboardUID]) {
-            [self.clipboard stop];self.clipboard=nil;self.clipboardConfiguredBoot=nil;
-            self.clipboardUID=uid;self.clipboardRetryAfter=nil;
-            self.usernameBoot=nil;
-            // Preserve an explicitly entered Remote Login account while no
-            // console user is known; a fresh valid observation replaces it.
-        }
+        [self adoptClipboardConsoleUID:[report[@"ConsoleUID"] unsignedIntValue]>=501?report[@"ConsoleUID"]:nil];
     }
     if(!error&&[report[@"NetworkInterfaces"] isKindOfClass:NSArray.class]) {
         NSMutableArray *addresses=[NSMutableArray new];NSString *mac=VIMNetworkMACAddress(self.machine.configuration);

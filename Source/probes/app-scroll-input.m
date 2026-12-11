@@ -58,7 +58,7 @@ int main(void) {@autoreleasepool {
     [events removeAllObjects];event.pointsY=6;[view scrollWheel:event];[view releaseInputCapture];[events removeAllObjects];
     event.pointsY=4;[view scrollWheel:event];NSCAssert(!events.count,@"Capture loss clears residual scrolling");
     event.gesturePhase=NSEventPhaseBegan;event.pointsX=1e200;event.pointsY=-1e200;[view scrollWheel:event];
-    NSCAssert(events.count==16,@"Large precise diagonal motion remains bounded to 4 ticks/axis (16 events)");
+    NSCAssert(events.count==64,@"Large precise diagonal motion remains bounded to 16 ticks/axis (64 events)");
     [events removeAllObjects];event.precise=NO;event.pointsX=1e200;event.pointsY=-1e200;[view scrollWheel:event];
     NSCAssert(events.count==64,@"Large discrete diagonal motion remains bounded to one 64-event packet");
     [events removeAllObjects];event.precise=YES;event.pointsX=NAN;event.pointsY=10;[view scrollWheel:event];

@@ -671,7 +671,7 @@ static NSDictionary *BundledGraphics(NSURL *support,NSString *guest,NSError **er
                     // account provisioner on the very first installed boot.
                     // Keep the guarded journal/password and use the existing
                     // cold coordinator cadence, not a timer inside the guest.
-                    if(!failure&&[reply[@"exitcode"] isEqual:@75]){completion(@{@"Phase":@"desktop-services-wait"},nil);return;}
+                    if(!failure&&[reply[@"exitcode"] isEqual:@75]){completion(@{@"Phase":@"desktop-services-wait",@"Report":report},nil);return;}
                     if(failure||![reply[@"exitcode"] isEqual:@0]){
                         NSString *detail=[[NSString alloc] initWithData:reply[@"stderr"]?:NSData.data encoding:NSUTF8StringEncoding];
                         completion(nil,failure?:SetupError(detail.length?detail:VIMLocalized(@"openglsetup.the-account-setup-could-not-finish-its-guarded-transaction-can", @"The account setup could not finish. Its guarded transaction can be resumed without replacing an existing account.")));return;
@@ -717,7 +717,7 @@ static NSDictionary *BundledGraphics(NSURL *support,NSString *guest,NSError **er
     BOOL initialPreferences=[account[@"InitialUserPreferencesPrepared"] isEqual:@NO];
     if(initialPreferences||((automatic||hostSharing)&&(![phase isEqual:@"complete"]||[account[@"DesktopServicesVersion"] integerValue]<2))) {
         [self tool:@"opengl-setup-status" arguments:@[@"--finish-first-login"] input:nil completion:^(NSDictionary *reply,NSError *failure){
-            if(!failure&&[reply[@"exitcode"] isEqual:@75]){completion(@{@"Phase":@"desktop-services-wait"},nil);return;}
+            if(!failure&&[reply[@"exitcode"] isEqual:@75]){completion(@{@"Phase":@"desktop-services-wait",@"Report":report},nil);return;}
             if(failure||![reply[@"exitcode"] isEqual:@0]){completion(nil,failure?:SetupError(VIMLocalized(@"openglsetup.the-one-time-login-handoff-could-not-be-retired-safely", @"The one-time login handoff could not be retired safely. Its state was retained.")));return;}
             [self readStatus:^(NSDictionary *next,NSError *issue){if(issue)completion(nil,issue);else [self advanceReport:next completion:completion];}];
         }];return;
@@ -737,7 +737,7 @@ static NSDictionary *BundledGraphics(NSURL *support,NSString *guest,NSError **er
             if([proof[@"Phase"] isEqual:@"needs-restart"]){
                 completion(@{@"Phase":@"needs-restart",@"Automatic":@(automatic),@"BootSessionUUID":self.bootUUID,@"Report":report},nil);return;
             }
-            if([proof[@"Phase"] isEqual:@"file-sharing-busy"]){completion(proof,nil);return;}
+            if([proof[@"Phase"] isEqual:@"file-sharing-busy"]){completion(@{@"Phase":@"file-sharing-busy",@"Report":report},nil);return;}
             [self advanceReport:report completion:completion];
         }];return;
     }

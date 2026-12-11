@@ -968,13 +968,10 @@ static BOOL VIMTouchIsFromTrackpad(NSTouch *touch) {
     // preserve the host's already-directed scroll delta directly.
     CGFloat direction=(self.guestHasNaturalScrolling&&e.isDirectionInvertedFromDevice)?-1:1;
     CGFloat totals[2]={self.wheelRemainderX+x*direction,self.wheelRemainderY+y*direction};
-    // Cap per-event precise wheel bursts so a single fast trackpad event does
-    // not emit a dense click burst that triggers exponential guest HID wheel
-    // acceleration; keep discrete wheel mice bounded to 16 ticks per event.
-    CGFloat limit=precise?4:16;
+    // Bound each axis to 16 ticks without retaining a backlog.
     NSMutableArray *events=[NSMutableArray array];
     for(NSUInteger axis=0;axis<2;axis++) {
-        CGFloat total=MAX(-limit,MIN(limit,totals[axis]));
+        CGFloat total=MAX(-16,MIN(16,totals[axis]));
         NSUInteger count=(NSUInteger)floor(fabs(total)+1e-9);
         NSString *button=axis==0?(total>0?@"wheel-left":@"wheel-right"):
             (total>0?@"wheel-up":@"wheel-down");

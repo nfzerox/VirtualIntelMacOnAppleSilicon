@@ -1952,6 +1952,14 @@ static void StageAccount(VIMInstallTarget *target,NSURL *system,NSDictionary *ow
     BOOL lion=[guest isEqual:@"lion"];
     BOOL mountain=[guest isEqual:@"mountainlion"];
     BOOL mavericks=[guest isEqual:@"mavericks"];
+    // Turn fast user switching off on every release. Lion and Mountain
+    // Lion turn it on when the key is missing, which puts the account
+    // name in the menu bar. A one-account VM has nobody to switch to;
+    // Users & Groups (Login Options) still turns it back on.
+    NSString *globalPath=@"Library/Preferences/.GlobalPreferences.plist";
+    NSMutableDictionary *preferences=[Plist(At(target.root,globalPath)) mutableCopy]?:[NSMutableDictionary dictionary];
+    preferences[@"MultipleSessionEnabled"]=@NO;
+    [target plist:globalPath value:preferences mode:0644];
     BOOL bigSur=VIMIsAssistantGuest(guest);
     BOOL miniBuddy=bigSur||[@[@"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave",@"catalina"] containsObject:guest];
     NSString *algorithm=lion?@"SALTED-SHA512":((mountain||mavericks||miniBuddy)?@"SALTED-SHA512-PBKDF2":nil);

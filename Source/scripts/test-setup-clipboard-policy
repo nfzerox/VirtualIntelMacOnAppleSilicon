@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+source_dir="$(cd "$(dirname "$0")/.." && pwd)"
+mkdir -p "$source_dir/Build/Probes"
+xcrun clang -fobjc-arc -fmodules -Wall -Werror -mmacosx-version-min=11.0 \
+  -I "$source_dir/VirtualIntelMac" -framework Foundation \
+  "$source_dir/probes/setup-clipboard-policy.m" -o "$source_dir/Build/Probes/setup-clipboard-policy"
+"$source_dir/Build/Probes/setup-clipboard-policy"
+# The coordinator must hand the setup report to the session on these waits.
+for phase in desktop-services-wait file-sharing-busy; do
+  grep -q "@\"Phase\":@\"$phase\",@\"Report\":report" "$source_dir/VirtualIntelMac/VIMOpenGLSetup.m" ||
+    { echo "FAIL: $phase outcome carries no setup report" >&2; exit 1; }
+done
+grep -q 'VIMSetupOutcomeClipboardIdentity(outcome' "$source_dir/VirtualIntelMac/VIMSession.m" ||
+  { echo "FAIL: the setup coordinator's waits do not start clipboard sharing" >&2; exit 1; }
