@@ -46,21 +46,14 @@ int main(void){@autoreleasepool {
     assert(VIMOpenGLBundledSupportMatches(@"lion",report,versioned)); // no rebuild churn
     graphics[@"GraphicsSupportRevision"]=@12;
     assert(VIMOpenGLBundledSupportMatches(@"lion",report,versioned)); // no downgrade
-    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
+    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",
+        @"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"]){
         NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
-        assert(!VIMOpenGLBundledSupportMatches(guest,report,bundled)); // rev 12 upgrades across all families
-    }
-    graphics[@"GraphicsSupportRevision"]=@13;
-    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
-        NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
-        BOOL affected=[@[@"tiger",@"leopard",@"snowleopard",@"lion"] containsObject:guest];
-        assert(VIMOpenGLBundledSupportMatches(guest,report,bundled)==!affected);
-    }
-    graphics[@"GraphicsSupportRevision"]=@14;
-    for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mavericks",@"highsierra"]){
-        NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
-        BOOL affected=[@[@"tiger",@"leopard"] containsObject:guest]; // 2.3.2: Leopard's PR #65 GLEngine
-        assert(VIMOpenGLBundledSupportMatches(guest,report,bundled)==!affected);
+        assert([bundled[@"GraphicsSupportRevision"] isEqual:@18]);
+        graphics[@"GraphicsSupportRevision"]=@17;
+        assert(!VIMOpenGLBundledSupportMatches(guest,report,bundled));
+        graphics[@"GraphicsSupportRevision"]=@18;
+        assert(VIMOpenGLBundledSupportMatches(guest,report,bundled));
     }
     [graphics removeObjectForKey:@"GraphicsSupportRevision"];
     NSDictionary *ack=@{@"MachineIdentifier":@"machine",@"RequestState":@"acknowledged",@"FromBootSessionUUID":old,@"GuestReport":before};

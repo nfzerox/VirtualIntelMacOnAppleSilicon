@@ -4745,6 +4745,7 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
         "mkdir -p '/Library/Application Support/Virtual Intel Mac/GuestTools'\n"
         "chmod 755 '/Library/Application Support/Virtual Intel Mac' '/Library/Application Support/Virtual Intel Mac/GuestTools' 2>/dev/null || true\n"
         "DYLD_CHANGED=0\n"
+        "KEXT_CHANGED=0\n"
         "install_atomic() {\n"
         "  src=\"$1\"; dst=\"$2\"; mode=\"$3\"\n"
         "  if [ -f \"$dst\" ] && /usr/bin/cmp -s \"$src\" \"$dst\" 2>/dev/null; then\n"
@@ -4754,7 +4755,10 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
         "  cp \"$src\" \"${dst}.vim-new\"\n"
         "  chmod \"$mode\" \"${dst}.vim-new\"\n"
         "  mv -f \"${dst}.vim-new\" \"$dst\"\n"
-        "  case \"$dst\" in /System/Library/Frameworks/*) DYLD_CHANGED=1 ;; esac\n"
+        "  case \"$dst\" in\n"
+        "    /System/Library/Frameworks/*) DYLD_CHANGED=1 ;;\n"
+        "    /Library/Extensions/*) KEXT_CHANGED=1 ;;\n"
+        "  esac\n"
         "}\n"
         // Sonoma and later may cover /Library/GPUBundles for this boot (see
         // vim-gpu-overlay.sh); uncover it only when a file actually changes.
@@ -5134,7 +5138,6 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
             @"if [ -f /Library/Extensions/PassthroughOpenGLTransport.kext/Contents/MacOS/PassthroughOpenGLTransport ]; then\n"
             "  install_atomic \"$dir/MojaveGLKext\" /Library/Extensions/PassthroughOpenGLTransport.kext/Contents/MacOS/PassthroughOpenGLTransport 755\n"
             "  chown -R root:wheel /Library/Extensions/PassthroughOpenGLTransport.kext 2>/dev/null || true\n"
-            "  (/usr/sbin/kextcache -i / >/dev/null 2>&1 &)\n"
             "fi\n"];
     }
     if(files[@"IOSurfaceABIBinary"]){
@@ -5147,6 +5150,13 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
             "  install_atomic \"$dir/IOSurfaceABIInfo\" \"$K/Info.plist\" 644\n"
             "  install_atomic \"$dir/IOSurfaceABISignature\" \"$K/_CodeSignature/CodeResources\" 644\n"
             "  chown -R root:wheel /Library/Extensions/PVGIOSurfaceABI.kext 2>/dev/null || true\n"
+            "fi\n"];
+    }
+    if(files[@"MojaveGLKext"]||files[@"IOSurfaceABIBinary"]){
+        // A running kextcache can hold the volume lock that shutdown waits on.
+        // Refresh once after all driver writes, and skip byte-identical updates.
+        [installScript appendString:
+            @"if [ \"$KEXT_CHANGED\" = 1 ]; then\n"
             "  touch /Library/Extensions\n"
             "  (/usr/sbin/kextcache -i / >/dev/null 2>&1 &)\n"
             "fi\n"];

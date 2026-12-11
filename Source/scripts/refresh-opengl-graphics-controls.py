@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Refresh only period graphics installers/status tools; no VM or OS install."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,12 +11,20 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='New candidate directory')
+    parser.add_argument('--support-revision-header', type=Path,
+                        help='Compile against a candidate support revision header')
+    parser.add_argument('--family', action='append', choices=('modern','snowleopard','leopard','tiger'),
+                        help='Repeat to build a subset of installer families')
     parser.add_argument('--publish', action='store_true', help='Copy verified tools into prebuilt')
     args = parser.parse_args()
+    if args.publish and args.support_revision_header:
+        parser.error('Publish candidate revisions through refresh-opengl-guest-libraries.py')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    cc = root/'resources/xcode/XcodeMojave.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang'
-    old_ld = root/'resources/xcode/Xcode3.2.6-CLI-Tools/usr/bin/ld'
+    cc = Path(os.environ.get('VIM_OPENGL_CC',
+        root/'resources/xcode/XcodeMojave.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang'))
+    old_ld = Path(os.environ.get('VIM_OPENGL_TIGER_LD',
+        root/'resources/xcode/Xcode3.2.6-CLI-Tools/usr/bin/ld'))
     stages = {}
 
     def run(command):
@@ -24,14 +33,19 @@ def main():
     for family, version, sdk_name in (
             ('modern', '10.7', '10.9'), ('snowleopard', '10.6', '10.6'),
             ('leopard', '10.5', '10.5'), ('tiger', '10.4', '10.4u')):
+        if args.family and family not in args.family:
+            continue
         stage = output/family
         stage.mkdir()
-        sdk = root/('resources/sdk/MacOSX'+sdk_name+'.sdk')
+        sdk_variable = 'VIM_OPENGL_SDK' if family == 'modern' else f'VIM_OPENGL_{family.upper()}_SDK'
+        sdk = Path(os.environ.get(sdk_variable, root/('resources/sdk/MacOSX'+sdk_name+'.sdk')))
         arch = 'i386' if family == 'tiger' else 'x86_64'
         flags = ['-arch', arch, '-isysroot', sdk, '-mmacosx-version-min='+version,
                  '-O2', '-fno-objc-arc', '-fno-builtin-memchr', '-Wall', '-Wextra',
                  '-Wno-deprecated-declarations', '-Wno-deprecated-objc-isa-usage',
                  '-Wno-deprecated-objc-pointer-introspection']
+        if args.support_revision_header:
+            flags += ['-include', args.support_revision_header.resolve()]
         objects = []
         if family != 'modern':
             flags += ['-include', root/'tools/opengl-period-foundation.h']

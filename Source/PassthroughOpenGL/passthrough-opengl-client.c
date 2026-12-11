@@ -1319,6 +1319,8 @@ int DGSelectNativeRenderer(unsigned software,struct DGNativeRendererInfo *info)
 {return DGClientNativeRendererCommand(1,software,info);}
 static pthread_once_t dg_frontend_once=PTHREAD_ONCE_INIT;
 static uint64_t dg_frontend_flags;
+static int dg_frontend_flush_render;
+#define DG_APPLE_FLUSH_RENDER_EXTENSION " GL_APPLE_flush_render"
 static void DGInitializeFrontendCapabilities(void)
 {
     /* Resolve from Apple's already-loaded public framework, not from this
@@ -1328,6 +1330,8 @@ static void DGInitializeFrontendCapabilities(void)
     void *framework=dlopen("/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL",RTLD_LAZY|RTLD_NOLOAD);
     if(framework){
         if(dlsym(framework,"glBlitFramebufferEXT"))dg_frontend_flags|=DG_FRONTEND_FRAMEBUFFER_BLIT;
+        dg_frontend_flush_render=dlsym(framework,"glFlushRenderAPPLE") &&
+            dlsym(framework,"glFinishRenderAPPLE") && dlsym(framework,"glSwapAPPLE");
         dlclose(framework);
     }
 }
@@ -1340,8 +1344,13 @@ const GLubyte *glGetString(GLenum key)
      * list. Each rendering path below has real GPU pixel/completion probes;
      * missing individual codecs still fail and are logged, never no-op. */
     if(key==GL_EXTENSIONS && dg_current->profile!=0x1000) { dg_current->error=GL_INVALID_ENUM;return NULL; }
-    if(key==GL_EXTENSIONS && !(dg_current->connection->capabilities&DG_CAP_ARB_PROGRAMS))
-        return (const GLubyte *)DG_COMPATIBILITY_EXTENSIONS;
+    if(key==GL_EXTENSIONS){
+        pthread_once(&dg_frontend_once,DGInitializeFrontendCapabilities);
+        if(!(dg_current->connection->capabilities&DG_CAP_ARB_PROGRAMS))
+            return (const GLubyte *)(dg_frontend_flush_render ?
+                DG_COMPATIBILITY_EXTENSIONS DG_APPLE_FLUSH_RENDER_EXTENSION :
+                DG_COMPATIBILITY_EXTENSIONS);
+    }
     if(index==5 && (dg_current->profile!=0x1000 || !(dg_current->connection->capabilities&DG_CAP_ARB_PROGRAMS))){
         dg_current->error=GL_INVALID_ENUM;return NULL;
     }
@@ -1358,7 +1367,6 @@ const GLubyte *glGetString(GLenum key)
             packet.message.args[3]=DG_COMPAT_DISPATCH_REVISION;
             packet.message.args[4]=dg_current->connection->features;
             packet.message.args[5]=dg_current->connection->features2;
-            pthread_once(&dg_frontend_once,DGInitializeFrontendCapabilities);
             packet.message.args[6]=dg_frontend_flags;
             packet.message.args[2]=dg_current->connection->capabilities&
                 (DG_CAP_APPLE_VIDEO_TEXTURES|DG_CAP_PIXEL_BUFFERS);
@@ -1367,6 +1375,15 @@ const GLubyte *glGetString(GLenum key)
         DGSubmit(dg_current,&packet,1);DGPacketCopy(&packet,1,value,4096);
         int good=packet.valid_reply;DGPacketFree(&packet);
         if(!good) { if(allocated)free(value);return NULL; }
+        // The guest GLI implements the render-only flush, finish and swap.
+        // Advertise them based on the guest framework's public entry points.
+        if(key==GL_EXTENSIONS && dg_frontend_flush_render &&
+           !strstr(value,"GL_APPLE_flush_render")) {
+            char *end=memchr(value,0,4096);
+            if(end && (size_t)(end-value)+sizeof(DG_APPLE_FLUSH_RENDER_EXTENSION)<=4096)
+                memcpy(end,DG_APPLE_FLUSH_RENDER_EXTENSION,
+                    sizeof(DG_APPLE_FLUSH_RENDER_EXTENSION));
+        }
 #if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1070 && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1080
         if(dg_current->profile!=0x1000 && key==GL_VERSION)
             snprintf(value,4096,"3.2 PassthroughOpenGL");

@@ -1019,8 +1019,11 @@ static void emit_mmx(const Insn *in, int live) {
             mm_ldst(true, A, dm);
             if (in->rm_reg)
                 mm_ldst(true, B, sm);
-            else
-                vldst(3, true, B, addr_prepare(in, 8));
+            else {
+                // Low MMX unpack reads only the low 32 bits of its source.
+                int size = opc >= 0x60 && opc <= 0x62 ? 2 : 3;
+                vldst(size, true, B, addr_prepare(in, 1 << size));
+            }
             t.reg = A;
             t.rm = B;
             t.rm_reg = true;

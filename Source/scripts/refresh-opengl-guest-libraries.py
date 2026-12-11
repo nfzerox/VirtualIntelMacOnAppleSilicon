@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Rebuild shipping OpenGL pairs and pre-Metal 2D companions from shared source.
 
-Only the owned GL libraries are refreshed: existing guest controls, kernel
-drivers, audio, system frameworks and firmware are left alone. Ordinary app
-builds still consume the checked-in payloads and do not need historical SDKs.
+Publishing refreshes the owned GL libraries and the installers that record
+their support revision. Ordinary app builds consume the checked-in payloads
+and do not need historical SDKs.
 """
 import argparse
+import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 GUESTS = ('tiger', 'leopard', 'snowleopard', 'lion', 'mountainlion',
@@ -40,16 +43,71 @@ def verify_libraries(stage, guest):
             subprocess.run([*signature, binary], check=True)
 
 
-def publish(root, directory, guests):
+def publish(root, directory, guests, environment=None):
     # Validate all selected stages before replacing any checked-in library.
     for guest in guests:
         verify_libraries(directory/'Libraries'/guest, guest)
-    for guest in guests:
-        target = root/'prebuilt/PassthroughOpenGL'/guest/'GuestTools'
-        for relative in libraries(guest):
-            shutil.copy2(directory/'Libraries'/guest/relative, target/relative)
-            (target/relative).chmod(0o755)
-    print('Published the owned GL libraries for: '+', '.join(guests))
+    header = root/'tools/opengl-support-revision.h'
+    original = header.read_text()
+    revisions = re.compile(r'(\[guest isEqualToString:@"([a-z]+)"\]\)return )(\d+)(;)')
+    entries = revisions.findall(original)
+    if sorted(guest for _, guest, _, _ in entries) != sorted(GUESTS):
+        raise ValueError('Expected one graphics support revision per shipped guest')
+    revision = max(int(value) for _, _, value, _ in entries) + 1
+    updated = revisions.sub(
+        lambda match: f'{match[1]}{revision}{match[4]}' if match[2] in guests else match[0],
+        original)
+    with tempfile.TemporaryDirectory(prefix='vim-opengl-publish-') as temporary:
+        stage = Path(temporary)
+        candidate_header = stage/header.name
+        candidate_header.write_text(updated)
+        controls = stage/'Controls'
+        # The modern bootstrap serves every Lion–High Sierra guest, so
+        # refresh those copies together even for a single guest revision bump.
+        modern = set(GUESTS[3:-1])
+        installers = set(guests)-{'mojave'}
+        if installers & modern:
+            installers |= modern
+        installer_families = {guest: 'modern' if guest in modern else guest for guest in installers}
+        if installer_families:
+            command = [sys.executable, root/'scripts/refresh-opengl-graphics-controls.py',
+                       '--output', controls, '--support-revision-header', candidate_header]
+            for family in sorted(set(installer_families.values())):
+                command.extend(('--family', family))
+            subprocess.run(command, check=True, env=environment)
+        targets = {}
+        for guest in guests:
+            for relative in libraries(guest):
+                targets[guest, relative] = directory/'Libraries'/guest/relative
+        for guest, family in sorted(installer_families.items()):
+            name = 'opengl-tiger-graphics' if family == 'tiger' else 'opengl-install-bootstrap'
+            targets[guest, name] = controls/family/name
+        with header.open('r+') as revision_file:
+            fcntl.flock(revision_file, fcntl.LOCK_EX)
+            if revision_file.read() != original:
+                raise RuntimeError('Graphics support revisions changed during the candidate build')
+            replacements = []
+            for (guest, relative), source in targets.items():
+                destination = root/'prebuilt/PassthroughOpenGL'/guest/'GuestTools'/relative
+                backup = stage/f'Backup-{len(replacements)}'
+                shutil.copy2(destination, backup)
+                replacements.append((source, destination, backup))
+            try:
+                for source, destination, _ in replacements:
+                    shutil.copy2(source, destination)
+                    destination.chmod(0o755)
+                revision_file.seek(0)
+                revision_file.write(updated)
+                revision_file.truncate()
+                revision_file.flush()
+            except BaseException:
+                for _, destination, backup in replacements:
+                    shutil.copy2(backup, destination)
+                revision_file.seek(0)
+                revision_file.write(original)
+                revision_file.truncate()
+                raise
+    print(f'Published graphics support revision {revision} for: '+', '.join(guests))
 
 
 def main():
@@ -59,7 +117,7 @@ def main():
     destination.add_argument('--output', type=Path,
                         help='New build directory; per-guest logs and staged libraries go here')
     destination.add_argument('--publish-from', type=Path,
-                             help='Publish an existing candidate directory, without rebuilding it')
+                             help='Publish existing library candidates and rebuild matching installers')
     parser.add_argument('--guest', action='append', choices=GUESTS,
                         help='Repeat to rebuild a subset; default: Tiger through Mojave')
     parser.add_argument('--cc', type=Path, default=os.environ.get('VIM_OPENGL_CC',
@@ -76,13 +134,18 @@ def main():
                             default=os.environ.get('VIM_OPENGL_'+name.replace('-', '_').upper()),
                             help=description)
     parser.add_argument('--publish', action='store_true',
-                        help='After all builds succeed, replace only the three libraries in prebuilt')
+                        help='Publish the verified libraries and installers at a new support revision')
     args = parser.parse_args()
     selected = [name for name in GUESTS if not args.guest or name in args.guest]
+    installer_env = os.environ.copy()
+    for name in ('cc', 'sdk', 'tiger_sdk', 'tiger_ld', 'leopard_sdk', 'snowleopard_sdk'):
+        path = getattr(args, name)
+        if path:
+            installer_env['VIM_OPENGL_'+name.upper()] = str(path.resolve())
     if args.publish_from:
         if args.publish:
             parser.error('--publish-from already selects publication')
-        publish(root, args.publish_from.resolve(), selected)
+        publish(root, args.publish_from.resolve(), selected, installer_env)
         return
     needed = {'cc', 'sdk'}
     if 'tiger' in selected:
@@ -144,9 +207,7 @@ def main():
         verify_libraries(stage, guest)
         print('Built '+guest, flush=True)
     if args.publish:
-        # Deliberately no source sealing/checksum manifest. Power users can still
-        # replace these libraries. Publish only after every requested build passed.
-        publish(root, args.output, selected)
+        publish(root, args.output, selected, installer_env)
     else:
         print('Candidates only; no checked-in payload or guest was modified.')
 

@@ -2538,6 +2538,13 @@ static bool decode_ops(DisasContext *s, CPUX86State *env, X86DecodeFunc decode_f
         return false;
     }
 
+    /* The low MMX unpack instructions read only an m32 source. */
+    if (decode->op[2].unit == X86_OP_MMX && decode->op[2].has_ea &&
+        (e->gen == gen_PUNPCKLBW || e->gen == gen_PUNPCKLWD ||
+         e->gen == gen_PUNPCKLDQ)) {
+        decode->op[2].ot = MO_32;
+    }
+
     if (e->op3 != X86_TYPE_None) {
         decode->immediate = insn_get_signed(env, s, MO_8);
     }
