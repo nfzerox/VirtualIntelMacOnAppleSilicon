@@ -25195,19 +25195,19 @@
         }
       }
     },
-    "vimnewmachinewindow.looking-for-other-versions-of-macos-ios-or-ipados": {
+    "vimnewmachinewindow.looking-for-other-systems": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Looking for other versions of macOS, iOS, or iPadOS?"
+            "value": "Looking for other versions of macOS, iOS, iPadOS or Windows?"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "想要运行其它版本的macOS、iOS或iPadOS？"
+            "value": "想要运行其他版本的macOS，或运行iOS、iPadOS或Windows？"
           }
         }
       }
@@ -25225,6 +25225,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "在iPhone或iPad上运行macOS"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.powerpc-emulator-search-query": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Best PowerPC emulator on Apple silicon"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple silicon上最好的PowerPC模拟器"
           }
         }
       }
@@ -25276,6 +25293,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "使用VirtualBuddy更快地运行macOS %@"
+          }
+        }
+      }
+    },
+    "vimnewmachinewindow.search-online-for-powerpc-emulator": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search for PowerPC emulator"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索PowerPC模拟器"
           }
         }
       }

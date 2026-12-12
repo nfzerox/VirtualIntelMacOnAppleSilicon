@@ -9,3 +9,13 @@ static inline NSURL *VIMVirtualBuddyReleaseURLForHost(NSOperatingSystemVersion v
 static inline NSURL *VIMVirtualBuddyReleaseURL(void) {
     return VIMVirtualBuddyReleaseURLForHost(NSProcessInfo.processInfo.operatingSystemVersion);
 }
+
+static inline NSURL *VIMPowerPCEmulatorSearchURL(NSString *query,BOOL useBing) {
+    NSURLComponents *url=[NSURLComponents new];
+    url.scheme=@"https";
+    url.host=useBing?@"www.bing.com":@"www.google.com";
+    url.path=@"/search";
+    url.queryItems=@[[NSURLQueryItem queryItemWithName:@"q" value:query]];
+    url.percentEncodedQuery=[url.percentEncodedQuery stringByReplacingOccurrencesOfString:@"%20" withString:@"+"];
+    return url.URL;
+}

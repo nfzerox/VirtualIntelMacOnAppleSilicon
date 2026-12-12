@@ -5,6 +5,7 @@ FOUNDATION_EXPORT NSString *const VIMInstallerRetryAfterKey;
 /// Compiled host/protocol policy; asset locations and verification values live
 /// in the remotely configurable catalog, not duplicated in executable code.
 @interface VIMInstallerSource : NSObject
++ (BOOL)isMainlandChinaTimeZone:(NSString *)timeZone;
 + (BOOL)isApprovedURL:(NSURL *)URL;
 + (BOOL)isMavericksRecoveryAsset:(NSURL *)URL;
 + (BOOL)isSnowLeopardRestoreAsset:(NSURL *)URL;

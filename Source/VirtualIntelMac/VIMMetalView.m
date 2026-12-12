@@ -90,6 +90,8 @@
 @property(nonatomic) BOOL ownsResponderFocus;
 @property id keyMonitor;
 @property id focusObserver;
+@property id appFocusObserver;
+@property id windowCloseObserver;
 @property BOOL pausesSystemShortcuts;
 @property BOOL releaseArmed,releaseSpoiled;
 @property CGFloat wheelRemainderX;
@@ -412,8 +414,18 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             return [view recaptureOnReleaseTap:event]?nil:event;
         }];
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note){if(note.object==weakSelf.window)[weakSelf releaseInputCapture];}];
+        self.appFocusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *note){
+            [weakSelf releaseInputCapture];
+        }];
+        self.windowCloseObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:nil queue:nil usingBlock:^(NSNotification *note){
+            if(note.object==weakSelf.window)[weakSelf releaseInputCapture];
+        }];
     }
     return self;
+}
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    if(newWindow!=self.window)[self releaseInputCapture];
+    [super viewWillMoveToWindow:newWindow];
 }
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
@@ -480,9 +492,20 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self cancelPendingSurface];
     if(self.keyMonitor)[NSEvent removeMonitor:self.keyMonitor];
     if(self.focusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.focusObserver];
+    if(self.appFocusObserver)[NSNotificationCenter.defaultCenter removeObserver:self.appFocusObserver];
+    if(self.windowCloseObserver)[NSNotificationCenter.defaultCenter removeObserver:self.windowCloseObserver];
     if(_pausesSystemShortcuts)VIMSetSystemShortcutsPaused(NO);
 }
+@synthesize inputHandler=_inputHandler;
+- (void)setInputHandler:(void (^)(NSArray<NSDictionary *> *))inputHandler {
+    if(!inputHandler&&_inputHandler)[self releaseInputCapture];
+    _inputHandler=[inputHandler copy];
+}
+- (BOOL)canCaptureInput {
+    return self.inputHandler&&NSApp.isActive&&self.window.isKeyWindow&&!self.window.attachedSheet;
+}
 - (void)captureInput {
+    if(![self canCaptureInput]||self.window.firstResponder!=self)return;
     self.inputCaptured=YES;
     if(!self.pausesSystemShortcuts&&VIMSetSystemShortcutsPaused(YES))self.pausesSystemShortcuts=YES;
     [self refreshNativeCursor];
@@ -513,9 +536,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 // something else in the window (a text field) has keyboard focus.
 - (BOOL)recaptureOnReleaseTap:(NSEvent *)event {
     NSResponder *focus=self.window.firstResponder;
-    if(self.inputCaptured||!self.window.isKeyWindow||(focus&&focus!=self&&focus!=self.window))return NO;
+    if(self.inputCaptured||![self canCaptureInput]||(focus&&focus!=self&&focus!=self.window))return NO;
     if(![self releaseKeysTapped:event])return NO;
-    [self.window makeFirstResponder:self];[self captureInput];return YES;
+    [self.window makeFirstResponder:self];[self captureInput];return self.inputCaptured;
 }
 - (void)routeCapturedKey:(NSEvent *)event {
     if([self releaseKeysTapped:event]) {

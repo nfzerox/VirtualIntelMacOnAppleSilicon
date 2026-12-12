@@ -897,7 +897,7 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         [stack.leadingAnchor constraintGreaterThanOrEqualToAnchor:page.leadingAnchor constant:20],
         [stack.trailingAnchor constraintLessThanOrEqualToAnchor:page.trailingAnchor constant:-20],
         [stack.topAnchor constraintEqualToAnchor:intro.bottomAnchor constant:19]]];
-    NSButton *other=[NSButton buttonWithTitle:VIMLocalized(@"vimnewmachinewindow.looking-for-other-versions-of-macos-ios-or-ipados", @"Looking for other versions of macOS, iOS, or iPadOS?") target:self action:@selector(showOtherSystems:)];
+    NSButton *other=[NSButton buttonWithTitle:VIMLocalized(@"vimnewmachinewindow.looking-for-other-systems", @"Looking for other versions of macOS, iOS, iPadOS or Windows?") target:self action:@selector(showOtherSystems:)];
     other.bordered=NO;other.font=[NSFont systemFontOfSize:12];other.contentTintColor=NSColor.linkColor;
     AddAssistantView(page,other);
     [NSLayoutConstraint activateConstraints:@[[other.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],
@@ -913,36 +913,46 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];paragraph.lineSpacing=3;
     NSDictionary *attributes=@{NSFontAttributeName:font,NSForegroundColorAttributeName:NSColor.labelColor,NSParagraphStyleAttributeName:paragraph};
     NSMutableAttributedString *text=[NSMutableAttributedString new];
+    // Center inline images on the label’s cap height above the text baseline.
+    CGFloat labelCenter=font.capHeight/2;
     void (^plain)(NSString *)=^(NSString *copy){[text appendAttributedString:[[NSAttributedString alloc] initWithString:copy attributes:attributes]];};
     void (^heading)(NSString *)=^(NSString *copy){
         NSMutableDictionary *style=[attributes mutableCopy];style[NSFontAttributeName]=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:[copy stringByAppendingString:@"\n"] attributes:style]];
     };
-    void (^app)(NSString *,NSString *,NSString *)=^(NSString *name,NSString *image,NSString *URL){
+    void (^link)(NSString *,NSImage *,NSURL *,BOOL)=^(NSString *name,NSImage *image,NSURL *URL,BOOL wrap){
         NSTextAttachment *icon=[NSTextAttachment new];
-        if([image isEqual:@"HostTerminal"]) {
-            NSURL *terminal=[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.Terminal"]?:[NSURL fileURLWithPath:@"/System/Applications/Utilities/Terminal.app"];
-            icon.image=[NSWorkspace.sharedWorkspace iconForFile:terminal.path];
-        } else icon.image=[NSImage imageNamed:image]?:[NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
-        icon.bounds=NSMakeRect(0,-3,18,18);
+        icon.image=image;
+        icon.bounds=NSMakeRect(0,labelCenter-9,18,18);
         NSUInteger start=text.length;
         [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:icon]];
         plain(@"\u2060\u00a0\u2060");
-        plain([name stringByReplacingOccurrencesOfString:@" " withString:@"\u00a0"]);plain(@"\u2060");
+        plain(wrap?name:[name stringByReplacingOccurrencesOfString:@" " withString:@"\u00a0"]);plain(@"\u2060");
         NSTextAttachment *arrow=[NSTextAttachment new];
         NSImage *symbol=[NSImage imageWithSystemSymbolName:@"arrow.up.right" accessibilityDescription:VIMLocalized(@"creation.opens-website", @"Opens website")];
         if(@available(macOS 12.0,*))symbol=[symbol imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:NSColor.linkColor]];
         // Keep the arrow and icon clickable, without a text or image underline.
         arrow.image=[NSImage imageWithSize:NSMakeSize(12,12) flipped:NO drawingHandler:^BOOL(NSRect bounds){
-            [symbol drawInRect:NSMakeRect(1,2,10,10)];return YES;
+            [symbol drawInRect:NSInsetRect(bounds,1,1)];return YES;
         }];
-        arrow.bounds=NSMakeRect(0,-1,12,12);[text appendAttributedString:[NSAttributedString attributedStringWithAttachment:arrow]];
-        [text addAttributes:@{NSLinkAttributeName:[NSURL URLWithString:URL],NSForegroundColorAttributeName:NSColor.linkColor,
-            NSUnderlineStyleAttributeName:@0} range:NSMakeRange(start,text.length-start)];
+        arrow.bounds=NSMakeRect(0,labelCenter-6,12,12);
+        [text appendAttributedString:[NSAttributedString attributedStringWithAttachment:arrow]];
+        NSRange range=NSMakeRange(start,text.length-start);
+        [text addAttributes:attributes range:range];
+        [text addAttributes:@{NSLinkAttributeName:URL,NSForegroundColorAttributeName:NSColor.linkColor,
+            NSUnderlineStyleAttributeName:@0} range:range];
     };
+    void (^app)(NSString *,NSString *,NSString *)=^(NSString *name,NSString *asset,NSString *URL){
+        NSImage *icon=[NSImage imageNamed:asset]?:[NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
+        link(name,icon,[NSURL URLWithString:URL],NO);
+    };
+    NSString *query=VIMLocalized(@"vimnewmachinewindow.powerpc-emulator-search-query", @"Best PowerPC emulator on Apple silicon");
+    NSURL *search=VIMPowerPCEmulatorSearchURL(query,[VIMInstallerSource isMainlandChinaTimeZone:NSTimeZone.localTimeZone.name]);
+    NSWorkspace *workspace=NSWorkspace.sharedWorkspace;
+    NSURL *browser=[workspace URLForApplicationToOpenURL:search];
+    NSImage *browserIcon=browser?[workspace iconForFile:browser.path]:[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil];
     heading(VIMLocalized(@"vimnewmachinewindow.powerpc-versions-of-mac-os-x", @"PowerPC versions of Mac OS X"));
-    app(@"Ptolemy",@"RecommendedPtolemy",@"https://github.com/dadanobel/ptolemy/releases");plain(VIMLocalized(@"creation.or", @" or "));
-    app(@"ppc-osx-vgpu",@"HostTerminal",@"https://github.com/linuxkid473/ppc-osx-vgpu");
+    link(VIMLocalized(@"vimnewmachinewindow.search-online-for-powerpc-emulator", @"Search for PowerPC emulator"),browserIcon,search,YES);
     plain(@"\n\n");heading(VIMLocalized(@"vimnewmachinewindow.apple-silicon-versions-of-macos", @"Apple silicon versions of macOS"));
     app(@"VirtualBuddy",@"RecommendedVirtualBuddy",VIMVirtualBuddyReleaseURL().absoluteString);plain(VIMLocalized(@"creation.or", @" or "));
     app(@"UTM",@"RecommendedUTM",@"https://getutm.app");
@@ -952,6 +962,10 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
     plain(@"\n\n");heading(VIMLocalized(@"creation.ios-and-ipados", @"iOS and iPadOS"));
     app(@"Light Touch",@"RecommendedLightTouch",@"https://samhenri.gold/lighttouch/");plain(VIMLocalized(@"creation.or", @" or "));
     app(@"vphone",@"RecommendedVphone",@"https://github.com/Lakr233/vphone-cli/releases/");
+    plain(@"\n\n");heading(@"Windows");
+    app(@"Virtual Aero Glass",@"RecommendedVirtualAeroGlass",@"https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon");
+    plain(VIMLocalized(@"creation.or", @" or "));
+    link(@"Windows Edition",NSApp.applicationIconImage,[NSURL URLWithString:@"https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon"],NO);
     CGFloat width=390;
     VIMRecommendationParagraph *body=[[VIMRecommendationParagraph alloc] initWithFrame:NSMakeRect(18,16,width,240)];
     body.editable=NO;body.selectable=NO;body.drawsBackground=NO;body.textContainerInset=NSZeroSize;body.textContainer.lineFragmentPadding=0;

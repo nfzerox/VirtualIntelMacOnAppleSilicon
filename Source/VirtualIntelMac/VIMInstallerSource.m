@@ -79,12 +79,15 @@ static NSData *RecoveryRequest(NSURLSession *session,NSMutableURLRequest *reques
         [[NSURLComponents componentsWithURL:URL resolvingAgainstBaseURL:NO].percentEncodedPath
             isEqual:[NSURLComponents componentsWithURL:source resolvingAgainstBaseURL:NO].percentEncodedPath];
 }
++ (BOOL)isMainlandChinaTimeZone:(NSString *)timeZone {
+    return [@[@"Asia/Shanghai",@"Asia/Chongqing",@"Asia/Chungking",@"Asia/Harbin",@"Asia/Urumqi",@"Asia/Kashgar",@"PRC"] containsObject:timeZone];
+}
 + (BOOL)shouldExplainArchiveFailure:(NSError *)error source:(NSURL *)URL guest:(NSString *)guest
     region:(NSString *)region timeZone:(NSString *)timeZone {
     if(![@[@"tiger",@"leopard",@"snowleopard"] containsObject:guest]||
        !([URL.host.lowercaseString isEqual:@"archive.org"]||[URL.host.lowercaseString hasSuffix:@".archive.org"]))return NO;
     BOOL mainland=[region.uppercaseString isEqual:@"CN"]||
-        [@[@"Asia/Shanghai",@"Asia/Chongqing",@"Asia/Chungking",@"Asia/Harbin",@"Asia/Urumqi",@"Asia/Kashgar",@"PRC"] containsObject:timeZone];
+        [self isMainlandChinaTimeZone:timeZone];
     if(!mainland)return NO;
     if([error.domain isEqual:@"VirtualIntelMac.Download"]&&error.code==2)return YES; // HTTP response failure.
     if(![error.domain isEqual:NSURLErrorDomain])return NO;
