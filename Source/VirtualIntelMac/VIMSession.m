@@ -1961,7 +1961,7 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         session.automaticTabletTrim=VIMInitialTabletTrim(session.machine.guest,classicInstaller);
         session.tabletTrim=VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
-        if(!failure)session.displayView.relativeMouseModeObserver=^{[weakSelf installWindowControls:weakSelf.task.running];};
+        if(!failure)session.displayView.relativeMouseModeObserver=^{[weakSelf selectPointerDevice];[weakSelf installWindowControls:weakSelf.task.running];};
         __block BOOL pointerMoveInFlight=NO;
         __block NSArray *pendingPointerMove=nil;
         __block void (^dispatchPointerMove)(NSArray *)=nil;
@@ -5716,6 +5716,23 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
     [alert addButtonWithTitle:VIMLocalized(@"common.cancel", @"Cancel")];[alert addButtonWithTitle:VIMLocalized(@"session.force-stop-2", @"Force Stop")];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result){
         if(result==NSAlertSecondButtonReturn)stop();
+    }];
+}
+// Movement is routed by its type, but QEMU sends a button press to whichever
+// pointing device is current, which depends on the order the guest set them up.
+// A click delivered to the tablet lands at the tablet's last position, so make
+// the device that is moving the current one.
+- (void)selectPointerDevice {
+    if(!self.machine.preMetalGuest||!self.task.running)return;
+    [self.control execute:@"query-mice" arguments:@{} completion:^(id result,NSError *error){
+        if(error||![result isKindOfClass:NSArray.class]||!self.task.running)return;
+        BOOL absolute=!self.displayView.relativeMouseMode;
+        for(NSDictionary *mouse in result) {
+            if([mouse[@"absolute"] boolValue]!=absolute)continue;
+            NSString *command=[NSString stringWithFormat:@"mouse_set %d",[mouse[@"index"] intValue]];
+            [self.control execute:@"human-monitor-command" arguments:@{@"command-line":command} completion:^(id ignored,NSError *unused){}];
+            break;
+        }
     }];
 }
 - (void)toggleRelativeMouse:(id)sender {
