@@ -545,8 +545,9 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         NSMutableArray *items=[NSMutableArray new];
         // SDL device selection is currently next-start only. Keep it in Sound
         // settings, not among controls that imply a live device change.
-        for(NSString *child in @[@"GuestApps",@"GuestCPU",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]) {
+        for(NSString *child in @[@"GuestApps",@"GuestCPU",@"GuestMouse",@"GuestStats",@"GuestUSB",@"GuestOptical",@"GuestNetwork",@"GuestSharing",@"GuestControls"]) {
             if([child isEqual:@"GuestStats"]&&!VIMPerformanceHUDEnabled())continue;
+            if([child isEqual:@"GuestMouse"]&&!self.machine.preMetalGuest)continue;
             [items addObject:[self toolbar:toolbar itemForItemIdentifier:child willBeInsertedIntoToolbar:NO]];
         }
         group.subitems=items;
@@ -561,6 +562,15 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
             [overflow.submenu addItem:entry];
         }
         group.menuFormRepresentation=overflow;return group;
+    }
+    if([identifier isEqual:@"GuestMouse"]) {
+        BOOL relative=self.displayView.relativeMouseMode;
+        NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
+        item.label=relative?VIMLocalized(@"session.relative-mouse", @"Relative Mouse"):VIMLocalized(@"session.tablet-mouse", @"Tablet Mouse");
+        item.toolTip=relative?@"Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use.":
+            @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).";
+        item.image=[NSImage imageWithSystemSymbolName:relative?@"computermouse.fill":@"computermouse" accessibilityDescription:item.label];
+        item.target=self;item.action=@selector(toggleRelativeMouse:);return item;
     }
     if([identifier isEqual:@"GuestExpand"]) {
         BOOL expanded=[self deviceToolbarExpanded];
@@ -596,6 +606,12 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         for(NSUInteger i=0;i<titles.count;i++){
             if(!VIMSuspendResumeEnabled()&&[actions[i] isEqual:NSStringFromSelector(@selector(suspendMachine:))])continue;
             NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:NSSelectorFromString(actions[i]) keyEquivalent:@""];item.target=self;[menu addItem:item];
+        }
+        if(self.machine.preMetalGuest) {
+            [menu addItem:NSMenuItem.separatorItem];
+            NSMenuItem *relativeMouse=[[NSMenuItem alloc] initWithTitle:VIMLocalized(@"session.relative-mouse-for-games", @"Relative Mouse (for Games)") action:@selector(toggleRelativeMouse:) keyEquivalent:@"m"];
+            relativeMouse.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagShift;
+            relativeMouse.target=self;relativeMouse.state=self.displayView.relativeMouseMode?NSControlStateValueOn:NSControlStateValueOff;[menu addItem:relativeMouse];
         }
         menu.delegate=self;controls.menu=menu;return controls;
     }
@@ -1345,6 +1361,11 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         [baseArguments addObjectsFromArray:@[
             @"-device",[NSString stringWithFormat:@"usb-apple-trackpad,id=trackpad,bus=usb.0,port=3,model=%@",trackpadModel]]];
     }
+    // A true relative mouse beside the absolute tablet, for classic games that
+    // read the tablet's coordinates as huge deltas. Every port on usb.0 is
+    // spoken for, so it has its own controller.
+    if(self.machine.preMetalGuest)[baseArguments addObjectsFromArray:@[@"-device",@"ich9-usb-ehci2,id=usb2",
+        @"-device",@"usb-mouse,id=relative-mouse,bus=usb2.0,port=2"]];
     if([@[@"mojave",@"catalina"] containsObject:self.machine.guest]) {
         // These Recovery images ship Apple16X50Serial but not Apple's QGA.
         // Installed macOS keeps its native VirtIO channel; only the Recovery
@@ -1940,6 +1961,7 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         session.automaticTabletTrim=VIMInitialTabletTrim(session.machine.guest,classicInstaller);
         session.tabletTrim=VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
+        if(!failure)session.displayView.relativeMouseModeObserver=^{[weakSelf installWindowControls:weakSelf.task.running];};
         __block BOOL pointerMoveInFlight=NO;
         __block NSArray *pendingPointerMove=nil;
         __block void (^dispatchPointerMove)(NSArray *)=nil;
@@ -5696,6 +5718,9 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
         if(result==NSAlertSecondButtonReturn)stop();
     }];
 }
+- (void)toggleRelativeMouse:(id)sender {
+    self.displayView.relativeMouseMode=!self.displayView.relativeMouseMode;
+}
 - (void)cleanUp {
     self.previewSetupNotice=NO;
     [self dismissSetupNotice];
@@ -5732,6 +5757,7 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
     self.displayView.trackpadFrameHandler=nil;
     self.secondaryDisplayView.inputHandler=nil;
     self.secondaryDisplayView.trackpadFrameHandler=nil;
+    self.displayView.relativeMouseModeObserver=nil;
     [self.displayConnection stop];[self.displayView discardFrameStorage];
     [self.secondaryDisplayConnection stop];self.secondaryDisplayConnection=nil;
     [self.secondaryDisplayView discardFrameStorage];self.secondaryDisplayView=nil;
