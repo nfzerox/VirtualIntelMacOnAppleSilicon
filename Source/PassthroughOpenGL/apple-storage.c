@@ -312,7 +312,7 @@ static void VIMAppleResponsible(GLIContext ctx,GLenum type,GLuint name,GLint pid
 static int VIMLocalTextureTests(void)
 {
     static int cached=-1;
-    if(cached<0){const char *name=getprogname();cached=name && !strcmp(name,"WindowServer");}
+    if(cached<0){const char *name=getprogname?getprogname():NULL;cached=name && !strcmp(name,"WindowServer");}
     return cached;
 }
 static GLboolean VIMAppleTestObject(GLIContext ctx,GLenum object,GLuint name)

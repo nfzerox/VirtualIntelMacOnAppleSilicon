@@ -16,6 +16,7 @@
 #include <mach-o/nlist.h>
 #include <pthread.h>
 extern __typeof__(strlen) strlen __attribute__((weak_import));
+extern __typeof__(getprogname) getprogname __attribute__((weak_import));
 extern __typeof__(setenv) setenv __attribute__((weak_import));
 extern __typeof__(syslog) syslog __attribute__((weak_import));
 extern __typeof__(dladdr) dladdr __attribute__((weak_import));

@@ -962,17 +962,22 @@ static void execute(id self, SEL cmd, uint32_t count, void *commands,
             [order release];
         }
         id device = send_id(self, "device");
+        Ivar paging = class_getInstanceVariable(object_getClass(self), "_pagingQueue");
+        if (!paging) abort();
+        id<MTLCommandQueue> pagingQueue = object_getIvar(self, paging);
+        id<MTLCommandQueue> execQueue = send_id(device, "execQueue");
+        id<MTLCommandQueue> blitDownQueue = send_id(device, "blitDownQueue");
         uint64_t completed;
         @synchronized (order) { completed = order->completedValue; }
         if (order->value > completed) {
             /* Donor FIFO event signals rendering completion, not completion
-             * of our additional scatter on blitDownQueue. Fence both paging
-             * and execution before the next submission touches shadow data. */
-            Ivar paging = class_getInstanceVariable(object_getClass(self), "_pagingQueue");
-            if (!paging) abort();
-            id<MTLCommandQueue> queues[] = {object_getIvar(self, paging),
-                                           send_id(device, "execQueue")};
+             * of our additional scatter on blitDownQueue. Fence paging and
+             * execution queues that differ from blitDownQueue; an in-order
+             * shared queue already orders every commit after the scatter. */
+            id<MTLCommandQueue> queues[] = {pagingQueue, execQueue};
             for (unsigned i = 0; i < 2; i++) {
+                if (!queues[i] || queues[i] == blitDownQueue) continue;
+                if (i == 1 && queues[1] == queues[0]) continue;
                 id<MTLCommandBuffer> barrier = [queues[i] commandBuffer];
                 [barrier encodeWaitForEvent:order->event value:order->value];
                 [barrier commit];
@@ -1007,8 +1012,10 @@ static void execute(id self, SEL cmd, uint32_t count, void *commands,
             [done release];
             return;
         }
-        id<MTLCommandBuffer> tail = [send_id(device, "blitDownQueue") commandBuffer];
-        [tail encodeWaitForEvent:event value:*value];
+        id<MTLCommandBuffer> tail = [blitDownQueue commandBuffer];
+        if (blitDownQueue != execQueue) {
+            [tail encodeWaitForEvent:event value:*value];
+        }
         if (buffers.count) {
             id<MTLComputeCommandEncoder> compute = [tail computeCommandEncoder];
             [compute setComputePipelineState:scatter_pipeline(send_id(self, "mtlDevice"))];
@@ -1049,14 +1056,19 @@ static void execute(id self, SEL cmd, uint32_t count, void *commands,
             }
             [compute endEncoding];
         }
-        uint64_t submitted = ++order->value;
-        [tail encodeSignalEvent:order->event value:submitted];
+        BOOL needOrderFence = (pagingQueue && pagingQueue != blitDownQueue) ||
+                              (execQueue && execQueue != blitDownQueue);
+        uint64_t submitted = 0;
+        if (needOrderFence) {
+            submitted = ++order->value;
+            [tail encodeSignalEvent:order->event value:submitted];
+        }
         [tail addCompletedHandler:^(id<MTLCommandBuffer> command) {
             /* Only successful GPU completion retires a dependency. The
              * callback retains order; publish under its own short lock, not
              * the task lock held by submission. Never erase an in-flight
              * newer fence, and keep error paths conservatively fenced. */
-            if (command.status == MTLCommandBufferStatusCompleted) {
+            if (needOrderFence && command.status == MTLCommandBufferStatusCompleted) {
                 @synchronized (order) {
                     order->completedValue = MAX(order->completedValue, submitted);
                 }

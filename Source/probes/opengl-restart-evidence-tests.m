@@ -48,11 +48,12 @@ int main(void){@autoreleasepool {
     assert(VIMOpenGLBundledSupportMatches(@"lion",report,versioned)); // no downgrade
     for(NSString *guest in @[@"tiger",@"leopard",@"snowleopard",@"lion",@"mountainlion",@"mavericks",
         @"yosemite",@"elcapitan",@"sierra",@"highsierra",@"mojave"]){
+        NSInteger rev=[guest isEqualToString:@"tiger"]?19:18;
         NSDictionary *bundled=@{@"GraphicsSupportRevision":@(VIMOpenGLSupportRevision(guest))};
-        assert([bundled[@"GraphicsSupportRevision"] isEqual:@18]);
-        graphics[@"GraphicsSupportRevision"]=@17;
+        assert([bundled[@"GraphicsSupportRevision"] isEqual:@(rev)]);
+        graphics[@"GraphicsSupportRevision"]=@(rev-1);
         assert(!VIMOpenGLBundledSupportMatches(guest,report,bundled));
-        graphics[@"GraphicsSupportRevision"]=@18;
+        graphics[@"GraphicsSupportRevision"]=@(rev);
         assert(VIMOpenGLBundledSupportMatches(guest,report,bundled));
     }
     [graphics removeObjectForKey:@"GraphicsSupportRevision"];

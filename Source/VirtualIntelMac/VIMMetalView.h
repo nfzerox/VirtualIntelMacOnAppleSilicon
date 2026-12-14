@@ -34,6 +34,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)refreshColorSpace;
 /// Lightweight main-thread snapshot for the optional Performance HUD popover.
 - (NSDictionary *)livePerformanceSnapshot;
+// Whether this VM declares a relative USB mouse alongside the absolute tablet
+// (pre-Metal guests: Tiger through Mavericks). Prevents Cmd+Shift+M from
+// decoupling the host cursor on guests without a relative mouse device.
+@property(nonatomic) BOOL supportsRelativeMouseMode;
 // Switches pointer movement between the always-present absolute tablet
 // (precise, matches the host cursor's position 1:1 - the default, right for
 // ordinary GUI use) and the always-present relative mouse (small per-move

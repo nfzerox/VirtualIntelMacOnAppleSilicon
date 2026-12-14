@@ -123,6 +123,87 @@ class TestTLSFixArtifact(unittest.TestCase):
         naming_src = (SOURCE / "VirtualIntelMac/VIMOSNaming.h").read_text()
         self.assertIn('@"tiger",@"leopard",@"snowleopard"', naming_src)
 
+    def test_powerpc_slice_preservation_in_worker_and_session(self):
+        import re, struct, tempfile
+        worker_src = (SOURCE / "tools/HostInstall/install-worker.m").read_text()
+        session_src = (SOURCE / "VirtualIntelMac/VIMSession.m").read_text()
+        self.assertIn("MachODataMergingPowerPCSlices(", worker_src)
+        self.assertIn("merge_ppc_slices()", session_src)
+        self.assertIn('merge_ppc_slices \\"$dir/TLSFixSecurity\\" /System/Library/Frameworks/Security.framework/Versions/A/SecuritS', session_src)
+
+        # Extract the exact Perl script from merge_ppc_slices() and exercise it on synthetic
+        # Tiger (thin i386 shim + fat i386/ppc stock) and Leopard (fat i386/x86_64 shim + 4-way stock).
+        m = re.search(r"merge_ppc_slices\(\) \{\\n\"\s*\"  /usr/bin/perl -e '\\n\"\s*(.*?)\"  ' \\\"\$1\\\" \\\"\$2\\\" \\\"\$3\\\"\\n\"", session_src, re.S)
+        self.assertIsNotNone(m, "Failed to extract merge_ppc_slices Perl block from VIMSession.m")
+        perl_lines = []
+        for raw_line in m.group(1).splitlines():
+            s = raw_line.strip()
+            if s.startswith('"') and s.endswith('"'):
+                s = s[1:-1]
+                s = s.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
+                perl_lines.append(s)
+        perl_src = "".join(perl_lines)
+
+        def make_thin(magic, cpu, sub, tag):
+            return struct.pack("<III", magic, cpu, sub) + tag.ljust(64, b"\x00")
+
+        def make_ppc_thin(magic_be, cpu_be, sub_be, tag):
+            return struct.pack(">III", magic_be, cpu_be, sub_be) + tag.ljust(64, b"\x00")
+
+        def make_fat(slices):
+            out = bytearray(struct.pack(">II", 0xcafebabe, len(slices)) + b"\x00" * (20 * len(slices)))
+            for idx, (cpu, sub, al, data) in enumerate(slices):
+                page = 1 << al
+                pad = (page - (len(out) % page)) % page
+                out.extend(b"\x00" * pad)
+                off = len(out)
+                out.extend(data)
+                struct.pack_into(">IIIII", out, 8 + idx * 20, cpu, sub, off, len(data), al)
+            return bytes(out)
+
+        def parse_fat(buf):
+            magic, nfat = struct.unpack(">II", buf[:8])
+            self.assertEqual(magic, 0xcafebabe)
+            res = []
+            for i in range(nfat):
+                cpu, sub, off, sz, al = struct.unpack(">IIIII", buf[8 + i * 20:8 + (i + 1) * 20])
+                self.assertEqual(off % (1 << al), 0)
+                res.append((cpu, sub, al, buf[off:off + sz]))
+            return res
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # Case 1: Tiger (thin i386 shim + fat i386/ppc stock)
+            shim_i386 = make_thin(0xfeedface, 7, 3, b"SHIM_TIGER_I386")
+            ppc_slice = make_ppc_thin(0xfeedface, 0x12, 0, b"STOCK_TIGER_PPC")
+            orig_tiger = make_fat([(7, 3, 12, make_thin(0xfeedface, 7, 3, b"ORIG_I386")), (0x12, 0, 12, ppc_slice)])
+            (td / "shim1").write_bytes(shim_i386)
+            (td / "orig1").write_bytes(orig_tiger)
+            subprocess.run(["/usr/bin/perl", "-e", perl_src, str(td / "shim1"), str(td / "orig1"), str(td / "out1")], check=True)
+            slices1 = parse_fat((td / "out1").read_bytes())
+            self.assertEqual([s[0] for s in slices1], [7, 0x12])
+            self.assertEqual(slices1[0][3], shim_i386)
+            self.assertEqual(slices1[1][3], ppc_slice)
+
+            # Case 2: Leopard (fat i386/x86_64 shim + 4-way i386/ppc7400/ppc64/x86_64 stock)
+            shim_x64 = make_thin(0xfeedfacf, 0x01000007, 3, b"SHIM_LEOPARD_X64")
+            shim_fat = make_fat([(7, 3, 12, shim_i386), (0x01000007, 3, 12, shim_x64)])
+            ppc7400 = make_ppc_thin(0xfeedface, 0x12, 100, b"STOCK_PPC7400")
+            ppc64 = make_ppc_thin(0xfeedfacf, 0x01000012, 0, b"STOCK_PPC64")
+            orig_leo = make_fat([
+                (7, 3, 12, make_thin(0xfeedface, 7, 3, b"ORIG_I386")),
+                (0x12, 100, 12, ppc7400),
+                (0x01000012, 0, 12, ppc64),
+                (0x01000007, 3, 12, make_thin(0xfeedfacf, 0x01000007, 3, b"ORIG_X64")),
+            ])
+            (td / "shim2").write_bytes(shim_fat)
+            (td / "orig2").write_bytes(orig_leo)
+            subprocess.run(["/usr/bin/perl", "-e", perl_src, str(td / "shim2"), str(td / "orig2"), str(td / "out2")], check=True)
+            slices2 = parse_fat((td / "out2").read_bytes())
+            self.assertEqual([(s[0], s[1]) for s in slices2], [(7, 3), (0x01000007, 3), (0x12, 100), (0x01000012, 0)])
+            self.assertEqual(slices2[2][3], ppc7400)
+            self.assertEqual(slices2[3][3], ppc64)
+
 
 if __name__ == "__main__":
     unittest.main()

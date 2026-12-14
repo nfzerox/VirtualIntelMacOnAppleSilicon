@@ -165,7 +165,14 @@ static void classic_complete_resources(id self, SEL cmd, const AppleGFXClassicRe
         classic_original_complete_resources)(self, cmd, copy ? copy.bytes : resources, count, sync, completion);
     if (!copy || !sync.download) return;
     // The donor's completion already includes our scatter. This same-queue
-    // tail only fences later submissions on the other two native queues.
+    // tail only fences later submissions on the other two native queues;
+    // when all queues share one in-order queue, no extra fence is needed.
+    id device = send_id(self, "device");
+    id<MTLCommandQueue> blitDownQueue = send_id(device, "blitDownQueue");
+    id<MTLCommandQueue> pagingQueue = object_getIvar(self, classic_paging);
+    id<MTLCommandQueue> execQueue = send_id(device, "execQueue");
+    if ((!pagingQueue || pagingQueue == blitDownQueue) &&
+        (!execQueue || execQueue == blitDownQueue)) return;
     AppleGFXShadowOrder *order = objc_getAssociatedObject(self, &order_key);
     if (!order) {
         order = [AppleGFXShadowOrder new];
@@ -174,7 +181,7 @@ static void classic_complete_resources(id self, SEL cmd, const AppleGFXClassicRe
         objc_setAssociatedObject(self, &order_key, order, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [order release];
     }
-    id<MTLCommandBuffer> tail = [send_id(send_id(self, "device"), "blitDownQueue") commandBuffer];
+    id<MTLCommandBuffer> tail = [blitDownQueue commandBuffer];
     uint64_t submitted = ++order->value;
     [tail encodeSignalEvent:order->event value:submitted];
     [tail addCompletedHandler:^(id<MTLCommandBuffer> command) {
@@ -192,9 +199,13 @@ static void classic_run(id self, SEL cmd, id block)
         uint64_t completed = 0;
         if (order) @synchronized (order) { completed = order->completedValue; }
         if (order && order->value > completed) {
+            id device = send_id(self, "device");
+            id<MTLCommandQueue> blitDownQueue = send_id(device, "blitDownQueue");
             id<MTLCommandQueue> queues[] = {object_getIvar(self, classic_paging),
-                send_id(send_id(self, "device"), "execQueue")};
+                send_id(device, "execQueue")};
             for (unsigned i = 0; i < 2; i++) {
+                if (!queues[i] || queues[i] == blitDownQueue) continue;
+                if (i == 1 && queues[1] == queues[0]) continue;
                 id<MTLCommandBuffer> barrier = [queues[i] commandBuffer];
                 [barrier encodeWaitForEvent:order->event value:order->value];
                 [barrier commit];

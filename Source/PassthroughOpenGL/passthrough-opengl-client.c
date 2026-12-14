@@ -169,7 +169,7 @@ static int DGDeferredErrorProcess(void)
 {
 #if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 1040
     static int cached=-1;
-    if(cached<0){const char *name=getprogname();cached=name && !strcmp(name,"WindowServer");}
+    if(cached<0){const char *name=getprogname?getprogname():NULL;cached=name && !strcmp(name,"WindowServer");}
     return cached && dg_deferred_error_queries;
 #else
     return 0;

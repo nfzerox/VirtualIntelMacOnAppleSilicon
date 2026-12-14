@@ -36,6 +36,8 @@ static PcMap *pc_map;
 #define PCMAP_ENTRIES_1 (PCMAP_BYTES_1 / sizeof(PcMap))
 static u32 pc_map_used[2] = {0, (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap)};
 static u32 *cc_cursor[2];
+static u32 *cc_zeroed_to[2];
+static u32 *cc_dirty_end[2];
 static u32 *island_cursor[3]; // 0 = Part 0 bank A (OFF_STUBS), 1 = Part 0 bank B (OFF_STUBS_0B), 2 = Part 1 (OFF_STUBS2)
 static u32 shared_hash_used;
 int cur_part;
@@ -102,10 +104,11 @@ static u64 (*shared_hash_views)[MAX_VIEWS / 64];
 #define BLOCK_BASE(part) ((part) ? BLOCKS_MAX : 0)
 #define BLOCK_TABLE_PART2 ((OFF_BLOCKS2 - OFF_BLOCKS) / sizeof(BlockEntry))
 #define KEY_PART(key) (((key) & KEY_DOMAIN) ? 0 : 1)
-static u32 *frame_head; // per GPA frame: block index + 1
+static u32 *frame_head[2]; // per GPA frame, split by part (0 = shared, 1 = private): block index + 1
 #define PAGE_HEADS (1u << 18)
-static u32 *page_head; // by x86 page number, modulo PAGE_HEADS: block index + 1
+static u32 *page_head[2]; // by x86 page number, modulo PAGE_HEADS, split by part: block index + 1
 static u32 view_head[MAX_VIEWS]; // block index + 1
+static void ensure_code_cleared(int part, u32 *cursor);
 
 static inline u32 page_slot(u64 va) { return (u32)(va >> 12) & (PAGE_HEADS - 1); }
 
@@ -922,9 +925,10 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
     code_published();
     hb->dead = false;
     u32 idx = it - 1;
+    int part = idx >= BLOCKS_MAX;
     if (new_frame != hb->frame[0]) {
         if (hb->on_frame && hb->frame[0] < cfg.ram_size) {
-            u32 *flink = &frame_head[hb->frame[0] >> 12];
+            u32 *flink = &frame_head[part][hb->frame[0] >> 12];
             while (*flink) {
                 if (*flink == idx + 1) {
                     *flink = hb->next_on_frame[0];
@@ -938,13 +942,13 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
         hb->frame[0] = new_frame;
     }
     if (!hb->on_frame) {
-        u32 *head = &frame_head[hb->frame[0] >> 12];
+        u32 *head = &frame_head[part][hb->frame[0] >> 12];
         hb->next_on_frame[0] = *head;
         *head = idx + 1;
         hb->on_frame = true;
     }
     if (!hb->on_page) {
-        u32 *head = &page_head[page_slot(rip)];
+        u32 *head = &page_head[part][page_slot(rip)];
         hb->next_on_page[0] = *head;
         *head = idx + 1;
         hb->on_page = true;
@@ -965,18 +969,19 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
 // A block joins the chains that find it to kill it.
 static void link_block(u32 idx) {
     HostBlock *hb = &hblocks[idx];
+    int part = idx >= BLOCKS_MAX;
     for (int f = 0; f < 2; f++) {
         if (hb->frame[f] != ~0ULL && hb->frame[f] < cfg.ram_size) {
-            u32 *head = &frame_head[hb->frame[f] >> 12];
+            u32 *head = &frame_head[part][hb->frame[f] >> 12];
             hb->next_on_frame[f] = *head;
             *head = idx + 1;
         }
     }
-    u32 *head = &page_head[page_slot(hb->rip)];
+    u32 *head = &page_head[part][page_slot(hb->rip)];
     hb->next_on_page[0] = *head;
     *head = idx + 1;
     if (hb->frame[1] != ~0ULL) { // it runs on into the next page
-        head = &page_head[page_slot(hb->rip + 4096)];
+        head = &page_head[part][page_slot(hb->rip + 4096)];
         hb->next_on_page[1] = *head;
         *head = idx + 1;
     }
@@ -1094,6 +1099,7 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     }
     cur_part = KEY_PART(key);
     cc_skip_stubs(cur_part);
+    ensure_code_cleared(cur_part, cc_cursor[cur_part]);
     tr_cc = cc_cursor[cur_part];
     int count = 0;
     u64 pc = rip, page = rip & ~0xfffULL, frame;
@@ -1531,19 +1537,23 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
     if (i386_user)
         stats.i386_blocks++;
     if (tr_timing && res.frames[0] != ~0ULL && res.frames[0] < cfg.ram_size) {
-        u32 it = frame_head[res.frames[0] >> 12];
-        for (int look = 0; it && look < 32; look++) {
-            HostBlock *other = &hblocks[it - 1];
-            if (other->rip == rip) {
-                if (other->dead)
-                    stats.again_dead++;
-                else
-                    stats.again_live++;
-                if (i386_user)
-                    stats.i386_again++;
-                break;
+        bool found = false;
+        for (int part = 0; part < 2 && !found; part++) {
+            u32 it = frame_head[part][res.frames[0] >> 12];
+            for (int look = 0; it && look < 32; look++) {
+                HostBlock *other = &hblocks[it - 1];
+                if (other->rip == rip) {
+                    if (other->dead)
+                        stats.again_dead++;
+                    else
+                        stats.again_live++;
+                    if (i386_user)
+                        stats.i386_again++;
+                    found = true;
+                    break;
+                }
+                it = other->frame[0] == res.frames[0] ? other->next_on_frame[0] : other->next_on_frame[1];
             }
-            it = other->frame[0] == res.frames[0] ? other->next_on_frame[0] : other->next_on_frame[1];
         }
     }
 
@@ -1998,6 +2008,8 @@ void tr_init(const TrConfig *config) {
     tr_cc = cc_base;
     cc_cursor[0] = cc_base;
     cc_cursor[1] = cc_base + CC_PART2_WORD;
+    cc_zeroed_to[0] = cc_dirty_end[0] = cc_cursor[0];
+    cc_zeroed_to[1] = cc_dirty_end[1] = cc_cursor[1];
     island_cursor[0] = cc_base + (OFF_STUBS - OFF_CC + 4096) / 4;
     island_cursor[1] = cc_base + (OFF_STUBS_0B - OFF_CC + 4096) / 4;
     island_cursor[2] = cc_base + (OFF_STUBS2 - OFF_CC + 4096) / 4;
@@ -2041,10 +2053,12 @@ void tr_init(const TrConfig *config) {
             stats.invalidation_membership_tracking_failures++;
     }
     block_map = calloc(MAP_SIZE, sizeof(MapEntry));
-    frame_head = calloc(cfg.ram_size >> 12, sizeof(u32));
+    frame_head[0] = calloc(cfg.ram_size >> 12, sizeof(u32));
+    frame_head[1] = calloc(cfg.ram_size >> 12, sizeof(u32));
     dead_slots = calloc(DEAD_SLOTS, sizeof(u32));
     read_copies = mmap(NULL, READ_COPY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    page_head = calloc(PAGE_HEADS, sizeof(u32));
+    page_head[0] = calloc(PAGE_HEADS, sizeof(u32));
+    page_head[1] = calloc(PAGE_HEADS, sizeof(u32));
 }
 
 static inline u32 crc32c64(u64 v);
@@ -2141,6 +2155,7 @@ void tr_lookup_tail(uint64_t site, uint64_t target) {
         return;
     cur_part = (u32)(s - cc_base) >= CC_PART2_WORD; // in reach of its site
     cc_skip_stubs(cur_part);
+    ensure_code_cleared(cur_part, cc_cursor[cur_part]);
     tr_cc = cc_cursor[cur_part];
     u32 *tail = tr_cc;
     i64 dt = tail - s;
@@ -2240,12 +2255,14 @@ static inline u32 crc32c64(u64 v) {
 
 // A lookup ends at an empty slot, in the stub and in the monitor, so a table must always have some. It is only a cache of the block map: when it fills, start again.
 static u32 hash_slots_used[MAX_VIEWS];
+static bool hash_has_part1[MAX_VIEWS];
 
 // Keys only: another vCPU may be reading a slot, and a key it has seen stays good with the address beside it, if only for a block that may be dead by now, which is safe to enter.
 static void hash_empty(int view) {
     u64 *t = hash_table(view);
     for (u32 i = 0; i < HASH_ENTRIES; i++)
         t[i * 2] = 0;
+    hash_has_part1[view] = false;
 }
 
 // Called under the existing translator lock, before publishing any hash value/key. Unknown targets disable the
@@ -2275,7 +2292,9 @@ uncertain:
 
 static void membership_clear_all(void) {
     if (shared_hash_views) {
-        memset(shared_hash_views, 0, BLOCKS_MAX * sizeof(*shared_hash_views));
+        u32 n = hblock_count[0] < BLOCKS_MAX ? hblock_count[0] : (u32)BLOCKS_MAX;
+        if (n)
+            memset(shared_hash_views, 0, (size_t)n * sizeof(*shared_hash_views));
         stats.invalidation_membership_reliable = 1; // Every hash is empty; future insertions can be tracked from scratch.
     }
 }
@@ -2291,6 +2310,8 @@ void tr_hash_insert(int view, uint64_t rip, uint64_t arm) {
         hash_slots_used[view] = 0;
         stats.hash_refills++;
     }
+    if (arm >= PRIV_VA + OFF_CC2)
+        hash_has_part1[view] = true;
     u32 h = crc32c64(rip) & (HASH_ENTRIES - 1);
     u32 tombstone = ~0u;
     for (u32 n = 0; n < HASH_ENTRIES; n++, h = (h + 1) & (HASH_ENTRIES - 1)) {
@@ -2465,18 +2486,20 @@ int tr_invalidate_frame(uint64_t gpa, uint32_t why) {
     if (gpa >= cfg.ram_size)
         return 0;
     u32 fr = (u32)(gpa >> 12);
-    u32 it = frame_head[fr];
-    frame_head[fr] = 0;
     u64 frame = gpa & ~0xfffULL;
-    while (it) {
-        HostBlock *hb = &hblocks[it - 1];
-        u32 next = hb->frame[0] == frame ? hb->next_on_frame[0] : hb->next_on_frame[1];
-        hb->on_frame = false;
-        if (!hb->dead) {
-            kill_block(it - 1);
-            n++;
+    for (int part = 0; part < 2; part++) {
+        u32 it = frame_head[part][fr];
+        frame_head[part][fr] = 0;
+        while (it) {
+            HostBlock *hb = &hblocks[it - 1];
+            u32 next = hb->frame[0] == frame ? hb->next_on_frame[0] : hb->next_on_frame[1];
+            hb->on_frame = false;
+            if (!hb->dead) {
+                kill_block(it - 1);
+                n++;
+            }
+            it = next;
         }
-        it = next;
     }
     stats.killed[why] += (u64)n;
     return n;
@@ -2492,29 +2515,31 @@ int tr_invalidate_view_va(int view, uint64_t va, uint32_t why, bool unmoved, boo
     int n = 0;
     u64 page = va & ~0xfffULL;
     u32 slot = page_slot(page);
-    u32 *link = &page_head[slot];
-    while (*link) {
-        HostBlock *hb = &hblocks[*link - 1];
-        u32 *next = &hb->next_on_page[(hb->rip >> 12 & (PAGE_HEADS - 1)) == slot ? 0 : 1];
-        if (hb->dead) { // dead blocks leave here, which keeps the chains as short as the live blocks on these pages
-            hb->on_page = false;
-            *link = *next;
-            continue;
+    for (int part = 0; part < 2; part++) {
+        u32 *link = &page_head[part][slot];
+        while (*link) {
+            HostBlock *hb = &hblocks[*link - 1];
+            u32 *next = &hb->next_on_page[(hb->rip >> 12 & (PAGE_HEADS - 1)) == slot ? 0 : 1];
+            if (hb->dead) { // dead blocks leave here, which keeps the chains as short as the live blocks on these pages
+                hb->on_page = false;
+                *link = *next;
+                continue;
+            }
+            u64 first = hb->rip & ~0xfffULL;
+            bool here = first == page || (hb->frame[1] != ~0ULL && first + 4096 == page);
+            if (here && (hb->view & KEY_DOMAIN) && !keeper) { // only this view's sight of it changed: the block stands for the others
+                hash_remove(view, hb->rip);
+            } else if (here && (view == MAX_VIEWS - 1 || (int)hb->view == view || (hb->view & KEY_DOMAIN))) { // MAX_VIEWS - 1: the kernel views' shared tables, any view's block
+                if (hb->rip >> 47)
+                    stats.killed_kernel[why]++;
+                kill_block(*link - 1);
+                n++;
+                hb->on_page = false;
+                *link = *next;
+                continue;
+            }
+            link = next;
         }
-        u64 first = hb->rip & ~0xfffULL;
-        bool here = first == page || (hb->frame[1] != ~0ULL && first + 4096 == page);
-        if (here && (hb->view & KEY_DOMAIN) && !keeper) { // only this view's sight of it changed: the block stands for the others
-            hash_remove(view, hb->rip);
-        } else if (here && (view == MAX_VIEWS - 1 || (int)hb->view == view || (hb->view & KEY_DOMAIN))) { // MAX_VIEWS - 1: the kernel views' shared tables, any view's block
-            if (hb->rip >> 47)
-                stats.killed_kernel[why]++;
-            kill_block(*link - 1);
-            n++;
-            hb->on_page = false;
-            *link = *next;
-            continue;
-        }
-        link = next;
     }
     stats.kill_calls[why]++;
     stats.killed[why] += (u64)n;
@@ -2548,6 +2573,7 @@ void tr_view_drop(int view) {
     view_head[view] = 0;
     memset(hash_table(view), 0, HASH_BYTES);
     hash_slots_used[view] = 0;
+    hash_has_part1[view] = false;
 }
 
 void tr_flush_all(void) {
@@ -2578,8 +2604,9 @@ static void clear_code_span(u32 *from, u32 *to) {
     sys_icache_invalidate(from, (size_t)((u8 *)to - (u8 *)from));
 }
 
-static void clear_code(u32 *from, u32 *to) {
-    int part = from >= cc_base + CC_PART2_WORD;
+static void clear_code_range(int part, u32 *from, u32 *to) {
+    if (to <= from)
+        return;
     if (!part) {
         u32 *s0_lo = cc_base + (OFF_STUBS - OFF_CC) / 4;
         u32 *s0_hi = s0_lo + STUBS_BYTES / 4;
@@ -2589,60 +2616,126 @@ static void clear_code(u32 *from, u32 *to) {
         if (cur < s0_lo && to > s0_lo) {
             clear_code_span(cur, s0_lo);
             cur = s0_hi;
+        } else if (cur >= s0_lo && cur < s0_hi) {
+            cur = s0_hi;
         }
         if (cur < s1_lo && to > s1_lo) {
             clear_code_span(cur, s1_lo);
             cur = s1_hi;
+        } else if (cur >= s1_lo && cur < s1_hi) {
+            cur = s1_hi;
         }
         if (cur < to)
             clear_code_span(cur, to);
+        return;
+    }
+    u32 *s_lo = cc_base + (OFF_STUBS2 - OFF_CC) / 4;
+    u32 *s_hi = s_lo + STUBS_BYTES / 4;
+    u32 *cur = from;
+    if (cur < s_lo && to > s_lo) {
+        clear_code_span(cur, s_lo);
+        cur = s_hi;
+    } else if (cur >= s_lo && cur < s_hi) {
+        cur = s_hi;
+    }
+    if (cur < to)
+        clear_code_span(cur, to);
+}
+
+static void clear_islands(int part) {
+    if (!part) {
+        u32 *s0_lo = cc_base + (OFF_STUBS - OFF_CC) / 4;
+        u32 *s1_lo = cc_base + (OFF_STUBS_0B - OFF_CC) / 4;
         u32 *isl0 = s0_lo + 4096 / 4;
         clear_code_span(isl0, island_cursor[0]);
         island_cursor[0] = isl0;
         u32 *isl1 = s1_lo + 4096 / 4;
         clear_code_span(isl1, island_cursor[1]);
         island_cursor[1] = isl1;
-        if (cfg.priv) {
-            memset(cfg.priv + OFF_SHARED_HASH, 0, SHARED_HASH_BYTES);
-            shared_hash_used = 0;
-        }
         return;
     }
     u32 *s_lo = cc_base + (OFF_STUBS2 - OFF_CC) / 4;
-    u32 *s_hi = s_lo + STUBS_BYTES / 4;
-    if (to > s_lo && from < s_hi) {
-        clear_code_span(from, s_lo);
-        clear_code_span(s_hi, to);
-    } else {
-        clear_code_span(from, to);
-    }
     u32 *isl_base = s_lo + 4096 / 4;
     clear_code_span(isl_base, island_cursor[2]);
     island_cursor[2] = isl_base;
 }
 
+// Keep at least 256 KB of zeroed (UDF) + icache-invalidated guard words strictly ahead of cursor
+// so speculative prefetch past a newly emitted block can never reach stale code from a prior epoch,
+// without paying a ~50 ms stop-the-world icache flush across 250 MB during code cache reset.
+static void ensure_code_cleared(int part, u32 *cursor) {
+    if (cc_zeroed_to[part] >= cc_dirty_end[part])
+        return;
+    const size_t guard_words = (256u << 10) / 4;
+    const size_t chunk_words = (1024u << 10) / 4;
+    u32 *need = cursor + guard_words;
+    if (need <= cc_zeroed_to[part])
+        return;
+    u32 *target = cc_zeroed_to[part] + chunk_words;
+    if (target < need)
+        target = need;
+    if (target > cc_dirty_end[part])
+        target = cc_dirty_end[part];
+    clear_code_range(part, cc_zeroed_to[part], target);
+    cc_zeroed_to[part] = target;
+}
+
 void tr_flush_parked(bool everything) {
     everything = everything || part_full(0);
     ctx_ptr->tr_flushed = 1;
-    memset(frame_head, 0, (cfg.ram_size >> 12) * sizeof(u32));
-    memset(page_head, 0, PAGE_HEADS * sizeof(u32));
-    memset(view_head, 0, sizeof view_head);
-    memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
-    map_live = map_dead = 0;
+    memset(frame_head[1], 0, (cfg.ram_size >> 12) * sizeof(u32));
+    memset(page_head[1], 0, PAGE_HEADS * sizeof(u32));
+    if (everything) {
+        memset(frame_head[0], 0, (cfg.ram_size >> 12) * sizeof(u32));
+        memset(page_head[0], 0, PAGE_HEADS * sizeof(u32));
+        memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
+        map_live = map_dead = 0;
+        memset(view_head, 0, sizeof view_head);
+    } else {
+        // Every live registered Part 1 block belongs to an active view's view_head list.
+        // Walking view_head[0..view_high] skips dropped views and dead Part 1 blocks.
+        for (int v = 0; v <= view_high; v++) {
+            for (u32 it = view_head[v]; it; it = hblocks[it - 1].next_in_view) {
+                HostBlock *hb = &hblocks[it - 1];
+                if (!hb->dead && hb->registered)
+                    map_remove((int)hb->view, hb->rip);
+            }
+            view_head[v] = 0;
+        }
+    }
     flush_dead_slots(everything);
-    for (int v = 0; v <= view_high; v++)
-        if (hash_slots_used[v])
+    for (int v = 0; v <= view_high; v++) {
+        if (hash_slots_used[v] && (everything || hash_has_part1[v])) {
             memset(hash_table(v), 0, HASH_BYTES);
-    memset(hash_slots_used, 0, sizeof hash_slots_used);
-    membership_clear_all(); // Both full and private-part flushes empty ALL view hashes before any block index is reused.
-    // Return the reused span to zeros (UDF). A core may prefetch past the
-    // cursor before the next translation lands there, and with old code left
-    // in place that stale fetch would run silently. A zero traps, and the
-    // monitor retries it once after synchronizing.
-    clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
+            hash_slots_used[v] = 0;
+            hash_has_part1[v] = false;
+        }
+    }
+    // On a full flush, Part 0 indices will be reused so membership bits must be cleared.
+    // On a private-only flush, Part 0 stays intact and its indices are not reused; existing
+    // membership bits remain a valid superset of any surviving Part 0 view-hash entries.
     if (everything)
-        clear_code(cc_base, cc_cursor[0]);
+        membership_clear_all();
+    // Schedule lazy zero+icache clearing of the reused span, immediately priming a 1 MB
+    // UDF guard ahead of the reset cursor while vCPUs are parked.
+    if (cc_cursor[1] > cc_dirty_end[1])
+        cc_dirty_end[1] = cc_cursor[1];
+    clear_islands(1);
     cc_cursor[1] = cc_base + CC_PART2_WORD;
+    cc_zeroed_to[1] = cc_cursor[1];
+    ensure_code_cleared(1, cc_cursor[1]);
+    if (everything) {
+        if (cc_cursor[0] > cc_dirty_end[0])
+            cc_dirty_end[0] = cc_cursor[0];
+        clear_islands(0);
+        if (cfg.priv) {
+            memset(cfg.priv + OFF_SHARED_HASH, 0, SHARED_HASH_BYTES);
+            shared_hash_used = 0;
+        }
+        cc_cursor[0] = cc_base;
+        cc_zeroed_to[0] = cc_cursor[0];
+        ensure_code_cleared(0, cc_cursor[0]);
+    }
     hblock_count[1] = 0;
     last_tr_block = NULL;
     pc_map_used[1] = (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap);
@@ -2650,7 +2743,6 @@ void tr_flush_parked(bool everything) {
     ctx_ptr->block_count_private = 0;
     if (everything) {
         stats.cache_resets++;
-        cc_cursor[0] = cc_base;
         hblock_count[0] = 0;
         pc_map_used[0] = 0;
         read_copied[0] = 1;
@@ -2658,17 +2750,6 @@ void tr_flush_parked(bool everything) {
         return;
     }
     stats.cache_private_resets++;
-    // The shared part stays, and finds its way back onto what was just emptied. Its dead blocks stay off, as a kill took them.
-    for (u32 idx = 0; idx < hblock_count[0]; idx++) {
-        HostBlock *hb = &hblocks[idx];
-        if (hb->dead) {
-            hb->on_frame = hb->on_page = hb->on_view = false;
-            continue;
-        }
-        link_block(idx);
-        if (hb->registered)
-            map_insert((int)hb->view, hb->rip, idx + 1);
-    }
 }
 
 TrStats tr_stats(void) { return stats; }

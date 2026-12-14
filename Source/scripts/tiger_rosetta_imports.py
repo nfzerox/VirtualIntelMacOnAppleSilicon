@@ -10,7 +10,7 @@ import re
 import subprocess
 from deployment_target import ALLOWED_WEAK
 
-TIGER_ROSETTA_WEAK = {'_strlen', '_setenv', '_syslog', '_dladdr', '_mprotect',
+TIGER_ROSETTA_WEAK = {'_strlen', '_getprogname', '_setenv', '_syslog', '_dladdr', '_mprotect',
                      '_nlist', '_vm_region', '_vm_read_overwrite', '_vm_protect',
                      '__dyld_get_image_vmaddr_slide'}
 

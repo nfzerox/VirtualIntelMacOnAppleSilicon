@@ -36,6 +36,9 @@ extern int CGSBindSurface(int,int,int,int,int,int);
 extern int CGSLockWindowBits(int,int,CGRect *,int *,void **,int *);
 extern int CGSUnlockWindowBits(int,int,void *);
 extern int CGSFlushSurface(int,int,int,void *);
+#if defined(__i386__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 1040
+extern int CGSFlushWindow(int,int,void *) __attribute__((weak_import));
+#endif
 /* The fifth gliInitializeLibrary argument is CGL's bind callback, not a
  * generic unlock hook. Its signature and CGSBindSurface(mode=2) call are
  * measured in native Mavericks; use the provided callback, never its address.
@@ -102,6 +105,47 @@ struct VIMCGSDrawable {
     volatile int pvg_gpu_consumed;
 #endif
 };
+static void VIMFlushNativeWindow(struct VIMCGSDrawable *d)
+{
+    CGSFlushSurface(d->connection,d->window,d->surface,NULL);
+#if defined(__i386__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 1040
+    /* Tiger's WindowServer does not schedule a Quartz Extreme recomposite from
+     * CGSFlushSurface alone on a mode-2 accelerator window surface; flush the
+     * surface's window-local bounds so interactive swaps (e.g. Chess board
+     * drags) present immediately instead of waiting for window exposure.
+     * Rosetta's minimal native ApplicationServices shim omits CGSFlushWindow,
+     * so fall back to the PPC subject symbol via BDL when weak import is NULL. */
+    CGRect bounds={{0,0},{(CGFloat)d->width,(CGFloat)d->height}};
+    CGRect queried={0};
+    if(!CGSGetSurfaceBounds(d->connection,d->window,d->surface,&queried) &&
+       queried.size.width>0 && queried.size.height>0)
+        bounds=queried;
+    void *region=NULL;
+    if(!CGSNewRegionWithRect(&bounds,&region) && region) {
+        if(CGSFlushWindow) {
+            CGSFlushWindow(d->connection,d->window,region);
+        } else {
+            struct VIMBDLFlushSym { const char *name; uint32_t address; };
+            typedef uint32_t (*VIMBDLLookup)(const char *);
+            typedef uint32_t (*VIMBDLCall)(struct VIMBDLFlushSym *,uint32_t,const uint32_t *);
+            static int resolved;
+            static VIMBDLCall call;
+            static struct VIMBDLFlushSym flush_sym={"CGSFlushWindow",0};
+            if(!resolved) {
+                VIMBDLLookup lookup=(VIMBDLLookup)dlsym(RTLD_DEFAULT,"bdl_lookup_subject_symbol");
+                call=(VIMBDLCall)dlsym(RTLD_DEFAULT,"bdl_call_subject_function_int");
+                if(lookup && call) flush_sym.address=lookup("CGSFlushWindow");
+                resolved=1;
+            }
+            if(call && flush_sym.address) {
+                uint32_t args[]={(uint32_t)d->connection,(uint32_t)d->window,(uint32_t)(uintptr_t)region};
+                call(&flush_sym,3,args);
+            }
+        }
+        CGSReleaseRegion(region);
+    }
+#endif
+}
 #if VIM_GLI_DISPATCH_COUNT == 975
 // Native GLDDeviceRec also looks up GL drawables by surface ID within its
 // process. AppKit consumes a producer's front buffer in another CGL context.
@@ -261,7 +305,7 @@ static int VIMEndScopedDrawable(GLIContext opaque)
     GLenum prior=c->error;c->error=0;
     VIMRetainCPUPublishedDrawable(c,d,&d->layout,&committed);
     int good=!c->error;if(prior)c->error=prior;
-    if(d->native_window)CGSFlushSurface(d->connection,d->window,d->surface,NULL);
+    if(d->native_window)VIMFlushNativeWindow(d);
     return good; // a pre-existing GL error is not an attach/switch failure
 }
 /* Only a canonical full-coverage view may draw directly into a GPU family.
@@ -1968,7 +2012,7 @@ static int VIMTryDeferredPresent(struct VIMContext *c,struct VIMCGSDrawable *d,i
     IOReturn unlocked=VIMUnlockSurfaceMode(d->updates,1,NULL);
     if(unlocked) { c->error=GL_INVALID_OPERATION;return 1; }
     if(good)VIMRememberOrdinaryDrawable(c,d,&after);
-    if(good && d->native_window)CGSFlushSurface(d->connection,d->window,d->surface,NULL);
+    if(good && d->native_window)VIMFlushNativeWindow(d);
     return good;
 }
 /* Preserve the existing completed/future -> retained-texture handoff regardless
@@ -2070,7 +2114,7 @@ static int VIMTryVRAMPresent(struct VIMContext *c,struct VIMCGSDrawable *d)
         c->error=GL_INVALID_OPERATION;
     }
     if(d->surface!=1)VIMRetainCPUPublishedDrawable(c,d,&mapping.layout,&committed);
-    if(d->native_window)CGSFlushSurface(d->connection,d->window,d->surface,NULL);
+    if(d->native_window)VIMFlushNativeWindow(d);
     return 1;
 }
 /* Caller has bound this context. Preserve both framebuffer selections and
@@ -2294,7 +2338,7 @@ static void VIMPresentDrawableKnown(GLIContext opaque,int known_framebuffer,GLin
         IOReturn unlocked=VIMUnlockSurfaceMode(d->updates,0,&committed);
         if(unlocked) c->error=GL_INVALID_OPERATION;
         VIMRetainCPUPublishedDrawable(c,d,&mapping.layout,&committed);
-        if(d->native_window) CGSFlushSurface(d->connection,d->window,d->surface,NULL);
+        if(d->native_window)VIMFlushNativeWindow(d);
         // WindowServer owns surface_flush/region presentation, not this context.
         return;
     }

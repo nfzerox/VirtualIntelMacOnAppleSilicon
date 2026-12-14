@@ -2890,6 +2890,78 @@ static BOOL MachODataHasArch(NSData *data,uint32_t targetCpuType) {
     return NO;
 }
 
+static NSData *MachODataMergingPowerPCSlices(NSData *shimBytes,NSData *origBytes) {
+    if(origBytes.length<8||shimBytes.length<12)return shimBytes;
+    const uint8_t *ob=origBytes.bytes;
+    uint32_t omagic=0;memcpy(&omagic,ob,4);
+    if(OSSwapBigToHostInt32(omagic)!=0xcafebabeu)return shimBytes;
+    uint32_t onfat=0;memcpy(&onfat,ob+4,4);
+    onfat=OSSwapBigToHostInt32(onfat);
+    NSMutableArray<NSDictionary *> *ppcSlices=[NSMutableArray array];
+    for(uint32_t i=0;i<onfat&&8+(i+1)*20<=origBytes.length;++i) {
+        uint32_t cpu=0,sub=0,off=0,sz=0,al=0;
+        memcpy(&cpu,ob+8+i*20,4);cpu=OSSwapBigToHostInt32(cpu);
+        memcpy(&sub,ob+8+i*20+4,4);sub=OSSwapBigToHostInt32(sub);
+        memcpy(&off,ob+8+i*20+8,4);off=OSSwapBigToHostInt32(off);
+        memcpy(&sz,ob+8+i*20+12,4);sz=OSSwapBigToHostInt32(sz);
+        memcpy(&al,ob+8+i*20+16,4);al=OSSwapBigToHostInt32(al);
+        if((cpu==0x00000012u||cpu==0x01000012u)&&sz>0&&(uint64_t)off+(uint64_t)sz<=origBytes.length) {
+            [ppcSlices addObject:@{@"cpu":@(cpu),@"sub":@(sub),@"al":@(al),@"data":[origBytes subdataWithRange:NSMakeRange(off,sz)]}];
+        }
+    }
+    if(!ppcSlices.count)return shimBytes;
+
+    const uint8_t *sb=shimBytes.bytes;
+    uint32_t smagic=0;memcpy(&smagic,sb,4);
+    NSMutableArray<NSDictionary *> *all=[NSMutableArray array];
+    NSMutableSet<NSNumber *> *seen=[NSMutableSet set];
+    if(OSSwapBigToHostInt32(smagic)==0xcafebabeu) {
+        uint32_t snfat=0;memcpy(&snfat,sb+4,4);
+        snfat=OSSwapBigToHostInt32(snfat);
+        for(uint32_t i=0;i<snfat&&8+(i+1)*20<=shimBytes.length;++i) {
+            uint32_t cpu=0,sub=0,off=0,sz=0,al=0;
+            memcpy(&cpu,sb+8+i*20,4);cpu=OSSwapBigToHostInt32(cpu);
+            memcpy(&sub,sb+8+i*20+4,4);sub=OSSwapBigToHostInt32(sub);
+            memcpy(&off,sb+8+i*20+8,4);off=OSSwapBigToHostInt32(off);
+            memcpy(&sz,sb+8+i*20+12,4);sz=OSSwapBigToHostInt32(sz);
+            memcpy(&al,sb+8+i*20+16,4);al=OSSwapBigToHostInt32(al);
+            if(sz>0&&(uint64_t)off+(uint64_t)sz<=shimBytes.length) {
+                [all addObject:@{@"cpu":@(cpu),@"sub":@(sub),@"al":@(al),@"data":[shimBytes subdataWithRange:NSMakeRange(off,sz)]}];
+                [seen addObject:@(cpu)];
+            }
+        }
+    } else if(smagic==0xfeedfaceu||smagic==0xfeedfacfu) {
+        uint32_t cpu=0,sub=0;
+        memcpy(&cpu,sb+4,4);memcpy(&sub,sb+8,4);
+        [all addObject:@{@"cpu":@(cpu),@"sub":@(sub),@"al":@12,@"data":shimBytes}];
+        [seen addObject:@(cpu)];
+    }
+    if(!all.count)return shimBytes;
+    for(NSDictionary *p in ppcSlices) {
+        if(![seen containsObject:p[@"cpu"]]){[all addObject:p];[seen addObject:p[@"cpu"]];}
+    }
+    uint32_t count=(uint32_t)all.count;
+    NSMutableData *out=[NSMutableData dataWithLength:8+(NSUInteger)count*20];
+    uint32_t beMagic=OSSwapHostToBigInt32(0xcafebabeu),beCount=OSSwapHostToBigInt32(count);
+    memcpy((uint8_t *)out.mutableBytes,&beMagic,4);
+    memcpy((uint8_t *)out.mutableBytes+4,&beCount,4);
+    for(uint32_t i=0;i<count;++i) {
+        NSDictionary *s=all[i];
+        uint32_t cpu=[s[@"cpu"] unsignedIntValue],sub=[s[@"sub"] unsignedIntValue],al=[s[@"al"] unsignedIntValue];
+        if(al<12)al=12;
+        if(al>14)al=14;
+        NSUInteger page=1u<<al,pad=(page-(out.length%page))%page;
+        if(pad)[out increaseLengthBy:pad];
+        NSData *data=s[@"data"];
+        uint32_t off=(uint32_t)out.length,sz=(uint32_t)data.length;
+        [out appendData:data];
+        uint32_t entry[5]={OSSwapHostToBigInt32(cpu),OSSwapHostToBigInt32(sub),
+            OSSwapHostToBigInt32(off),OSSwapHostToBigInt32(sz),OSSwapHostToBigInt32(al)};
+        memcpy((uint8_t *)out.mutableBytes+8+i*20,entry,20);
+    }
+    return out;
+}
+
 static void StagePassthroughOpenCL(VIMInstallTarget *target,NSURL *runtime,NSString *guest,NSURL *attempt) {
     static NSSet<NSString *> *supported=nil;
     if(!supported)supported=[NSSet setWithArray:@[
@@ -2941,6 +3013,7 @@ static void StagePassthroughOpenCL(VIMInstallTarget *target,NSURL *runtime,NSStr
     } else {
         finalBytes=srcBytes;
     }
+    finalBytes=MachODataMergingPowerPCSlices(finalBytes,origBytes);
     [target file:origRel data:finalBytes mode:0755];
     RemoveIfPresent(workStock);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);RemoveIfPresent(workOrig);
 }
@@ -2985,6 +3058,7 @@ static void StagePassthroughVDA(VIMInstallTarget *target,NSURL *runtime,NSString
     } else {
         finalBytes=vdaBytes;
     }
+    finalBytes=MachODataMergingPowerPCSlices(finalBytes,origBytes);
     [target file:fwRel data:finalBytes mode:0755];
     RemoveIfPresent(workOrig);RemoveIfPresent(workI386);RemoveIfPresent(workFinal);
 }
@@ -3151,6 +3225,7 @@ static void StageTLSFix(VIMInstallTarget *target,NSURL *runtime,NSString *guest,
             finalBytes=shimBytes;
         }
     }
+    finalBytes=MachODataMergingPowerPCSlices(finalBytes,origBytes);
     [target file:origRel data:finalBytes mode:0755];
     [target directory:resDir mode:0755];
     [target file:[resDir stringByAppendingPathComponent:@"VIMTLSFixCA.pem"] data:Read(caURL) mode:0644];

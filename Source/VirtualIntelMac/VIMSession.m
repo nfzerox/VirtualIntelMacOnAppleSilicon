@@ -567,8 +567,8 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         BOOL relative=self.displayView.relativeMouseMode;
         NSToolbarItem *item=[[NSToolbarItem alloc] initWithItemIdentifier:identifier];
         item.label=relative?VIMLocalized(@"session.relative-mouse", @"Relative Mouse"):VIMLocalized(@"session.tablet-mouse", @"Tablet Mouse");
-        item.toolTip=relative?@"Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use.":
-            @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).";
+        item.toolTip=relative?VIMLocalized(@"session.using-a-relative-mouse-for-games-with-their-own-cursor", @"Using a relative mouse, for games with their own cursor or aim. Click to switch back to the tablet pointer for normal use."):
+            VIMLocalized(@"session.using-the-absolute-tablet-pointer-for-normal-use-click-to", @"Using the absolute tablet pointer, for normal use. Click to switch to a relative mouse for games (⌘⇧M).");
         item.image=[NSImage imageWithSystemSymbolName:relative?@"computermouse.fill":@"computermouse" accessibilityDescription:item.label];
         item.target=self;item.action=@selector(toggleRelativeMouse:);return item;
     }
@@ -1961,7 +1961,11 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         session.automaticTabletTrim=VIMInitialTabletTrim(session.machine.guest,classicInstaller);
         session.tabletTrim=VIMConfiguredTabletTrim(session.machine.editableConfiguration,session.automaticTabletTrim);
         session.displayView.releaseWithControlOption=![session.machine.editableConfiguration[@"InputReleaseShortcut"] isEqual:@"command-option"];
-        if(!failure)session.displayView.relativeMouseModeObserver=^{[weakSelf selectPointerDevice];[weakSelf installWindowControls:weakSelf.task.running];};
+        session.displayView.supportsRelativeMouseMode=session.machine.preMetalGuest;
+        if(!failure){
+            session.displayView.relativeMouseModeObserver=^{[weakSelf selectPointerDevice];[weakSelf installWindowControls:weakSelf.task.running];};
+            [session selectPointerDevice];
+        }
         __block BOOL pointerMoveInFlight=NO;
         __block NSArray *pendingPointerMove=nil;
         __block void (^dispatchPointerMove)(NSArray *)=nil;
@@ -4530,7 +4534,7 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
 static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *files,NSString *guest) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
-    const char *header="vim-accel-v8:";
+    const char *header="vim-accel-v9:";
     CC_SHA256_Update(&ctx,header,(CC_LONG)strlen(header));
     NSData *gdata=[(guest?:@"") dataUsingEncoding:NSUTF8StringEncoding];
     CC_SHA256_Update(&ctx,gdata.bytes,(CC_LONG)gdata.length);
@@ -4970,6 +4974,68 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
         "    mv -f \"${target}.vim-sign\" \"$target\"\n"
         "    DYLD_CHANGED=1\n"
         "  fi\n"
+        "}\n"
+        "merge_ppc_slices() {\n"
+        "  /usr/bin/perl -e '\n"
+        "    use strict;\n"
+        "    my ($shim_path, $orig_path, $out_path) = @ARGV;\n"
+        "    open my $sf, \"<\", $shim_path or exit 1; binmode $sf; local $/; my $sbuf = <$sf>; close $sf;\n"
+        "    open my $of, \"<\", $orig_path or exit 1; binmode $of; local $/; my $obuf = <$of>; close $of;\n"
+        "    my @ppc;\n"
+        "    if (length($obuf) >= 8 && unpack(\"N\", substr($obuf, 0, 4)) == 0xcafebabe) {\n"
+        "      my $nfat = unpack(\"N\", substr($obuf, 4, 4));\n"
+        "      for my $i (0 .. $nfat - 1) {\n"
+        "        last if 8 + ($i + 1) * 20 > length($obuf);\n"
+        "        my ($cpu, $sub, $off, $sz, $al) = unpack(\"NNNNN\", substr($obuf, 8 + $i * 20, 20));\n"
+        "        if (($cpu == 0x12 || $cpu == 0x01000012) && $sz > 0 && $off + $sz <= length($obuf)) {\n"
+        "          push @ppc, [$cpu, $sub, $al, substr($obuf, $off, $sz)];\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    my $out = $sbuf;\n"
+        "    if (@ppc) {\n"
+        "      my (@slices, %seen);\n"
+        "      if (length($sbuf) >= 8 && unpack(\"N\", substr($sbuf, 0, 4)) == 0xcafebabe) {\n"
+        "        my $nfat = unpack(\"N\", substr($sbuf, 4, 4));\n"
+        "        for my $i (0 .. $nfat - 1) {\n"
+        "          last if 8 + ($i + 1) * 20 > length($sbuf);\n"
+        "          my ($cpu, $sub, $off, $sz, $al) = unpack(\"NNNNN\", substr($sbuf, 8 + $i * 20, 20));\n"
+        "          next unless $sz > 0 && $off + $sz <= length($sbuf);\n"
+        "          push @slices, [$cpu, $sub, $al, substr($sbuf, $off, $sz)];\n"
+        "          $seen{$cpu} = 1;\n"
+        "        }\n"
+        "      } elsif (length($sbuf) >= 12) {\n"
+        "        my $m = unpack(\"V\", substr($sbuf, 0, 4));\n"
+        "        if ($m == 0xfeedface || $m == 0xfeedfacf) {\n"
+        "          my ($cpu, $sub) = unpack(\"VV\", substr($sbuf, 4, 8));\n"
+        "          push @slices, [$cpu, $sub, 12, $sbuf];\n"
+        "          $seen{$cpu} = 1;\n"
+        "        }\n"
+        "      }\n"
+        "      if (@slices) {\n"
+        "        for my $p (@ppc) {\n"
+        "          next if $seen{$p->[0]};\n"
+        "          push @slices, $p;\n"
+        "          $seen{$p->[0]} = 1;\n"
+        "        }\n"
+        "        my $n = scalar(@slices);\n"
+        "        $out = pack(\"NN\", 0xcafebabe, $n) . (\"\\0\" x ($n * 20));\n"
+        "        for my $i (0 .. $n - 1) {\n"
+        "          my ($cpu, $sub, $al, $data) = @{$slices[$i]};\n"
+        "          $al = 12 if $al < 12;\n"
+        "          $al = 14 if $al > 14;\n"
+        "          my $page = 1 << $al;\n"
+        "          my $pad = ($page - (length($out) % $page)) % $page;\n"
+        "          $out .= \"\\0\" x $pad if $pad;\n"
+        "          my $off = length($out);\n"
+        "          my $sz = length($data);\n"
+        "          $out .= $data;\n"
+        "          substr($out, 8 + $i * 20, 20) = pack(\"NNNNN\", $cpu, $sub, $off, $sz, $al);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    open my $wf, \">\", $out_path or exit 1; binmode $wf; print $wf $out; close $wf;\n"
+        "  ' \"$1\" \"$2\" \"$3\"\n"
         "}\n"];
     if(files[@"VIMHardwareVideo"]&&files[@"Info.plist"]){
         [installScript appendString:
@@ -5033,7 +5099,8 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
             "  if [ -f /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCS ]; then\n"
             "    patch_dylib_id /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCS /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCL /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCS\n"
             "    ensure_adhoc_signed /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCS\n"
-            "    install_atomic \"$dir/OpenCL\" /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCL 755\n"
+            "    merge_ppc_slices \"$dir/OpenCL\" /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCS \"$dir/OpenCL.merged\"\n"
+            "    install_atomic \"$dir/OpenCL.merged\" /System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCL 755\n"
             "  fi\n"
             "fi\n"];
     }
@@ -5043,7 +5110,12 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
             "  if [ -f /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleration ] && ! /usr/bin/grep -a -q 'VIM_PASSTHROUGH_VIDEO_' /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleration 2>/dev/null; then\n"
             "    cp -p /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleration /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleratioS\n"
             "  fi\n"
-            "  install_atomic \"$dir/VideoDecodeAcceleration\" /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleration 755\n"
+            "  if [ -f /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleratioS ]; then\n"
+            "    merge_ppc_slices \"$dir/VideoDecodeAcceleration\" /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleratioS \"$dir/VDA.merged\"\n"
+            "    install_atomic \"$dir/VDA.merged\" /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleration 755\n"
+            "  else\n"
+            "    install_atomic \"$dir/VideoDecodeAcceleration\" /System/Library/Frameworks/VideoDecodeAcceleration.framework/Versions/A/VideoDecodeAcceleration 755\n"
+            "  fi\n"
             "fi\n"];
     }
     if(files[@"VideoToolbox"]){
@@ -5085,13 +5157,19 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
             "  if [ -f /System/Library/Frameworks/Security.framework/Versions/A/SecuritS ]; then\n"
             "    patch_dylib_id /System/Library/Frameworks/Security.framework/Versions/A/SecuritS /System/Library/Frameworks/Security.framework/Versions/A/Security /System/Library/Frameworks/Security.framework/Versions/A/SecuritS\n"
             "    ensure_adhoc_signed /System/Library/Frameworks/Security.framework/Versions/A/SecuritS\n"
-            "    install_atomic \"$dir/TLSFixSecurity\" /System/Library/Frameworks/Security.framework/Versions/A/Security 755\n"
+            "    merge_ppc_slices \"$dir/TLSFixSecurity\" /System/Library/Frameworks/Security.framework/Versions/A/SecuritS \"$dir/TLSFixSecurity.merged\"\n"
+            "    install_atomic \"$dir/TLSFixSecurity.merged\" /System/Library/Frameworks/Security.framework/Versions/A/Security 755\n"
             "  fi\n"
             "  touch /System/Library/Frameworks/Security.framework/Versions/A/Resources/VIMTLSFixEnabled\n"
             "  chmod 644 /System/Library/Frameworks/Security.framework/Versions/A/Resources/VIMTLSFixEnabled\n"
             "fi\n"];
     } else if(supportsTLSFix) {
-        [installScript appendString:@"rm -f /System/Library/Frameworks/Security.framework/Versions/A/Resources/VIMTLSFixEnabled '/Library/Application Support/Virtual Intel Mac/TLSFix/enabled'\n"];
+        [installScript appendString:
+            @"rm -f /System/Library/Frameworks/Security.framework/Versions/A/Resources/VIMTLSFixEnabled '/Library/Application Support/Virtual Intel Mac/TLSFix/enabled'\n"
+            "if [ -f /System/Library/Frameworks/Security.framework/Versions/A/Security ] && [ -f /System/Library/Frameworks/Security.framework/Versions/A/SecuritS ] && /usr/bin/grep -a -q 'VIM_TLSFIX_SECURITY_SHIM_' /System/Library/Frameworks/Security.framework/Versions/A/Security 2>/dev/null; then\n"
+            "  merge_ppc_slices /System/Library/Frameworks/Security.framework/Versions/A/Security /System/Library/Frameworks/Security.framework/Versions/A/SecuritS \"$dir/TLSFixSecurity.merged\"\n"
+            "  install_atomic \"$dir/TLSFixSecurity.merged\" /System/Library/Frameworks/Security.framework/Versions/A/Security 755\n"
+            "fi\n"];
     }
     if((files[@"TLSFixCurl"]||files[@"TLSFixCurl.gz"])&&files[@"TLSFixCurlWrapper"]){
         [installScript appendString:
@@ -5736,6 +5814,7 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
     }];
 }
 - (void)toggleRelativeMouse:(id)sender {
+    if(!self.machine.preMetalGuest)return;
     self.displayView.relativeMouseMode=!self.displayView.relativeMouseMode;
 }
 - (void)cleanUp {
@@ -5772,9 +5851,9 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
     [self.performancePopover close];self.performancePopover=nil;
     self.displayView.inputHandler=nil;
     self.displayView.trackpadFrameHandler=nil;
+    self.displayView.relativeMouseModeObserver=nil;
     self.secondaryDisplayView.inputHandler=nil;
     self.secondaryDisplayView.trackpadFrameHandler=nil;
-    self.displayView.relativeMouseModeObserver=nil;
     [self.displayConnection stop];[self.displayView discardFrameStorage];
     [self.secondaryDisplayConnection stop];self.secondaryDisplayConnection=nil;
     [self.secondaryDisplayView discardFrameStorage];self.secondaryDisplayView=nil;

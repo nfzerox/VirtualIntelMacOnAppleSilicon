@@ -14,7 +14,7 @@ static inline unsigned VIMOpenGLSupportRevision(NSString *guest)
     // 15 (Leopard): ship PR #65's GLEngine, renderer memory in bytes (4051c8cb).
     // 14 (Lion): rectangle texture levels above 0 answer 0 (c6f6c966).
     // 18: all shipped OpenGL guests advertise their available render-only flush entry points.
-    if([guest isEqualToString:@"tiger"])return 18;
+    if([guest isEqualToString:@"tiger"])return 19;
     if([guest isEqualToString:@"leopard"])return 18;
     if([guest isEqualToString:@"snowleopard"])return 18;
     if([guest isEqualToString:@"lion"])return 18;

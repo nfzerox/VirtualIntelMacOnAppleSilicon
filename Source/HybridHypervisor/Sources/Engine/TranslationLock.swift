@@ -110,9 +110,16 @@ final class TranslationLock: @unchecked Sendable {
 
     /// Waits for the lock until it is released or `shouldGiveUp()` returns true
     /// on a periodic wakeup, avoiding tight `sched_yield()` spin storms while
-    /// still waking immediately on `unlock()`.
+    /// still waking immediately on `unlock()`. Spins briefly first just like
+    /// `lockSlow()` because translations typically hold the lock for only a few
+    /// microseconds, far shorter than a kernel condvar sleep/wake round trip.
     func lockUnless(timeoutNanos: Int = 100_000, shouldGiveUp: () -> Bool) -> Bool {
         if tryAcquireBit() { return true }
+        let deadline = mach_absolute_time() &+ Self.spinTicks
+        repeat {
+            if shouldGiveUp() { return false }
+            if tryAcquireBit() { return true }
+        } while mach_absolute_time() < deadline
         pthread_mutex_lock(mutex)
         OSAtomicAdd32Barrier(2, state)
         while !tryAcquireBit() {

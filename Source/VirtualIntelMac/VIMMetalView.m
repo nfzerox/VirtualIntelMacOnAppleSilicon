@@ -563,7 +563,8 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     // keystroke-based shortcut (unlike the modifier-only combo just below)
     // never reaches AppKit's menu matching at all, it would just get
     // forwarded to the guest as a regular keypress. Handle it here instead.
-    if(event.type==NSEventTypeKeyDown&&(event.modifierFlags&NSEventModifierFlagDeviceIndependentFlagsMask)==(NSEventModifierFlagCommand|NSEventModifierFlagShift)&&
+    if(self.supportsRelativeMouseMode&&event.type==NSEventTypeKeyDown&&
+       (event.modifierFlags&NSEventModifierFlagDeviceIndependentFlagsMask)==(NSEventModifierFlagCommand|NSEventModifierFlagShift)&&
        [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"m"]) {
         self.relativeMouseMode=!self.relativeMouseMode;return;
     }
@@ -652,6 +653,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self refreshNativeCursor];
 }
 - (void)setRelativeMouseMode:(BOOL)value {
+    if(value&&!self.supportsRelativeMouseMode)return;
     if(_relativeMouseMode==value)return;
     _relativeMouseMode=value;
     if(value){CGRect frame=self.presentationLayer.frame;self.relativeCursorPoint=NSMakePoint(NSMidX(frame),NSMidY(frame));}
