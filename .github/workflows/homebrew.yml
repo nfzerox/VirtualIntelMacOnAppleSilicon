@@ -26,7 +26,7 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Validate cask and release archive
@@ -38,7 +38,8 @@ jobs:
           fi
           brew info --cask "$CASK_TOKEN"
           brew fetch --cask "$CASK_TOKEN"
-          python3 - "$(brew --cache --cask "$CASK_TOKEN")" <<'PY'
+          cache_path="$(brew --cache --cask "$CASK_TOKEN")"
+          python3 - "$cache_path" <<'PY'
           import sys
           import zipfile
           with zipfile.ZipFile(sys.argv[1]) as archive:
@@ -57,7 +58,7 @@ jobs:
       group: update-homebrew-cask
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
       - name: Update cask from latest stable release
@@ -73,9 +74,17 @@ jobs:
           import sys
           from pathlib import Path
 
+          VERSION_PATTERN = r"[0-9]+(?:\.[0-9]+)+"
+
+          def parse_version(value: str) -> tuple[int, ...]:
+              parts = [int(part) for part in value.split(".")]
+              while len(parts) > 1 and parts[-1] == 0:
+                  parts.pop()
+              return tuple(parts)
+
           release = json.loads(Path(sys.argv[1]).read_text())
           version = release["tag_name"]
-          if release["draft"] or release["prerelease"] or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+          if release["draft"] or release["prerelease"] or not re.fullmatch(VERSION_PATTERN, version):
               raise SystemExit("Unexpected stable release tag")
           filename = f"VirtualIntelMac.{version}.zip"
           assets = [asset for asset in release["assets"] if asset["name"] == filename and asset["state"] == "uploaded"]
@@ -87,13 +96,13 @@ jobs:
 
           path = Path("Casks/virtual-intel-mac.rb")
           content = path.read_text()
-          versions = re.findall(r'^  version "([0-9]+\.[0-9]+\.[0-9]+)"$', content, re.M)
+          versions = re.findall(rf'^  version "({VERSION_PATTERN})"$', content, re.M)
           checksums = re.findall(r'^  sha256 "([0-9a-f]{64})"$', content, re.M)
           if len(versions) != 1 or len(checksums) != 1:
               raise SystemExit("Unexpected cask version or checksum stanza")
           current = versions[0]
           checksum = digest.removeprefix("sha256:")
-          if tuple(map(int, version.split("."))) < tuple(map(int, current.split("."))):
+          if version != current and parse_version(version) <= parse_version(current):
               raise SystemExit("Refusing to downgrade the cask")
           if version == current and checksum != checksums[0]:
               raise SystemExit("Release asset changed without a version bump; manual review required")
@@ -124,7 +133,8 @@ jobs:
           fi
           brew info --cask "$CASK_TOKEN"
           brew fetch --cask "$CASK_TOKEN"
-          python3 - "$(brew --cache --cask "$CASK_TOKEN")" <<'PY'
+          cache_path="$(brew --cache --cask "$CASK_TOKEN")"
+          python3 - "$cache_path" <<'PY'
           import sys
           import zipfile
           with zipfile.ZipFile(sys.argv[1]) as archive:
@@ -132,4 +142,7 @@ jobs:
           PY
       - name: Publish cask update
         if: steps.update.outputs.changed == 'true'
-        run: git push origin HEAD:main
+        run: |
+          git fetch origin main
+          git rebase origin/main
+          git push origin HEAD:main

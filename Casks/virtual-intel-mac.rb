@@ -4,7 +4,7 @@ cask "virtual-intel-mac" do
 
   url "https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases/download/#{version}/VirtualIntelMac.#{version}.zip"
   name "Virtual Intel Mac"
-  desc "Run Intel versions of macOS with graphics acceleration"
+  desc "Run Intel macOS virtual machines with graphics acceleration"
   homepage "https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon"
 
   livecheck do
