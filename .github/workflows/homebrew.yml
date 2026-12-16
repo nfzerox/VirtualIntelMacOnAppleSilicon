@@ -1,0 +1,135 @@
+name: Homebrew cask
+
+on:
+  pull_request:
+    paths:
+      - 'Casks/**'
+      - '.github/workflows/homebrew.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'Casks/**'
+      - '.github/workflows/homebrew.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  CASK_TOKEN: nfzerox/virtual-intel-mac/virtual-intel-mac
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate cask and release archive
+        run: |
+          ruby -c Casks/virtual-intel-mac.rb
+          brew tap nfzerox/virtual-intel-mac "$GITHUB_WORKSPACE"
+          if brew command trust >/dev/null 2>&1; then
+            brew trust --cask "$CASK_TOKEN"
+          fi
+          brew info --cask "$CASK_TOKEN"
+          brew fetch --cask "$CASK_TOKEN"
+          python3 - "$(brew --cache --cask "$CASK_TOKEN")" <<'PY'
+          import sys
+          import zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              assert "Virtual Intel Mac/Virtual Intel Mac.app/Contents/Info.plist" in archive.namelist()
+          PY
+
+  update:
+    if: >-
+      github.repository == 'nfzerox/VirtualIntelMacOnAppleSilicon' &&
+      (github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: macos-15
+    permissions:
+      contents: write
+    concurrency:
+      group: update-homebrew-cask
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+      - name: Update cask from latest stable release
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/nfzerox/VirtualIntelMacOnAppleSilicon/releases/latest > "$RUNNER_TEMP/release.json"
+          python3 - "$RUNNER_TEMP/release.json" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          release = json.loads(Path(sys.argv[1]).read_text())
+          version = release["tag_name"]
+          if release["draft"] or release["prerelease"] or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Unexpected stable release tag")
+          filename = f"VirtualIntelMac.{version}.zip"
+          assets = [asset for asset in release["assets"] if asset["name"] == filename and asset["state"] == "uploaded"]
+          if len(assets) != 1:
+              raise SystemExit(f"Expected exactly one uploaded {filename}")
+          digest = assets[0].get("digest") or ""
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit("Missing or invalid release SHA-256")
+
+          path = Path("Casks/virtual-intel-mac.rb")
+          content = path.read_text()
+          versions = re.findall(r'^  version "([0-9]+\.[0-9]+\.[0-9]+)"$', content, re.M)
+          checksums = re.findall(r'^  sha256 "([0-9a-f]{64})"$', content, re.M)
+          if len(versions) != 1 or len(checksums) != 1:
+              raise SystemExit("Unexpected cask version or checksum stanza")
+          current = versions[0]
+          checksum = digest.removeprefix("sha256:")
+          if tuple(map(int, version.split("."))) < tuple(map(int, current.split("."))):
+              raise SystemExit("Refusing to downgrade the cask")
+          if version == current and checksum != checksums[0]:
+              raise SystemExit("Release asset changed without a version bump; manual review required")
+          if version != current:
+              content = content.replace(f'  version "{current}"', f'  version "{version}"', 1)
+              content = content.replace(f'  sha256 "{checksums[0]}"', f'  sha256 "{checksum}"', 1)
+              path.write_text(content)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
+              print(f"changed={'true' if version != current else 'false'}", file=output)
+          PY
+      - name: Commit updated cask locally
+        if: steps.update.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.update.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Casks/virtual-intel-mac.rb
+          git commit -m "Update Homebrew cask to $VERSION"
+      - name: Validate updated cask before publishing
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          ruby -c Casks/virtual-intel-mac.rb
+          brew tap nfzerox/virtual-intel-mac "$GITHUB_WORKSPACE"
+          if brew command trust >/dev/null 2>&1; then
+            brew trust --cask "$CASK_TOKEN"
+          fi
+          brew info --cask "$CASK_TOKEN"
+          brew fetch --cask "$CASK_TOKEN"
+          python3 - "$(brew --cache --cask "$CASK_TOKEN")" <<'PY'
+          import sys
+          import zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              assert "Virtual Intel Mac/Virtual Intel Mac.app/Contents/Info.plist" in archive.namelist()
+          PY
+      - name: Publish cask update
+        if: steps.update.outputs.changed == 'true'
+        run: git push origin HEAD:main
