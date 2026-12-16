@@ -12,7 +12,7 @@ cask "virtual-intel-mac" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :sequoia"
+  depends_on macos: :sequoia
 
   app "Virtual Intel Mac/Virtual Intel Mac.app"
 end
