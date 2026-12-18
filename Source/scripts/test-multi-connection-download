@@ -107,5 +107,62 @@ cp "$mirror/Payload.pkg" "$scratch/expected-changed"
 VIM_TEST_EXPECT_RESTART=1 run "$scratch/changed" "$source_url" "$scratch/expected-changed" complete
 cp "$scratch/expected" "$mirror/Payload.pkg"
 
+# Internet Archive server selection. The source redirects to a slow "cache";
+# the item's metadata names two servers holding the same file.
+archive_url="https://archive.org/download/vim-test-item/Payload.dmg"
+mkdir -p "$scratch/mirror/download/vim-test-item" "$scratch/mirror/9/items/vim-test-item" "$scratch/meta/metadata" "$scratch/nometa"
+ln "$scratch/expected" "$scratch/mirror/download/vim-test-item/Payload.dmg"
+ln "$scratch/expected" "$scratch/mirror/9/items/vim-test-item/Payload.dmg"
+python3 -I -c 'import os,sys; sys.stdout.buffer.write(os.urandom(20*1024*1024))' > "$scratch/different.dmg"
+# start_archive NAME RATE [options]: a server for the shared mirror; sets $archive_port
+start_archive() { local name=$1 rate=$2; shift 2; start_server $name --bytes-per-second $rate "$@"; archive_port=$port; }
+# write_metadata D1_PORT D2_PORT
+write_metadata() {
+    print -r -- "{\"dir\":\"/9/items/vim-test-item\",\"d1\":\"127.0.0.1:$1\",\"d2\":\"127.0.0.1:$2\",\"workable_servers\":[\"127.0.0.1:$2\",\"127.0.0.1:$1\"]}" > "$scratch/meta/metadata/vim-test-item"
+}
+# ranges_from LOG: bounded range requests a server served, not counting the
+# 64 MB timing probe
+ranges_from() { awk '$2=="open"&&$4~/^bytes=[0-9]+-[0-9]+$/{split(substr($4,7),r,"-"); if(r[2]-r[1]+1!=67108864)n++} END{print n+0}' "$1"; }
+
+start_server meta --root "$scratch/meta"; meta_port=$port
+start_server nometa --root "$scratch/nometa"; nometa_port=$port
+
+step "9. Internet Archive: the fastest of the redirect and the item's two servers"
+start_archive cache 1048576; cache_port=$archive_port; cache_log=$log
+start_archive medium 2097152; medium_port=$archive_port; medium_log=$log
+start_archive fast 6291456; fast_port=$archive_port; fast_log=$log
+write_metadata $fast_port $medium_port
+port=$cache_port
+VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$meta_port" run "$scratch/archive" "$archive_url" "$scratch/expected" complete
+print "  ranges served — fast: $(ranges_from $fast_log), medium: $(ranges_from $medium_log), redirect: $(ranges_from $cache_log)"
+(( $(ranges_from $fast_log) >= 6 && $(ranges_from $medium_log) == 0 && $(ranges_from $cache_log) == 0 )) || fail "the download did not use only the fastest server"
+
+step "10. A server with a different file is never chosen, however fast"
+start_archive cache2 1048576; cache_port=$archive_port; cache_log=$log
+start_archive medium2 2097152; medium_port=$archive_port; medium_log=$log
+start_archive wrong 8388608 --map /9/items/vim-test-item/Payload.dmg "$scratch/different.dmg"; wrong_port=$archive_port; wrong_log=$log
+write_metadata $wrong_port $medium_port
+port=$cache_port
+VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$meta_port" run "$scratch/archive-wrong" "$archive_url" "$scratch/expected" complete
+print "  ranges served — different file: $(ranges_from $wrong_log), medium: $(ranges_from $medium_log), redirect: $(ranges_from $cache_log)"
+(( $(ranges_from $wrong_log) == 0 && $(ranges_from $medium_log) >= 6 )) || fail "a server with a different file was used"
+
+step "11. No item metadata: the redirect is used as before"
+start_archive cache3 4194304; cache_port=$archive_port; cache_log=$log
+port=$cache_port
+VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$nometa_port" run "$scratch/archive-nometa" "$archive_url" "$scratch/expected" complete
+(( $(ranges_from $cache_log) >= 6 )) || fail "the redirect was not used without metadata"
+print "  ranges served by the redirect: $(ranges_from $cache_log)"
+
+step "12. Resume a split download on a faster server, keeping the saved ranges"
+start_archive cache4 1048576; cache_port=$archive_port; cache_log=$log
+start_archive fast4 6291456; fast_port=$archive_port; fast_log=$log
+write_metadata $fast_port $fast_port
+port=$cache_port
+VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$nometa_port" run "$scratch/archive-resume" "$archive_url" "$scratch/expected" pause:12000000
+VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$meta_port" VIM_TEST_EXPECT_NO_RESTART=1 run "$scratch/archive-resume" "$archive_url" "$scratch/expected" complete
+print "  ranges served after resuming — fast: $(ranges_from $fast_log)"
+(( $(ranges_from $fast_log) >= 1 )) || fail "the resumed download did not move to the faster server"
+
 stop_servers
 print "\nPASS: all multi-connection download tests. Evidence retained in $scratch"

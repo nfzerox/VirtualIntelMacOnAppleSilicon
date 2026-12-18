@@ -11,6 +11,8 @@ int main(int argc,char **argv) { @autoreleasepool {
     if(argc<6||argc>7)return 64;
     NSMutableDictionary *arguments=[@{@"VIMDebugMode":@YES,@"VIMDownloadServer":@(argv[1])} mutableCopy];
     if(argc==7)arguments[@"VIMDownloadConnections"]=@(atoi(argv[6]));
+    // A loopback server for Internet Archive item metadata, for server selection.
+    if(getenv("VIM_TEST_ARCHIVE_METADATA"))arguments[@"VIMArchiveMetadataServer"]=@(getenv("VIM_TEST_ARCHIVE_METADATA"));
     [NSUserDefaults.standardUserDefaults setVolatileDomain:arguments forName:NSArgumentDomain];
     NSURL *directory=[NSURL fileURLWithPath:@(argv[2])];
     NSURL *source=[NSURL URLWithString:@(argv[3])];

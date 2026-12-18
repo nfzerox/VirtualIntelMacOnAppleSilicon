@@ -25,4 +25,18 @@ FOUNDATION_EXPORT NSString *const VIMInstallerRetryAfterKey;
 /// signature/version validation. Reads in bounded chunks, not a whole-file NSData.
 + (BOOL)verifyFile:(NSURL *)file source:(NSURL *)URL error:(NSError **)error;
 @end
+@interface VIMInstallerSource (ArchiveServers)
+/// For an Internet Archive download, the fastest server for the same file:
+/// the transport URL or one of the item's own servers, listed in its public
+/// metadata. Each candidate is timed with a short ranged request at once, and
+/// only a candidate serving the same file (ETag and length, from the arguments
+/// or else from the transport's response) can be chosen. Completes on an
+/// arbitrary queue, with the transport URL whenever nothing verifiably better
+/// is found. Speeds maps each candidate host to bytes per second.
++ (BOOL)isArchiveDownload:(NSURL *)URL;
++ (void)fastestArchiveURLForSource:(NSURL *)source transport:(NSURL *)transport
+                               etag:(nullable NSString *)etag length:(int64_t)length
+                          cancelled:(nullable BOOL (^)(void))cancelled
+                         completion:(void (^)(NSURL *URL,NSDictionary<NSString *,NSNumber *> *speeds))completion;
+@end
 NS_ASSUME_NONNULL_END

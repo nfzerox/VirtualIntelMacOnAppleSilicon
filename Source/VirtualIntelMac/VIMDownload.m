@@ -57,6 +57,8 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
 @property(nonatomic) NSMutableArray<VIMDownloadRange *> *ranges;
 @property(nonatomic) NSDictionary *authorizationHeaders;
 @property(nonatomic) NSURL *requestURL;
+/// The Internet Archive server chosen for this start; cleared on a retry.
+@property(nonatomic) NSURL *archiveURL;
 @property(nonatomic) NSOperationQueue *queue;
 @property(nonatomic) int file;
 @property(nonatomic) int lockFile;
@@ -140,7 +142,7 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     [self.queue addOperationWithBlock:^{
         self.finished=NO;self.pausing=NO;self.failure=nil;self.accepted=NO;
         self.consecutiveRetries=0;self.totalRetries=0;self.refreshedAuthorization=NO;
-        self.multipleConnectionsDisabled=NO;self.restarts=0;self.learnedLimit=0;
+        self.multipleConnectionsDisabled=NO;self.restarts=0;self.learnedLimit=0;self.archiveURL=nil;
         [self beginTransfer];
     }];
 }
@@ -265,9 +267,31 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
             if(self.finished||generation!=self.generation)return;
             if(self.pauseRequested){self.pausing=YES;[self finish:nil error:nil];return;}
             if(!headers){[self completeTransferWithError:failure];return;}
-            [self startRequestsAtURL:actual headers:headers];
+            // Development mirrors keep to the mirror unless a test serves metadata.
+            BOOL archive=[VIMInstallerSource isArchiveDownload:self.sourceURL]&&!self.authorizedRecovery&&
+                (!mirror||[NSUserDefaults.standardUserDefaults stringForKey:@"VIMArchiveMetadataServer"].length);
+            if(!archive||self.archiveURL){[self startRequestsAtURL:self.archiveURL?:actual headers:headers];return;}
+            [self startRequestsAtFastestArchiveServer:actual headers:headers generation:generation];
         }];
     });
+}
+/// The Internet Archive often redirects to a distant cache. Use whichever of
+/// it and the item's own servers is fastest now for the same file.
+- (void)startRequestsAtFastestArchiveServer:(NSURL *)transport headers:(NSDictionary *)headers generation:(NSUInteger)generation {
+    NSString *etag=self.metadata[@"ETag"];int64_t length=[self.metadata[@"Length"] longLongValue];
+    __weak typeof(self) weakSelf=self;
+    [VIMInstallerSource fastestArchiveURLForSource:self.sourceURL transport:transport
+        etag:[etag isKindOfClass:NSString.class]&&![etag hasPrefix:@"W/"]?etag:nil length:length>0?length:-1
+        cancelled:^BOOL{ typeof(self) current=weakSelf;return !current||current.pauseRequested||current.generation!=generation; }
+        completion:^(NSURL *URL,NSDictionary *speeds){
+            typeof(self) current=weakSelf;
+            [current.queue addOperationWithBlock:^{
+                if(current.finished||generation!=current.generation)return;
+                if(current.pauseRequested){current.pausing=YES;[current finish:nil error:nil];return;}
+                current.archiveURL=URL;
+                [current startRequestsAtURL:URL headers:headers];
+            }];
+        }];
 }
 /// Whether this transfer may open more than one connection at all.
 - (BOOL)allowsMultipleConnections {
@@ -599,6 +623,7 @@ static const CFAbsoluteTime VIMDownloadCheckpointInterval=3;
     }
     if(refresh)self.refreshedAuthorization=YES;
     self.consecutiveRetries++;self.totalRetries++;
+    self.archiveURL=nil; // The chosen server may be the one failing: choose again.
     self.authorizationHeaders=nil;
     self.failure=nil;self.accepted=NO;
     NSUInteger generation=++self.generation;
