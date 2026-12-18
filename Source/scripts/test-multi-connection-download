@@ -1,0 +1,111 @@
+#!/bin/zsh
+# End-to-end tests for multi-connection installer downloads against the
+# loopback mock server. No external network access is performed.
+set -euo pipefail
+root=${0:A:h:h}
+scratch=$(mktemp -d /tmp/vim-multi-download-test.XXXXXX)
+mirror="$scratch/mirror/content/downloads/vim-test"
+mkdir -p "$mirror"
+# Patterned bytes: a piece written at the wrong offset cannot pass for zeros.
+python3 -I -c 'import os,sys; sys.stdout.buffer.write(os.urandom(48*1024*1024+12345))' > "$mirror/Payload.pkg"
+cp "$mirror/Payload.pkg" "$scratch/expected"
+source_url="https://swcdn.apple.com/content/downloads/vim-test/Payload.pkg"
+xcrun clang -fobjc-arc -fmodules -Wall -mmacosx-version-min=11.0 \
+    -I "$root/VirtualIntelMac" -framework AppKit -framework Security \
+    "$root/probes/installer-multi-connection-tests.m" "$root/VirtualIntelMac/VIMDownload.m" \
+    "$root/VirtualIntelMac/VIMInstallerCatalog.m" "$root/VirtualIntelMac/VIMInstallerSource.m" \
+    -o "$scratch/tests"
+
+servers=()
+# zsh's errexit skips EXIT traps when a function fails, so every failure
+# goes through fail(), which stops the mock servers before exiting.
+stop_servers() { (( ${#servers} )) && kill ${servers[@]} 2>/dev/null; servers=(); return 0; }
+fail() { print -u2 "FAIL: $1"; stop_servers; exit 1; }
+trap 'stop_servers; exit 130' INT TERM
+# start_server NAME [mock server options...]: sets $port and $log
+start_server() {
+    local name=$1; shift
+    log="$scratch/$name.requests"; : > "$log"
+    python3 "$root/scripts/installer-mock-server.py" --root "$scratch/mirror" --port 0 \
+        --log-requests "$log" --ready-file "$scratch/$name.port" "$@" > "$scratch/$name.server.log" 2>&1 &
+    servers+=($!)
+    for attempt in {1..50}; do [[ -s "$scratch/$name.port" ]] && break; sleep 0.1; done
+    [[ -s "$scratch/$name.port" ]] || fail "mirror did not start: $scratch/$name.server.log"
+    port=$(cat "$scratch/$name.port")
+}
+max_open() { awk '$2=="open"{if($3>m)m=$3} END{print m+0}' "$1"; }
+count() { grep -c "$2" "$1" || true; }
+run() { "$scratch/tests" "http://127.0.0.1:$port" "$@" || fail "test program failed: ${@[-1]}"; }
+step() { print "\n== $1"; }
+
+# Each connection is limited to 4 MB/s, as a distant server limits one stream.
+rate=4194304
+
+step "1. One connection (VIMDownloadConnections=1) keeps the original transfer"
+start_server single --bytes-per-second $rate
+run "$scratch/single" "$source_url" "$scratch/expected" complete 1
+[[ $(max_open "$log") == 1 ]] || fail "more than one connection"
+print "  connections at once: $(max_open "$log"), requests: $(count "$log" ' open ')"
+
+step "2. Eight connections: faster, and the same bytes"
+start_server multi --bytes-per-second $rate
+run "$scratch/multi" "$source_url" "$scratch/expected" complete
+peak=$(max_open "$log")
+print "  connections at once: $peak, requests: $(count "$log" ' open ')"
+(( peak >= 6 )) || fail "expected about 8 connections, saw $peak"
+
+step "3. Pause a split transfer, then resume it in a new instance"
+start_server pause --bytes-per-second $rate
+run "$scratch/pause" "$source_url" "$scratch/expected" pause:20000000
+run "$scratch/pause" "$source_url" "$scratch/expected" complete
+
+step "4. Resume a download started by an earlier release (contiguous file, format 1)"
+start_server legacy --bytes-per-second $rate
+mkdir -p "$scratch/legacy"
+head -c 9000000 "$scratch/expected" > "$scratch/legacy/Payload.partial"
+etag=$(curl -sI "http://127.0.0.1:$port/content/downloads/vim-test/Payload.pkg" | awk -F': ' 'tolower($1)=="etag"{gsub("\r","",$2);print $2}')
+plutil -create xml1 "$scratch/legacy/Download.plist"
+plutil -insert FormatVersion -integer 1 "$scratch/legacy/Download.plist"
+plutil -insert SourceURL -string "$source_url" "$scratch/legacy/Download.plist"
+plutil -insert ETag -string "$etag" "$scratch/legacy/Download.plist"
+plutil -insert Length -integer $(stat -f %z "$scratch/expected") "$scratch/legacy/Download.plist"
+: > "$log"
+run "$scratch/legacy" "$source_url" "$scratch/expected" complete
+grep -q "open 1 bytes=9000000-" "$log" || fail "did not resume from the saved bytes"
+print "  first request: $(awk '$2=="open"{print $4; exit}' "$log"), connections at once: $(max_open "$log")"
+
+step "5. Force quit mid-transfer: the journal never claims unsaved bytes"
+# Slower here, so that the transfer saves its journal at least once first.
+start_server crash --bytes-per-second 1048576
+run "$scratch/crash" "$source_url" "$scratch/expected" crash:36000000
+[[ $(plutil -extract FormatVersion raw "$scratch/crash/Download.plist") == 2 ]] || fail "no split journal was saved before the crash"
+VIM_TEST_EXPECT_NO_RESTART=1 run "$scratch/crash" "$source_url" "$scratch/expected" complete
+
+step "6. A server that allows only 3 connections per client"
+start_server limited --bytes-per-second $rate --max-connections 3
+run "$scratch/limited" "$source_url" "$scratch/expected" complete
+print "  refused: $(count "$log" ' refuse '), served at once: $(max_open "$log")"
+
+step "7. A server that ignores ranges with an end falls back to one connection"
+start_server ignoring --bytes-per-second $rate
+run "$scratch/ignoring" "$source_url" "$scratch/expected" pause:12000000
+kill ${servers[-1]}; servers[-1]=()
+start_server ignoring2 --bytes-per-second $rate --ignore-bounded-ranges
+VIM_TEST_EXPECT_RESTART=1 run "$scratch/ignoring" "$source_url" "$scratch/expected" complete
+# After the first whole-file request, nothing else may be asked for.
+after=$(awk '$2=="open"&&$4=="none"{seen=1;next} seen&&$2=="open"{n++} END{print n+0}' "$log")
+[[ $after == 0 ]] || fail "$after more requests after falling back to one connection"
+print "  fell back to one whole-file request"
+
+
+step "8. The file changes on the server while paused"
+start_server changed --bytes-per-second $rate
+run "$scratch/changed" "$source_url" "$scratch/expected" pause:15000000
+python3 -I -c 'import os,sys; sys.stdout.buffer.write(os.urandom(40*1024*1024+777))' > "$mirror/Payload.pkg.new"
+mv "$mirror/Payload.pkg.new" "$mirror/Payload.pkg"
+cp "$mirror/Payload.pkg" "$scratch/expected-changed"
+VIM_TEST_EXPECT_RESTART=1 run "$scratch/changed" "$source_url" "$scratch/expected-changed" complete
+cp "$scratch/expected" "$mirror/Payload.pkg"
+
+stop_servers
+print "\nPASS: all multi-connection download tests. Evidence retained in $scratch"
