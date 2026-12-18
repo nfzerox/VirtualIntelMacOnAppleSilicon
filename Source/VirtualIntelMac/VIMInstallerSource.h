@@ -30,7 +30,9 @@ FOUNDATION_EXPORT NSString *const VIMInstallerRetryAfterKey;
 /// the transport URL or one of the item's own servers, listed in its public
 /// metadata. Each candidate is timed with a short ranged request at once, and
 /// only a candidate serving the same file (ETag and length, from the arguments
-/// or else from the transport's response) can be chosen. Completes on an
+/// or else from the transport's response) can be chosen. If the transport gives
+/// no usable response and nothing is saved, the item's servers are used when
+/// all that answer agree on ETag and length. Completes on an
 /// arbitrary queue, with the transport URL whenever nothing verifiably better
 /// is found. Speeds maps each candidate host to bytes per second.
 + (BOOL)isArchiveDownload:(NSURL *)URL;

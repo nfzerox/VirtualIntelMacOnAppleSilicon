@@ -164,5 +164,21 @@ VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$meta_port" VIM_TEST_EXPECT_NO_RESTA
 print "  ranges served after resuming — fast: $(ranges_from $fast_log)"
 (( $(ranges_from $fast_log) >= 1 )) || fail "the resumed download did not move to the faster server"
 
+step "13. The redirect's server is gone: the item's own servers, which agree, are used"
+start_archive item1 4194304; item1_port=$archive_port; item1_log=$log
+start_archive item2 4194304; item2_port=$archive_port; item2_log=$log
+write_metadata $item1_port $item2_port
+port=1  # Nothing listens here: the redirect's server is unreachable.
+VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$meta_port" run "$scratch/archive-gone" "$archive_url" "$scratch/expected" complete
+print "  ranges served by the item's servers: $(( $(ranges_from $item1_log) + $(ranges_from $item2_log) ))"
+
+step "14. The redirect's server is gone and the item's servers disagree: nothing is trusted"
+start_archive item3 4194304; item3_port=$archive_port
+start_archive item4 4194304 --map /9/items/vim-test-item/Payload.dmg "$scratch/different.dmg"; item4_port=$archive_port; item4_log=$log
+write_metadata $item3_port $item4_port
+port=1
+VIM_TEST_ARCHIVE_METADATA="http://127.0.0.1:$meta_port" VIM_TEST_EXPECT_FAILURE=1 run "$scratch/archive-disagree" "$archive_url" "$scratch/expected" complete
+[[ ! -s "$scratch/archive-disagree/Payload.partial" ]] || fail "bytes were saved from servers that disagree"
+
 stop_servers
 print "\nPASS: all multi-connection download tests. Evidence retained in $scratch"

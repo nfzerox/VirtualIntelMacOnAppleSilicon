@@ -51,6 +51,10 @@ int main(int argc,char **argv) { @autoreleasepool {
     while(!finished && deadline.timeIntervalSinceNow>0)[NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
     double seconds=CFAbsoluteTimeGetCurrent()-started;
     if(!finished)return Fail(@"timed out");
+    if(getenv("VIM_TEST_EXPECT_FAILURE")) {
+        if(!failure)return Fail(@"expected the download to fail");
+        printf("FAILED AS EXPECTED: %s\n",failure.localizedDescription.UTF8String);return 0;
+    }
     if(failure)return Fail([NSString stringWithFormat:@"download failed: %@",failure]);
     // A restart from zero is the intended outcome when the file changed or
     // ranges stopped working; the caller says when that is expected.

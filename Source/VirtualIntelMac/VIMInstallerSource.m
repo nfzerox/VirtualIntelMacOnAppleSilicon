@@ -343,9 +343,21 @@ static BOOL ArchiveItem(NSURL *URL,NSString **item,NSString **file) {
         });
         dispatch_group_wait(group,DISPATCH_TIME_FOREVER);
         // The file is known from the saved download, or else from the transport.
+        // When the transport gives nothing usable, as when its cache server is
+        // gone, the item's own servers may stand in, but only if every one
+        // that answers reports the same file: they then are that item's file.
         VIMArchiveProbe *original=probes.firstObject;
         NSString *expectedTag=[etag hasPrefix:@"\""]?etag:(original.status==206?original.etag:nil);
         int64_t expectedLength=length>0?length:(original.status==206?original.total:-1);
+        if(!expectedTag.length&&original.status!=206&&!(length>0)) {
+            NSString *agreedTag=nil;int64_t agreedLength=-1;BOOL agree=YES;
+            for(VIMArchiveProbe *probe in [probes subarrayWithRange:NSMakeRange(1,probes.count-1)]) {
+                if(probe.status!=206||![probe.etag hasPrefix:@"\""]||probe.total<=0)continue;
+                if(!agreedTag){agreedTag=probe.etag;agreedLength=probe.total;}
+                else if(![probe.etag isEqual:agreedTag]||probe.total!=agreedLength)agree=NO;
+            }
+            if(agree&&agreedTag){expectedTag=agreedTag;expectedLength=agreedLength;}
+        }
         NSMutableDictionary *speeds=[NSMutableDictionary dictionary];
         VIMArchiveProbe *best=nil;
         for(VIMArchiveProbe *probe in probes) {
