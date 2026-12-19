@@ -7,6 +7,10 @@ typedef NS_ENUM(NSUInteger,VIMDownloadState) {
 };
 /// One persistent, app-owned transfer directory per Apple URL. Payload validity
 /// here means complete HTTP transfer; installer signature validation is separate.
+/// When the server serves byte ranges of a known, validated file, the payload is
+/// fetched over several connections at once (VIMDownloadConnections, default 8;
+/// 1 keeps a single connection), and the ranges still missing are journaled so
+/// a pause, quit or crash resumes them.
 @interface VIMDownload : NSObject
 @property(nonatomic, readonly) NSURL *directory;
 @property(nonatomic, readonly) NSURL *sourceURL;
