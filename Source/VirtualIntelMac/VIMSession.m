@@ -36,6 +36,7 @@
 #import "VIMAlerts.h"
 #import "VIMDiscImage.h"
 #import "VIMHostAudio.h"
+#import "VIMRefreshPreview.h"
 #import <CommonCrypto/CommonDigest.h>
 #import "VIMCameraCapture.h"
 #import "VIMNetworkDefaults.h"
@@ -372,6 +373,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMCameraCapture *cameraCapture;
 @property BOOL cameraDriverLoaded;
 @property NSString *cameraSocketPath;
+@property NSInteger bootRefreshRate;
 @property NSUInteger cameraFunctions;
 @property BOOL audioChoicesPending;
 @property NSArray<NSString *> *guestIPAddresses;
@@ -1161,6 +1163,14 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"Runtime/GuestTools/guest-status"];
     self.guestStatusTool=[NSData dataWithContentsOfFile:statusTool];
     NSDictionary *config=self.machine.configuration;
+    NSInteger hostMaxFPS=VIMHostRefreshRate(self.window.screen);
+    self.bootRefreshRate=VIMDisplayRefreshRate(config,hostMaxFPS);
+    NSArray<NSNumber *> *refreshRates=VIMDisplayRefreshRates(config,hostMaxFPS);
+    NSInteger refreshHz=refreshRates.firstObject.integerValue;
+    for(VIMDisplayConnection *connection in @[self.displayConnection,self.secondaryDisplayConnection?:self.displayConnection]) {
+        connection.preferredRefreshRate=refreshHz;connection.adaptiveRefresh=!self.bootRefreshRate;
+    }
+    self.displayView.guestRefreshRate=self.secondaryDisplayView.guestRefreshRate=refreshHz;
     self.shutdownRequested=NO;self.closeAfterShutdown=NO;
     BOOL classicInstaller=self.machine.preMetalGuest&&[config[@"InstallerMedia"] length]>0&&[config[@"InstallState"] isEqual:@"installing"];
     self.displayMode=(installerDisplay&&!openGLDirectDisplay)||classicInstaller?@"scaled":VIMDisplayMode(config);
@@ -1398,12 +1408,12 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         // The existing QEMU property supplies the initial native display mode;
         // no fixed 1920-wide default or wait for the desktop/guest tool.
         NSDictionary *graphics=@{@"driver":@"apple-gfx-pci",@"display-modes":@[
-            [NSString stringWithFormat:@"%lux%lu@60",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height]]};
+            [NSString stringWithFormat:@"%lux%lu@%ld",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,(long)refreshHz]]};
         NSData *json=[NSJSONSerialization dataWithJSONObject:graphics options:0 error:NULL];
         baseArguments[[baseArguments indexOfObject:@"apple-gfx-pci"]]=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
         if(self.secondaryDisplayConnection) {
             NSDictionary *graphics2=@{@"driver":@"apple-gfx-pci",@"romfile":@"",@"display-modes":@[
-                [NSString stringWithFormat:@"%lux%lu@60",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height]]};
+                [NSString stringWithFormat:@"%lux%lu@%ld",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,(long)refreshHz]]};
             NSData *json2=[NSJSONSerialization dataWithJSONObject:graphics2 options:0 error:NULL];
             [baseArguments addObjectsFromArray:@[@"-device",[[NSString alloc] initWithData:json2 encoding:NSUTF8StringEncoding]]];
         }
@@ -1626,6 +1636,8 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
             if(openGLDirectDisplay) {
                 [arguments addObjectsFromArray:@[@"-global",@"vmware-svga.passthrough-opengl-bridge=on",
                     @"-global",@"vmware-svga.vgamem_mb=512",
+                    @"-global",[NSString stringWithFormat:@"vmware-svga.refresh-mhz=%ld",(long)refreshHz*1000],
+                    @"-global",self.bootRefreshRate?@"vmware-svga.adaptive-vblank=off":@"vmware-svga.adaptive-vblank=on",
                     // This research layout's SVGA/EHCI use native GSI21.
                     // Remove only their duplicate PIC fanout after _PIC(1),
                     // preserving SATA's real legacy route and boot PIC mode.
@@ -1757,10 +1769,7 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
     [environment removeObjectForKey:@"DYLD_INSERT_LIBRARIES"];
     [environment removeObjectForKey:@"VIM_INSTALLER_DISPLAY_SOCKET"];
     [environment removeObjectForKey:@"VIM_DISPLAY_REFRESH_MS"];
-    NSInteger hostMaxFPS=60;
-    if(@available(macOS 12.0,*))
-        hostMaxFPS=self.window.screen.maximumFramesPerSecond?:NSScreen.mainScreen.maximumFramesPerSecond;
-    NSInteger refreshHz=(hostMaxFPS>=60&&hostMaxFPS<=120)?hostMaxFPS:(hostMaxFPS>120?120:60);
+    environment[@"VIM_DISPLAY_REFRESH_RATES"]=[refreshRates componentsJoinedByString:@","];
     [environment addEntriesFromDictionary:@{@"PVG_OOP_DONOR":donor,
         @"PVG_APP_DISPLAY_SOCKET":self.displayConnection.socketPath,@"PVG_TCG_TSO":@"0",
         @"PVG_OOP_REFRESH_RATE":[NSString stringWithFormat:@"%ld",(long)refreshHz],
@@ -1787,7 +1796,7 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
             // caps the accelerated research scanout at ~33 Hz before any
             // rendering/ACK cost. This does not change supported guest paths.
             NSInteger interval=[NSUserDefaults.standardUserDefaults integerForKey:@"VIMLegacyDisplayRefreshMS"];
-            environment[@"VIM_DISPLAY_REFRESH_MS"]=[NSString stringWithFormat:@"%ld",(long)(interval>=5&&interval<=1000?interval:16)];
+            environment[@"VIM_DISPLAY_REFRESH_MS"]=[NSString stringWithFormat:@"%ld",(long)(interval>=2&&interval<=1000?interval:MAX(2,1000/refreshHz))];
         }
     }
     // These caches/fast paths are guarded by architectural MMU conditions,
@@ -2280,7 +2289,8 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
             [items addObject:@{@"Title":item.title,@"Selected":@(item.state==NSControlStateValueOn),@"Enabled":@(item.enabled)}];
         finish(@{@"Mode":self.displayMode?:@"",@"Pending":@(self.displayModePending),@"FullScreen":@((self.window.styleMask&NSWindowStyleMaskFullScreen)!=0),@"Frame":self.displayView.frameDiagnostics?:@{},
             @"PowerObserver":@{@"Connected":@(self.powerBridge.connected),@"Transport":self.powerBridge.diagnosticState?:@{}},
-            @"LastVerifiedSelection":self.observedDisplayMode?:@{},@"MenuItems":items});return;
+            @"LastVerifiedSelection":self.observedDisplayMode?:@{},@"MenuItems":items,
+            @"Refresh":self.displayConnection.refreshDiagnostics?:@{}});return;
     }
     if([command[@"Action"] isEqual:@"display-mode"]) {
         if(!self.task.running){finish(@{@"Error":@"Start the virtual Mac before qualifying its display."});return;}
@@ -4412,6 +4422,20 @@ static NSString *VIMDyldCacheStaleCheck(NSString *caches) {
         }];
     });
 }
++ (void)offerDisplayRefreshRestartForMachine:(VIMMachine *)machine window:(NSWindow *)window {
+    VIMSession *session=sessions[SessionKey(machine)];
+    if(!session.task.running||VIMDisplayRefreshRate(machine.editableConfiguration,VIMHostRefreshRate(session.window.screen))==session.bootRefreshRate)return;
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=VIMLocalized(@"session.restart-to-change-the-refresh-rate", @"Restart to change the refresh rate?");
+    alert.informativeText=VIMLocalized(@"session.the-refresh-rate-is-set-when-the-virtual-mac-starts", @"The virtual Mac picks up its display refresh rate when it starts. Save your work before restarting.");
+    [alert addButtonWithTitle:VIMLocalized(@"session.restart-now", @"Restart Now")];[alert addButtonWithTitle:VIMLocalized(@"ui.later", @"Later")];
+    VIMPresentAlert(alert,window?:session.window,^(NSModalResponse response){
+        if(response!=NSAlertFirstButtonReturn||!session.task.running||session.shutdownRequested)return;
+        [session.guestAgent requestRestartWithCompletion:^(NSError *error){
+            if(error&&session.task.running)VIMPresentError(error,window?:session.window);
+        }];
+    });
+}
 + (void)cameraAccessChanged {
     for(VIMSession *session in sessions.allValues)[session applyCameraPreferences];
 }
@@ -5281,6 +5305,24 @@ static NSString *VIMGuestAccelerationDigest(NSDictionary<NSString *,NSURL *> *fi
             "launchctl bootout system/com.mac.virtualintelmac.video-relay 2>/dev/null || launchctl unload /Library/LaunchDaemons/com.mac.virtualintelmac.video-relay.plist 2>/dev/null || true\n"
             "launchctl bootstrap system /Library/LaunchDaemons/com.mac.virtualintelmac.video-relay.plist 2>/dev/null || launchctl load -w /Library/LaunchDaemons/com.mac.virtualintelmac.video-relay.plist 2>/dev/null || true\n"
             "killall -9 VTDecoderXPCService VTEncoderXPCService WallpaperVideoExtension 2>/dev/null || true\n"];
+    }
+    if(!isPreMetal){
+        [installScript appendString:
+            @"mkdir -p /Library/LaunchDaemons\n"
+            "cat > /Library/LaunchDaemons/com.mac.virtualintelmac.frame-timers.plist <<'EOF'\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "<key>Label</key><string>com.mac.virtualintelmac.frame-timers</string>\n"
+            "<key>ProgramArguments</key><array><string>/usr/sbin/sysctl</string>"
+            "<string>kern.timer_coalesce_kt_scale=30</string><string>kern.timer_coalesce_fp_scale=30</string>"
+            "<string>kern.timer_coalesce_ts_scale=30</string><string>kern.timer_coalesce_tier0_scale=30</string></array>\n"
+            "<key>RunAtLoad</key><true/>\n"
+            "</dict></plist>\n"
+            "EOF\n"
+            "chmod 644 /Library/LaunchDaemons/com.mac.virtualintelmac.frame-timers.plist\n"
+            "launchctl bootout system/com.mac.virtualintelmac.frame-timers 2>/dev/null || true\n"
+            "launchctl bootstrap system /Library/LaunchDaemons/com.mac.virtualintelmac.frame-timers.plist 2>/dev/null || true\n"];
     }
     if(files[@"vim-gpu-overlay.sh"]){
         [installScript appendString:

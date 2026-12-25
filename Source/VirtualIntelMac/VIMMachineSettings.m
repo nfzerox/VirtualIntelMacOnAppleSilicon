@@ -3,6 +3,7 @@
 #import "VIMOSNaming.h"
 #import "VIMMachineSettings.h"
 #import "VIMSettingsIcon.h"
+#import "VIMRefreshPreview.h"
 #import "VIMMachine.h"
 #import "VIMCPUBackend.h"
 #import "VIMGuestProductImage.h"
@@ -191,6 +192,13 @@ static void VIMSetOpticalImageTitle(NSPopUpButton *popup,NSImage *image,NSString
 @property NSString *guestUsername;
 @property NSSlider *memorySlider;
 @property NSTextField *memoryValue;
+@property NSSwitch *refreshVariable;
+@property NSSlider *refreshSlider;
+@property NSArray *refreshRates;
+@property NSTextField *refreshLabel;
+@property NSTextField *refreshValue;
+@property NSTextField *refreshAdvice;
+@property VIMRefreshPreview *refreshPreview;
 @property NSTextView *descriptionEditor;
 @property uint64_t diskBytes;
 @property uint64_t otherBytes;
@@ -298,6 +306,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         window.autorecalculatesKeyViewLoop=YES;
         window.collectionBehavior=NSWindowCollectionBehaviorFullScreenNone;
         self.guestUsername=[NSUserDefaults.standardUserDefaults stringForKey:[@"VIMGuestUsername-" stringByAppendingString:machine.URL.path]]?:@"";
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidChangeScreen:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMLibraryChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionStateChanged:) name:@"VIMNetworkChanged" object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(packageRelocated:) name:@"VIMMachineRelocated" object:nil];
@@ -321,7 +330,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 }
 - (void)cameraDriverChanged:(NSNotification *)note {
     if(note.object&&![note.object isEqual:self.machine.configuration[@"Identifier"]])return;
-    if([self.section isEqual:@"Hardware"]&&self.hardwareIndex==5)[self render];
+    if([self.section isEqual:@"Hardware"]&&self.hardwareIndex==6)[self render];
 }
 - (void)packageRelocated:(NSNotification *)note {
     if(![note.userInfo[@"Identifier"] isEqual:self.machine.configuration[@"Identifier"]])return;
@@ -435,6 +444,44 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     [legend.widthAnchor constraintEqualToAnchor:right.widthAnchor].active=YES;
     NSTextField *total=VIMText([NSString stringWithFormat:VIMLocalized(@"settings.total-size", @"Total size\n%@"),bytes(self.diskBytes+self.otherBytes)],NO);total.alignment=NSTextAlignmentRight;[total.widthAnchor constraintEqualToConstant:80].active=YES;
     NSStackView *row=[NSStackView stackViewWithViews:@[total,right]];row.alignment=NSLayoutAttributeTop;row.spacing=8;[right.widthAnchor constraintEqualToAnchor:row.widthAnchor constant:-88].active=YES;return row;
+}
+- (NSView *)refreshRate {
+    id saved=self.machine.editableConfiguration[@"DisplayRefreshRate"]?:@"adaptive";BOOL fixed=![saved isEqual:@"adaptive"];
+    NSArray *rates=self.refreshRates=[(NSArray *)VIMDisplayOfferedRefreshRates(VIMHostRefreshRate(self.window.screen)) arrayByAddingObject:@"unlimited"];
+    NSUInteger index=fixed?MIN([rates indexOfObject:saved],rates.count-1):rates.count-2;
+    NSString *title=VIMLocalized(@"settings.refresh-rate.variable", @"Variable Refresh Rate (VRR)");
+    NSSwitch *variable=self.refreshVariable=[NSSwitch new];variable.state=fixed?NSControlStateValueOff:NSControlStateValueOn;
+    variable.target=self;variable.action=@selector(refreshRateChanged:);variable.accessibilityLabel=title;
+    NSStackView *copy=VIMColumn(@[VIMText(title,YES),VIMText(VIMLocalized(@"settings.refresh-rate.variable-detail", @"Keeps the virtual Mac in step with this Mac’s display."),NO)]);copy.spacing=2;
+    NSStackView *toggle=[NSStackView stackViewWithViews:@[copy,variable]];toggle.distribution=NSStackViewDistributionFill;
+    [copy setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSBox *divider=[NSBox new];divider.boxType=NSBoxSeparator;
+    self.refreshLabel=[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")];
+    NSSlider *slider=self.refreshSlider=[NSSlider sliderWithValue:index minValue:0 maxValue:rates.count-1 target:self action:@selector(refreshRateChanged:)];
+    slider.numberOfTickMarks=rates.count;slider.allowsTickMarkValuesOnly=YES;slider.accessibilityLabel=VIMLocalized(@"category.refresh-rate", @"Refresh Rate");
+    self.refreshValue=[NSTextField labelWithString:@""];self.refreshValue.alignment=NSTextAlignmentRight;
+    self.refreshValue.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold];
+    [self.refreshValue.widthAnchor constraintEqualToConstant:100].active=YES;
+    NSStackView *choice=[NSStackView stackViewWithViews:@[self.refreshLabel,slider,self.refreshValue]];choice.spacing=8;
+    self.refreshPreview=[VIMRefreshPreview new];self.refreshAdvice=VIMText(@"",NO);
+    NSStackView *column=VIMColumn(@[toggle,divider,choice,self.refreshPreview,self.refreshAdvice]);column.spacing=12;
+    for(NSView *view in column.arrangedSubviews)[view.widthAnchor constraintEqualToAnchor:column.widthAnchor].active=YES;
+    [self updateRefreshRate];return column;
+}
+- (void)updateRefreshRate {
+    id choice=self.refreshRates[self.refreshSlider.integerValue];
+    BOOL variable=self.refreshVariable.state==NSControlStateValueOn;NSInteger host=VIMHostRefreshRate(self.window.screen);
+    BOOL unlimited=!variable&&[choice isEqual:@"unlimited"];
+    NSInteger rate=variable?MIN(VIMAdaptiveRefreshRate(host),host):unlimited?VIMUnlimitedRefreshRate(self.machine.editableConfiguration,host):[choice integerValue];
+    self.refreshSlider.enabled=!variable;
+    self.refreshLabel.textColor=self.refreshValue.textColor=variable?NSColor.disabledControlTextColor:NSColor.labelColor;
+    self.refreshValue.stringValue=unlimited?VIMLocalized(@"settings.refresh-rate.unlimited", @"Unlimited"):[NSString stringWithFormat:variable?VIMLocalized(@"settings.refresh-rate.adaptive", @"Up to %ld Hz"):VIMLocalized(@"settings.refresh-rate.fixed", @"%ld Hz"),(long)rate];
+    self.refreshSlider.accessibilityValueDescription=self.refreshPreview.accessibilityLabel=self.refreshValue.stringValue;
+    self.refreshAdvice.stringValue=[NSString stringWithFormat:variable?
+        VIMLocalized(@"settings.refresh-rate.advice-variable", @"To choose a rate yourself, turn off VRR and pick the lowest one that still makes a visible difference. This display shows up to %ld Hz."):unlimited?
+        VIMLocalized(@"settings.refresh-rate.advice-unlimited", @"Unlimited uses the current rate of this Mac’s display, %ld Hz. Pick the lowest rate that still makes a visible difference. Higher rates make this Mac work harder."):
+        VIMLocalized(@"settings.refresh-rate.advice", @"Pick the lowest rate that still makes a visible difference. Higher rates make this Mac work harder. This display shows up to %ld Hz."),(long)(unlimited?rate:host)];
+    self.refreshPreview.rate=rate;
 }
 - (NSView *)hardware {
     NSDictionary *c=self.machine.editableConfiguration;
@@ -552,7 +599,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [sampling columnAtIndex:1].xPlacement=NSGridCellPlacementLeading;
         return VIMColumn(@[sampling]);
     }
-    if(self.hardwareIndex==4) {
+    if(self.hardwareIndex==2)return [self refreshRate];
+    if(self.hardwareIndex==5) {
         NSPopUpButton *output=[self audioPopup:NO],*input=[self audioPopup:YES];
         NSMutableArray *soundRows=[@[
             @[[NSTextField labelWithString:VIMLocalized(@"settings.sound-output", @"Sound Output:")],output],
@@ -564,7 +612,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         return VIMColumn(@[grid,hostAccess,
             VIMText(VIMLocalized(@"settings.changes-take-effect-the-next-time-the-virtual-mac-starts", @"Changes take effect the next time the virtual Mac starts."),NO)]);
     }
-    if(self.hardwareIndex==5) {
+    if(self.hardwareIndex==6) {
         BOOL connected=VIMCameraDeviceAdvertised(c);NSString *modeValue=VIMCameraMode(c);
         BOOL driverLoaded=[VIMSession cameraDriverLoadedForMachine:self.machine];
         NSSwitch *connection=[NSSwitch new];connection.identifier=@"CameraConnected";
@@ -601,7 +649,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             return VIMColumn(@[grid,VIMText(VIMLocalized(@"settings.camera-explanation.off", @"No camera data is sent, but the camera stays connected, so apps in the virtual Mac still see it and you can switch to another mode without restarting. Turn the camera off to remove it entirely."),NO)]);
         return VIMColumn(@[grid]);
     }
-    if(self.hardwareIndex==3) {
+    if(self.hardwareIndex==4) {
         NSPopUpButton *source=[NSPopUpButton new];source.target=self;source.action=@selector(networkChanged:);
         [source addItemsWithTitles:@[VIMLocalized(@"settings.disconnected", @"Disconnected"),VIMLocalized(@"settings.shared-network-recommended", @"Shared Network (Recommended)"),VIMLocalized(@"settings.host-only-network", @"Host-Only Network"),VIMLocalized(@"settings.bridged-network", @"Bridged Network")]];
         NSArray *modes=@[@"shared",@"host",@"bridged"];NSString *mode=VIMNetworkMode(c);
@@ -627,7 +675,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSString *explanation=[mode isEqual:@"host"]?VIMLocalized(@"settings.connects-to-this-mac-and-other-host-only-virtual-macs", @"Connects to this Mac and other host-only virtual Macs, without access to the internet."):([mode isEqual:@"bridged"]?VIMLocalized(@"settings.connects-directly-to-your-local-network-other-devices-can-reach", @"Connects directly to your local network. Other devices can reach services you enable inside the virtual Mac."):VIMLocalized(@"settings.the-virtual-mac-shares-this-mac-s-internet-connection", @"The virtual Mac shares this Mac’s internet connection."));
         return VIMColumn(@[grid,VIMText(explanation,NO)]);
     }
-    if(self.hardwareIndex==2) {
+    if(self.hardwareIndex==3) {
         NSPopUpButton *region=[NSPopUpButton new];[region addItemsWithTitles:@[VIMLocalized(@"vimmachinesettings.automatic-default", @"Automatic (Default)"),@"On",@"Off"]];
         region.identifier=@"MouseRegionAccommodation";region.target=self;region.action=@selector(inputPreferenceChanged:);
         NSUInteger regionIndex=[@[@"automatic",@"on",@"off"] indexOfObject:c[region.identifier]?:@"automatic"];
@@ -642,7 +690,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         grid.columnSpacing=12;grid.rowSpacing=18;[grid columnAtIndex:0].xPlacement=NSGridCellPlacementTrailing;
         return VIMColumn(@[grid]);
     }
-    if(self.hardwareIndex==7) {
+    if(self.hardwareIndex==8) {
         NSArray *images=[VIMSession connectedImagesForMachine:self.machine];NSMutableArray *rows=[NSMutableArray new];
         NSUInteger driveNumber=0;
         for(NSDictionary *image in images) {
@@ -1107,7 +1155,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // Retire its callbacks before replacing the body; each table also owns
     // its immutable row model instead of consulting the new section's list.
     self.sidebar.delegate=nil;self.sidebar.dataSource=nil;self.sidebar=nil;
-    BOOL hasRestore=[self.section isEqual:@"Hardware"]&&[@[@0,@1,@3,@4,@5] containsObject:@(self.hardwareIndex)];
+    BOOL hasRestore=[self.section isEqual:@"Hardware"]&&[@[@0,@1,@2,@4,@5,@6] containsObject:@(self.hardwareIndex)];
     CGFloat height=[self.section isEqual:@"General"]?380:([self.section isEqual:@"Hardware"]?390:490);
     // All panes share one width; long popup titles must not resize the window.
     CGFloat width=660;
@@ -1199,14 +1247,14 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     // intrinsic menu width and shrinks on the next AppKit layout pass.
     [content layoutSubtreeIfNeeded];
 }
-- (NSArray *)categories {return [self.section isEqual:@"Hardware"]?@[@"CPU & Memory",@"Graphics",@"Mouse & Keyboard",@"Network",@"Sound",@"Camera",@"Hard Disk",@"CD/DVD"]:@[@"File Sharing",@"Remote Login",@"Clipboard"];}
+- (NSArray *)categories {return [self.section isEqual:@"Hardware"]?@[@"CPU & Memory",@"Graphics",@"Refresh Rate",@"Mouse & Keyboard",@"Network",@"Sound",@"Camera",@"Hard Disk",@"CD/DVD"]:@[@"File Sharing",@"Remote Login",@"Clipboard"];}
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {return [(VIMConfigurationSidebar *)tableView categories].count;}
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
     NSArray *categories=[(VIMConfigurationSidebar *)tableView categories];
     if(row<0||row>=(NSInteger)categories.count)return nil;
     NSTableCellView *cell=[NSTableCellView new];NSString *title=categories[row];
-    NSString *symbol=@{@"CPU & Memory":@"cpu",@"Graphics":@"display",@"Sound":@"speaker.wave.2",@"Camera":@"camera",@"Network":@"network",@"Hard Disk":@"internaldrive",@"Mouse & Keyboard":@"keyboard",@"File Sharing":@"folder",@"Remote Login":@"terminal",@"CD/DVD":@"opticaldisc",@"Clipboard":@"doc.on.clipboard"}[title];
-    NSColor *color=@{@"CPU & Memory":NSColor.systemBlueColor,@"Graphics":NSColor.systemIndigoColor,
+    NSString *symbol=@{@"CPU & Memory":@"cpu",@"Graphics":@"display",@"Refresh Rate":@"speedometer",@"Sound":@"speaker.wave.2",@"Camera":@"camera",@"Network":@"network",@"Hard Disk":@"internaldrive",@"Mouse & Keyboard":@"keyboard",@"File Sharing":@"folder",@"Remote Login":@"terminal",@"CD/DVD":@"opticaldisc",@"Clipboard":@"doc.on.clipboard"}[title];
+    NSColor *color=@{@"CPU & Memory":NSColor.systemBlueColor,@"Graphics":NSColor.systemIndigoColor,@"Refresh Rate":NSColor.systemGreenColor,
         @"Sound":NSColor.systemPinkColor,@"Camera":NSColor.systemOrangeColor,@"Network":NSColor.systemBlueColor,
         @"Hard Disk":NSColor.systemGrayColor,@"Mouse & Keyboard":NSColor.darkGrayColor,
         @"File Sharing":NSColor.systemBlueColor,@"Remote Login":NSColor.darkGrayColor,@"Clipboard":NSColor.systemOrangeColor,
@@ -1312,6 +1360,18 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
     if([self commitSettings:@{@"DisplayColorSpace":value}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
 }
+- (void)refreshRateChanged:(NSControl *)sender {
+    [self updateRefreshRate];
+    NSEventType event=NSApp.currentEvent.type;
+    if(sender==self.refreshSlider&&(event==NSEventTypeLeftMouseDown||event==NSEventTypeLeftMouseDragged))return;
+    id value=self.refreshVariable.state==NSControlStateValueOn?@"adaptive":self.refreshRates[self.refreshSlider.integerValue];
+    if([self.machine.editableConfiguration[@"DisplayRefreshRate"]?:@"adaptive" isEqual:value])return;
+    if([self commitSettings:@{@"DisplayRefreshRate":value}])
+        [VIMSession offerDisplayRefreshRestartForMachine:self.machine window:self.window];
+}
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    if([self.section isEqual:@"Hardware"]&&self.hardwareIndex==2)[self render];
+}
 - (void)displayAutoResizeChanged:(NSButton *)sender {
     if([self commitSettings:@{@"DisplayAutoResize":@(sender.state==NSControlStateValueOn)}])
         [VIMSession displayScalingPreferencesChangedForMachine:self.machine];
@@ -1324,7 +1384,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [VIMSession tlsFixPreferencesChangedForMachine:self.machine];
 }
 - (void)restoreDefaults:(id)sender {
-    if(self.hardwareIndex==3) {
+    if(self.hardwareIndex==4) {
         NSMutableDictionary *netDefaults=[@{@"MACAddress":@"",@"BridgeInterface":@""} mutableCopy];
         if(VIMGuestSupportsTLSFix(self.machine.guest))netDefaults[@"TLSFixEnabled"]=@YES;
         if(![self commitSettings:netDefaults])return;
@@ -1332,12 +1392,13 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         [VIMSession changeNetworkMode:@"shared" connected:YES machine:self.machine window:self.window completion:^(NSError *error){if(error)VIMPresentError(error,self.window);[self render];}];return;
     }
     BOOL retina=VIMGuestSupportsRetinaDisplay(self.machine.editableConfiguration);
-    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest",@"DisplayColorSpace":@"auto",@"DisplayAutoResize":@YES}:(self.hardwareIndex==3?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==5?@{@"CameraDevice":@"disabled",@"CameraMode":@"off",@"CameraChimesEnabled":@YES}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"})));
+    NSDictionary *settings=self.hardwareIndex==0?@{@"CPUCount":@(MIN(4,NSProcessInfo.processInfo.processorCount)),@"MemoryMiB":@4096}:(self.hardwareIndex==1?@{@"DisplayMode":retina?@"retina":@"scaled",@"RetinaEnabled":@(retina),@"DisplayScalingFilter":retina?@"linear":@"nearest",@"DisplayColorSpace":@"auto",@"DisplayAutoResize":@YES}:(self.hardwareIndex==2?@{@"DisplayRefreshRate":@"adaptive"}:(self.hardwareIndex==4?@{@"NetworkConnected":@YES,@"MACAddress":@""}:(self.hardwareIndex==6?@{@"CameraDevice":@"disabled",@"CameraMode":@"off",@"CameraChimesEnabled":@YES}:@{@"AudioEnabled":@YES,@"AudioInputDevice":@"default",@"AudioOutputDevice":@"default"}))));
     if(self.hardwareIndex==1&&VIMMultipleDisplaysEnabled()){NSMutableDictionary *withDisplays=[settings mutableCopy];withDisplays[@"DisplayCount"]=@1;settings=withDisplays;}
     if([self commitSettings:settings]) {
         if(self.hardwareIndex==1)[VIMSession displayScalingPreferencesChangedForMachine:self.machine];
-        if(self.hardwareIndex==3)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];
-        if(self.hardwareIndex==5)[VIMSession cameraPreferencesChangedForMachine:self.machine];
+        if(self.hardwareIndex==2)[VIMSession offerDisplayRefreshRestartForMachine:self.machine window:self.window];
+        if(self.hardwareIndex==4)[VIMSession setNetworkConnected:YES machine:self.machine completion:^(NSError *error){if(error)VIMPresentError(error,self.window);}];
+        if(self.hardwareIndex==6)[VIMSession cameraPreferencesChangedForMachine:self.machine];
         [self render];
     }
 }

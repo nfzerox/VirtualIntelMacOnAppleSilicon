@@ -2,6 +2,7 @@
 #ifndef APPLE_GFX_APP_H
 #define APPLE_GFX_APP_H
 #include "apple-gfx-app-wire.h"
+#include "vim-refresh.h"
 #import <IOSurface/IOSurface.h>
 #include <servers/bootstrap.h>
 #include <sys/socket.h>
@@ -55,6 +56,12 @@ typedef struct AppleGFXApp {
     bool service_sleeping;
     bool frame_busy;
     bool frame_dirty;
+    dispatch_source_t vblank;
+    uint64_t vblank_period;
+    uint64_t vblank_last;
+    bool vblank_moved;
+    bool vblank_missed;
+    id<MTLTexture> sink;
     bool disable_iosurface;
     int cursor_visibility;
     mach_port_t surface_service_port;
@@ -69,6 +76,8 @@ void apple_gfx_arm64_sync_efi_framebuffers(void);
 
 static uint16_t app_configured_refresh_hz(void)
 {
+    uint16_t preferred = vim_refresh_preferred(0);
+    if (preferred) { return preferred; }
     double host_hz = 60.0;
     CGDirectDisplayID host_display = CGMainDisplayID();
     CGDisplayModeRef host_mode = CGDisplayCopyDisplayMode(host_display);
@@ -207,6 +216,95 @@ static bool app_surface_ensure_slot(AppleGFXAppSurfaceSlot *slot, id<MTLDevice> 
     return true;
 }
 
+static void app_sink_frame(AppleGFXApp *a, id<PGDisplay> disp)
+{
+    AppleGFXState *s = a->state;
+    uint32_t width = a->frame_width, height = a->frame_height;
+    a->frame_dirty = true;
+    if (!a->sink || a->sink.width != width || a->sink.height != height) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:width height:height mipmapped:NO];
+        td.usage = disp.minimumTextureUsage;
+        td.storageMode = MTLStorageModePrivate;
+        [a->sink release];
+        a->sink = [s->mtl newTextureWithDescriptor:td];
+        if (!a->sink) { return; }
+    }
+#if defined(__arm64__)
+    if (s->arm64_inproc) {
+        apple_gfx_arm64_sync_efi_framebuffers();
+    }
+#endif
+    id<MTLCommandBuffer> command = [s->mtl_queue commandBuffer];
+    if ([disp encodeCurrentFrameToCommandBuffer:command texture:a->sink
+         region:MTLRegionMake2D(0, 0, width, height)]) {
+        [command commit];
+    }
+}
+
+static void app_handle_new_frame(AppleGFXApp *a);
+
+static void app_start_vblank(AppleGFXApp *a)
+{
+    uint64_t period = NSEC_PER_SEC / (a->refresh_hz ? a->refresh_hz : 60);
+    a->vblank_period = period;
+    a->vblank = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
+                                       DISPATCH_TIMER_STRICT, a->frames);
+    dispatch_source_set_timer(a->vblank, dispatch_time(DISPATCH_TIME_NOW, period),
+                              period, period / 50);
+    dispatch_source_set_event_handler(a->vblank, ^{
+        a->vblank_last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        a->vblank_moved = false;
+        a->vblank_missed = !a->frame_dirty;
+        if (a->frame_dirty) {
+            a->frame_dirty = false;
+            app_handle_new_frame(a);
+        }
+    });
+    dispatch_resume(a->vblank);
+    AppleGFXAppMessage request = { .magic = APPLE_GFX_APP_MAGIC,
+        .operation = APPLE_GFX_APP_VSYNC_REQUEST, .width = 1 };
+    app_send(a, request, nil);
+}
+
+static void app_host_vsync(AppleGFXApp *a, int64_t target, int64_t interval)
+{
+    int64_t period = a->vblank_period, last = a->vblank_last;
+    int64_t refreshes = (period + interval / 2) / interval;
+    if (!a->vblank || a->vblank_moved || !refreshes || refreshes > 4 ||
+        llabs(refreshes * interval - period) > period / 32) {
+        return;
+    }
+    int64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), soonest = now + period / 8;
+    int64_t offset = (target - interval / 2 - soonest) % interval;
+    int64_t next = soonest + (offset < 0 ? offset + interval : offset);
+    int64_t expected = last + period;
+    while (expected < now) {
+        expected += period;
+    }
+    int64_t error = llabs(next - expected) % interval;
+    if (MIN(error, interval - error) < interval / 10) {
+        return;
+    }
+    while (next < last + period / 2) {
+        next += interval;
+    }
+    dispatch_source_set_timer(a->vblank, dispatch_time(DISPATCH_TIME_NOW, next - now),
+                              period, period / 50);
+    a->vblank_moved = true;
+}
+
+static void app_frame_arrived(AppleGFXApp *a)
+{
+    a->frame_dirty = true;
+    if (a->vblank && a->vblank_missed &&
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - a->vblank_last < a->vblank_period / 2) {
+        a->frame_dirty = a->vblank_missed = false;
+        app_handle_new_frame(a);
+    }
+}
+
 /* Must be called on a->frames serial queue. */
 static void app_handle_new_frame(AppleGFXApp *a)
 {
@@ -220,7 +318,7 @@ static void app_handle_new_frame(AppleGFXApp *a)
         for (int i = 0; i < APPLE_GFX_APP_SURFACE_SLOTS; i++) {
             if (!a->surface_slots[i].in_flight) { chosen = i; break; }
         }
-        if (chosen < 0) { a->frame_dirty = true; return; }
+        if (chosen < 0) { app_sink_frame(a, disp); return; }
         uint32_t width = a->frame_width, height = a->frame_height;
         AppleGFXAppSurfaceSlot *slot = &a->surface_slots[chosen];
         if (!app_surface_ensure_slot(slot, s->mtl, disp.minimumTextureUsage, width, height)) {
@@ -247,7 +345,7 @@ static void app_handle_new_frame(AppleGFXApp *a)
                              completed.error ? completed.error.localizedDescription.UTF8String : "(nil)");
                 dispatch_async(a->frames, ^{
                     slot->in_flight = false;
-                    if (a->frame_dirty) { a->frame_dirty = false; app_handle_new_frame(a); }
+                    a->frame_dirty = true;
                 });
                 return;
             }
@@ -257,7 +355,7 @@ static void app_handle_new_frame(AppleGFXApp *a)
                                      slot->surface_port, gen, ticket, slot_idx,
                                      width, height, 1000) != KERN_SUCCESS) {
                     slot->in_flight = false;
-                    if (a->frame_dirty) { a->frame_dirty = false; app_handle_new_frame(a); }
+                    a->frame_dirty = true;
                 }
             });
         }];
@@ -265,7 +363,7 @@ static void app_handle_new_frame(AppleGFXApp *a)
         return;
     }
 
-    if (a->frame_busy) { a->frame_dirty = true; return; }
+    if (a->frame_busy) { app_sink_frame(a, disp); return; }
     uint32_t width = a->frame_width, height = a->frame_height;
     if (!a->legacy_texture) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor
@@ -307,7 +405,7 @@ static void app_handle_new_frame(AppleGFXApp *a)
                          completed.error ? completed.error.localizedDescription.UTF8String : "(nil)");
             dispatch_async(a->frames, ^{
                 a->frame_busy = false;
-                if (a->frame_dirty) { a->frame_dirty = false; app_handle_new_frame(a); }
+                a->frame_dirty = true;
             });
             return;
         }
@@ -402,7 +500,6 @@ static AppleGFXApp *app_connect_path(AppleGFXState *s, dispatch_queue_t frames_q
                 dispatch_async(a->frames, ^{
                     if (!a->frame_busy || msg_copy.sequence != a->sequence) { app_fail(); }
                     a->frame_busy = false;
-                    if (a->frame_dirty) { a->frame_dirty = false; app_handle_new_frame(a); }
                 });
             } else if (msg_copy.operation == APPLE_GFX_APP_GUEST_POWER &&
                        !msg_copy.sequence && msg_copy.width <= 1 && !msg_copy.height) {
@@ -411,7 +508,7 @@ static AppleGFXApp *app_connect_path(AppleGFXState *s, dispatch_queue_t frames_q
                     a->service_sleeping = msg_copy.width != 0;
                     app_update_power(a);
                     if (was_asleep && !a->power_sleeping) {
-                        app_handle_new_frame(a);
+                        a->frame_dirty = true;
                     }
                 });
             } else if (msg_copy.operation == APPLE_GFX_APP_SET_MODE && !msg_copy.sequence &&
@@ -420,13 +517,12 @@ static AppleGFXApp *app_connect_path(AppleGFXState *s, dispatch_queue_t frames_q
                 dispatch_async(a->frames, ^{
                     id<PGDisplay> disp = a->pgdisp ?: s->pgdisp;
                     if (!disp) { return; }
-                    Class mode_cls = NSClassFromString(@"PGDisplayMode");
-                    if (!mode_cls) { return; }
-                    PGDisplayCoord_t size = { msg_copy.width, msg_copy.height };
-                    PGDisplayMode *mode = [[mode_cls alloc]
-                        initWithSizeInPixels:size refreshRateInHz:a->refresh_hz];
-                    disp.modeList = @[mode];
-                    [mode release];
+                    disp.modeList = vim_refresh_modes(msg_copy.width, msg_copy.height, a->refresh_hz);
+                });
+            } else if (msg_copy.operation == APPLE_GFX_APP_VSYNC && msg_copy.sequence &&
+                       msg_copy.width && msg_copy.height) {
+                dispatch_async(a->frames, ^{
+                    app_host_vsync(a, msg_copy.sequence, msg_copy.width);
                 });
             } else if (msg_copy.operation == APPLE_GFX_APP_SURFACE_SERVICE && !msg_copy.sequence &&
                        msg_copy.width >= 1 && msg_copy.width <= 255 && !msg_copy.height) {
@@ -465,10 +561,6 @@ static AppleGFXApp *app_connect_path(AppleGFXState *s, dispatch_queue_t frames_q
                                         mach_msg_destroy(&pkt.m.header);
                                     }
                                     slot->in_flight = false;
-                                    if (a->frame_dirty) {
-                                        a->frame_dirty = false;
-                                        app_handle_new_frame(a);
-                                    }
                                 });
                                 dispatch_resume(src);
                             }
@@ -477,7 +569,7 @@ static AppleGFXApp *app_connect_path(AppleGFXState *s, dispatch_queue_t frames_q
                                 return;
                             }
                             a->surface_service_port = service_port;
-                            if (a->pgdisp ?: s->pgdisp) { app_handle_new_frame(a); }
+                            a->frame_dirty = true;
                         });
                     }
                 }
@@ -486,6 +578,7 @@ static AppleGFXApp *app_connect_path(AppleGFXState *s, dispatch_queue_t frames_q
             }
         }
     }];
+    dispatch_async(a->frames, ^{ app_start_vblank(a); });
     return a;
 }
 

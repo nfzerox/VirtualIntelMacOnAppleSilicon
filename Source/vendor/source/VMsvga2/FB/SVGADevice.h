@@ -86,6 +86,7 @@ public:
 	uint32_t ReadReg(uint32_t index);
 	bool NativePanelInterruptPending();
 	bool NativeBackingInterruptPending();
+	bool NativeVBlankPending();
 	void EnableNativeBackingInterrupt(bool);
 	void WriteReg(uint32_t index, uint32_t value);
 	void WriteDirectGLDoorbell(uint32_t offset); // negotiated private research port

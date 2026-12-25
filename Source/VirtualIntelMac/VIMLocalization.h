@@ -17,6 +17,7 @@ static inline NSString *VIMLocalizedLabel(NSString *identifier) {
         @"Sharing": VIMLocalized(@"category.sharing", @"Sharing"),
         @"CPU & Memory": VIMLocalized(@"category.cpu-memory", @"CPU & Memory"),
         @"Graphics": VIMLocalized(@"category.graphics", @"Graphics"),
+        @"Refresh Rate": VIMLocalized(@"category.refresh-rate", @"Refresh Rate"),
         @"Mouse & Keyboard": VIMLocalized(@"category.mouse-keyboard", @"Mouse & Keyboard"),
         @"Network": VIMLocalized(@"category.network", @"Network"),
         @"Sound": VIMLocalized(@"category.sound", @"Sound"),

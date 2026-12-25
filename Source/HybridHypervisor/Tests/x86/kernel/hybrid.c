@@ -1727,6 +1727,27 @@ static void test_stale_table(u64 root) {
     CHECK(PHYS(table)[511] == 499 + 511);
 }
 
+static u64 fill_ticks(u64 page) {
+    u64 from, to;
+    __asm__ volatile("rdtsc\n shl $32, %%rdx\n or %%rdx, %%rax" : "=a"(from) : : "rdx");
+    for (int round = 1; round <= 500; round++)
+        for (int i = 0; i < 512; i++)
+            ((volatile u64 *)PHYS(page))[i] = (u64)(round + i);
+    __asm__ volatile("rdtsc\n shl $32, %%rdx\n or %%rdx, %%rax" : "=a"(to) : : "rdx");
+    return to - from;
+}
+
+static void test_stale_root(u64 root) {
+    u64 dead = frame();
+    for (int i = 0; i < 512; i++)
+        PHYS(dead)[i] = PHYS(root)[i];
+    write_cr3(dead);
+    write_cr3(root);
+    u64 plain = fill_ticks(frame());
+    CHECK(fill_ticks(dead) < plain * 4);
+    CHECK(PHYS(dead)[511] == 500 + 511);
+}
+
 // Device memory mapped into the VM: no exit for it, each side sees the other's bytes, and once it is gone the device
 // answers again.
 static void test_direct_map(void) {
@@ -2218,6 +2239,7 @@ void kmain(void) {
     test_x87();
     test_x87_memory(root);
     test_stale_table(root);
+    test_stale_root(root);
     test_poisoned_tables(root);
     test_rep_speed_under_ts();
     test_ptest_flags();

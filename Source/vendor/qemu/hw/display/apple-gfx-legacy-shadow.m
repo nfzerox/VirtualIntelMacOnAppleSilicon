@@ -291,7 +291,10 @@ static id legacy_buffer(id self, SEL cmd, uint32_t page, uint64_t length)
                     format:@"PVG arm64 legacy page walk failed page=%u length=%llu",
                            page, (unsigned long long)length];
     }
-    if (runCount == 1 && ((((uintptr_t)runs[0].host) | length) & 16383ULL) == 0) {
+    BOOL contiguous = YES;
+    for (size_t i = 1; i < runCount && contiguous; i++)
+        contiguous = runs[i].host == runs[i - 1].host + runs[i - 1].length;
+    if (contiguous && ((((uintptr_t)runs[0].host) | length) & 16383ULL) == 0) {
         id<MTLBuffer> direct = [device newBufferWithBytesNoCopy:runs[0].host length:length
             options:MTLResourceStorageModeShared deallocator:nil];
         if (direct) {

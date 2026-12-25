@@ -35,6 +35,14 @@ else
     fail=1
 fi
 rm -f "$policy/latency-ring"
+if clang -O2 -Wall -Wextra -Werror -I"$here/../Sources/CEngine/include" -framework AudioToolbox \
+    "$here/../Sources/CEngine/halt.c" "$here/halt.c" -o "$policy/halt" && "$policy/halt"; then
+    echo "pass halted vCPU sleep and bursts"
+else
+    echo "FAIL halted vCPU sleep and bursts"
+    fail=1
+fi
+rm -f "$policy/halt"
 if clang -O2 -Wall -Wextra -Werror -I"$here/../Sources/CEngine/include" \
     "$here/x87-helper-census.c" -o "$policy/x87-census" && "$policy/x87-census"; then
     echo "pass disabled/opt-in x87 helper census"

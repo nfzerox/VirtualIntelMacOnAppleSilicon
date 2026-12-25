@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include "apple-gfx-oop-wire.h"
 #include "apple-gfx-app-wire.h"
+#include "vim-refresh.h"
 #include "apple-gfx-oop-timing.h"
 #include "apple-gfx-packed422.h"
 #if defined(__arm64__)
@@ -399,8 +400,8 @@ static int helper_main(int argc, char **argv)
             long parsed = strtol(refresh_env, NULL, 10);
             if (parsed >= 30 && parsed <= 240) { host_hz = (double)parsed; }
         }
-        uint16_t refresh_hz = (host_hz >= 60.0 && host_hz <= 120.0) ? (uint16_t)llround(host_hz)
-                            : (host_hz > 120.0 ? 120 : 60);
+        uint16_t refresh_hz = vim_refresh_preferred((host_hz >= 60.0 && host_hz <= 120.0) ? (uint16_t)llround(host_hz)
+                            : (host_hz > 120.0 ? 120 : 60));
         if (host_points && host_pixels > host_points) {
             frame_width = 2560; frame_height = 1600;
         }
@@ -629,10 +630,7 @@ static int helper_main(int argc, char **argv)
             [command commit];
         };
         display = [device newDisplayWithDescriptor:display_desc port:0 serialNum:1];
-        PGDisplayCoord_t resolution = {frame_width, frame_height};
-        PGDisplayMode *mode = [[NSClassFromString(@"PGDisplayMode") alloc]
-            initWithSizeInPixels:resolution refreshRateInHz:refresh_hz];
-        display.modeList = @[mode];
+        display.modeList = vim_refresh_modes(frame_width, frame_height, refresh_hz);
         AppleGFXOOPReady ready = {APPLE_GFX_OOP_MAGIC, device ? 0 : 1, desc.mmioLength};
         if (!apple_gfx_oop_io(channel, &ready, sizeof(ready), true)) { return 7; }
         if (!device) { return 8; }
@@ -667,11 +665,7 @@ static int helper_main(int argc, char **argv)
                         message.width >= 320 && message.width <= APPLE_GFX_OOP_MAX_DIMENSION &&
                         message.height >= 200 && message.height <= APPLE_GFX_OOP_MAX_DIMENSION) {
                         dispatch_async(frames, ^{
-                            PGDisplayCoord_t size = {message.width, message.height};
-                            PGDisplayMode *new_mode = [[NSClassFromString(@"PGDisplayMode") alloc]
-                                initWithSizeInPixels:size refreshRateInHz:refresh_hz];
-                            display.modeList = @[new_mode];
-                            [new_mode release];
+                            display.modeList = vim_refresh_modes(message.width, message.height, refresh_hz);
                         });
                     } else if (message.operation == APPLE_GFX_APP_SURFACE_SERVICE && !message.sequence &&
                                message.width >= 1 && message.width <= 255 && !message.height) {
@@ -753,12 +747,9 @@ static int helper_main(int argc, char **argv)
                     request.offset > APPLE_GFX_OOP_MAX_DIMENSION ||
                     request.value > APPLE_GFX_OOP_MAX_DIMENSION) { request.status = EINVAL; }
                 else {
-                    PGDisplayCoord_t size = {request.offset, request.value};
+                    uint32_t width = request.offset, height = request.value;
                     dispatch_async(frames, ^{
-                        PGDisplayMode *mode = [[NSClassFromString(@"PGDisplayMode") alloc]
-                            initWithSizeInPixels:size refreshRateInHz:refresh_hz];
-                        display.modeList = @[mode];
-                        [mode release];
+                        display.modeList = vim_refresh_modes(width, height, refresh_hz);
                     });
                 }
             } else if (request.operation == APPLE_GFX_OOP_RESET) {

@@ -716,13 +716,7 @@ static void apple_gfx_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
     dispatch_queue_t q = s->display_queue ?: dispatch_get_main_queue();
     uint16_t hz = app_configured_refresh_hz();
     dispatch_async(q, ^{
-        Class mode_cls = NSClassFromString(@"PGDisplayMode");
-        if (!mode_cls) { return; }
-        PGDisplayCoord_t size = { width, height };
-        PGDisplayMode *mode = [[mode_cls alloc]
-            initWithSizeInPixels:size refreshRateInHz:hz];
-        s->pgdisp.modeList = @[mode];
-        [mode release];
+        s->pgdisp.modeList = vim_refresh_modes(width, height, hz);
     });
 }
 
@@ -1204,7 +1198,7 @@ static PGDisplayDescriptor *apple_gfx_prepare_display_descriptor_for(
     if (app) {
         disp_desc.newFrameEventHandler = ^(void) {
             trace_apple_gfx_new_frame();
-            app_handle_new_frame(app);
+            app_frame_arrived(app);
         };
         SEL sleep_setter = sel_registerName("setSleepHandler:");
         if ([disp_desc respondsToSelector:sleep_setter]) {
@@ -1320,6 +1314,11 @@ static NSArray<PGDisplayMode *> *apple_gfx_create_display_mode_array(
         const AppleGFXDisplayMode *mode = &display_modes[i];
         trace_apple_gfx_display_mode(i, mode->width_px, mode->height_px);
         PGDisplayCoord_t mode_size = { mode->width_px, mode->height_px };
+        if (vim_refresh_preferred(0)) {
+            [mode_array addObjectsFromArray:vim_refresh_modes(mode->width_px, mode->height_px,
+                                                              mode->refresh_rate_hz)];
+            continue;
+        }
         uint16_t hz = override_hz ? override_hz : mode->refresh_rate_hz;
 
         mode_obj =

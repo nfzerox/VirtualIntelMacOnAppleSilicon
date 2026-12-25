@@ -853,7 +853,7 @@ if get_option('hvdbt_engine') != ''
     link_args: [hvdbt_library, '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
                 '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
                 '-Wl,-rpath,/usr/lib/swift',
-                '-framework', 'Foundation', '-framework', 'Hypervisor'])
+                '-framework', 'Foundation', '-framework', 'Hypervisor', '-framework', 'AudioToolbox'])
   hvdbt_link_depends = files(hvdbt_library)
 endif
 midl = not_found

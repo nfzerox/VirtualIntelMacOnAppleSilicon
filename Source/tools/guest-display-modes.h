@@ -22,6 +22,7 @@ static inline VIMGuestDisplayMode VIMGuestCurrentMode(CGDirectDisplayID display)
 static inline CGError VIMGuestSetMode(CGDirectDisplayID display,VIMGuestDisplayMode mode){
     return CGDisplaySwitchToMode(display,mode);
 }
+static inline double VIMGuestModeRefresh(VIMGuestDisplayMode mode){(void)mode;return 0;}
 #else
 #include "guest-display-options.h"
 typedef CGDisplayModeRef VIMGuestDisplayMode;
@@ -36,4 +37,5 @@ static inline int VIMGuestModeMatches(VIMGuestDisplayMode mode,size_t width,size
 }
 static inline VIMGuestDisplayMode VIMGuestCurrentMode(CGDirectDisplayID display){return CGDisplayCopyDisplayMode(display);}
 static inline CGError VIMGuestSetMode(CGDirectDisplayID display,VIMGuestDisplayMode mode){return VIMSetDisplayMode(display,mode);}
+static inline double VIMGuestModeRefresh(VIMGuestDisplayMode mode){return mode?CGDisplayModeGetRefreshRate(mode):0;}
 #endif

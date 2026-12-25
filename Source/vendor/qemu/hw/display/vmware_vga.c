@@ -36,6 +36,8 @@
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "ui/console.h"
+#include "ui/vim-display.h"
+#include "system/runstate.h"
 #include "qemu/sockets.h"
 #include <netinet/tcp.h>
 #include "vmware_passthrough_opengl_transport.h"
@@ -66,6 +68,11 @@ struct vmsvga_state_s {
     bool legacy_panel_irq_enabled;
     bool legacy_panel_large_scanout;
     PCIDevice *legacy_panel_pci;
+    uint32_t legacy_refresh_mhz;
+    bool legacy_adaptive_vblank, legacy_vblank_enabled, legacy_vblank_pending;
+    QEMUTimer *legacy_vblank_timer;
+    int64_t legacy_vblank_next;
+    uint32_t legacy_vblank_period, legacy_vblank_count;
     uint32_t passthrough_opengl_next;
     uint64_t passthrough_opengl_epoch;
     struct VIMPassthroughOpenGLNotify *passthrough_opengl_notifications[256];
@@ -139,6 +146,59 @@ static uint32_t vmsvga_framebuffer_pitch(struct vmsvga_state_s *s)
 
 static bool vmsvga_check_size(struct vmsvga_state_s *s);
 #include "vmware_passthrough_opengl.inc"
+
+static void vmsvga_vblank_schedule(struct vmsvga_state_s *s, int64_t now)
+{
+    if (!s->legacy_vblank_timer) {
+        return;
+    }
+    if (!s->legacy_vblank_enabled || !s->legacy_vblank_period || !s->legacy_vblank_next) {
+        timer_del(s->legacy_vblank_timer);
+        return;
+    }
+    if (s->legacy_vblank_next <= now) {
+        s->legacy_vblank_next += ((now - s->legacy_vblank_next) / s->legacy_vblank_period + 1) *
+                                 s->legacy_vblank_period;
+    }
+    timer_mod(s->legacy_vblank_timer, s->legacy_vblank_next);
+}
+
+static void vmsvga_vblank_tick(void *opaque)
+{
+    struct vmsvga_state_s *s = opaque;
+    if (!s->legacy_vblank_enabled || !runstate_is_running()) {
+        return;
+    }
+    if (!(s->legacy_vblank_count++ & 3)) {
+        s->legacy_vblank_pending = true;
+        vmsvga_legacy_irq_update(s);
+    }
+    vmsvga_vblank_schedule(s, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+}
+
+static void vmsvga_host_vsync(void *opaque, int64_t vsync_ns,
+                              uint32_t interval_ns, uint32_t shortest_ns)
+{
+    struct vmsvga_state_s *s = opaque;
+    if (shortest_ns < 1000000 || shortest_ns > 50000000) {
+        return;
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    s->legacy_vblank_period = shortest_ns;
+    s->legacy_vblank_next = MIN(vsync_ns, now + shortest_ns);
+    vmsvga_vblank_schedule(s, now);
+}
+
+static void vmsvga_vblank_enable(struct vmsvga_state_s *s, bool enabled)
+{
+    s->legacy_vblank_enabled = enabled && s->legacy_adaptive_vblank;
+    if (!s->legacy_vblank_enabled) {
+        s->legacy_vblank_pending = false;
+    }
+    vim_display_request_vsync(s->legacy_vblank_enabled);
+    vmsvga_vblank_schedule(s, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+    vmsvga_legacy_irq_update(s);
+}
 
 #define TYPE_VMWARE_SVGA "vmware-svga"
 
@@ -1229,6 +1289,18 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
     case VIM_PANEL_REQUEST_SCALE_REGISTER:
         ret = s->passthrough_opengl_bridge ? s->legacy_panel_request_scale : 0;
         break;
+    case VIM_PANEL_REFRESH_CAPABILITIES_REGISTER:
+        ret = s->passthrough_opengl_bridge ? VIM_PANEL_REFRESH_MAGIC : 0;
+        break;
+    case VIM_PANEL_REFRESH_REGISTER:
+        ret = s->passthrough_opengl_bridge ? s->legacy_refresh_mhz : 0;
+        break;
+    case VIM_PANEL_VBLANK_REGISTER:
+        ret = s->passthrough_opengl_bridge && s->legacy_adaptive_vblank;
+        break;
+    case VIM_PANEL_VBLANK_PERIOD_REGISTER:
+        ret = s->passthrough_opengl_bridge ? s->legacy_vblank_period : 0;
+        break;
     case VIM_PANEL_LARGE_SCANOUT_REGISTER:
         ret = s->passthrough_opengl_bridge && s->vga.vram_size > SVGA_VIM_LARGE_SCANOUT_BYTES ?
             VIM_PANEL_LARGE_SCANOUT_MAGIC : 0;
@@ -1343,6 +1415,11 @@ static void vmsvga_value_write(void *opaque, uint32_t address, uint32_t value)
         if (s->passthrough_opengl_bridge && value <= 1) {
             s->legacy_panel_irq_enabled = value;
             vmsvga_legacy_irq_update(s);
+        }
+        break;
+    case VIM_PANEL_VBLANK_REGISTER:
+        if (s->passthrough_opengl_bridge && value <= 1) {
+            vmsvga_vblank_enable(s, value);
         }
         break;
     case VIM_PANEL_LARGE_SCANOUT_REGISTER:
@@ -1628,6 +1705,9 @@ static void vmsvga_reset(DeviceState *dev)
     s->legacy_panel_request_scale = 0;
     s->legacy_panel_irq_enabled = false;
     s->legacy_panel_large_scanout = false;
+    if (s->legacy_vblank_enabled) {
+        vmsvga_vblank_enable(s, false);
+    }
     if (s->passthrough_opengl_bridge) {
         pci_set_irq(PCI_DEVICE(dev), 0);
     }
@@ -1806,6 +1886,13 @@ static uint64_t vmsvga_io_read(void *opaque, hwaddr addr, unsigned size)
     case VIM_PANEL_IRQ_STATUS_PORT:
         return s->passthrough_opengl_bridge && s->legacy_panel_irq_enabled &&
                s->legacy_panel_generation != s->legacy_panel_ack;
+    case VIM_PANEL_VBLANK_STATUS_PORT:
+        if (s->passthrough_opengl_bridge && s->legacy_vblank_pending) {
+            s->legacy_vblank_pending = false;
+            vmsvga_legacy_irq_update(s);
+            return 1;
+        }
+        return 0;
     case VIM_GL_NOTIFY_STATUS_PORT:
         return s->passthrough_opengl_bridge && s->passthrough_opengl_notification_irq_enabled &&
                s->passthrough_opengl_notifications_done != 0;
@@ -1876,6 +1963,10 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "Research panel geometry exceeds the qualified framebuffer or HiDPI bounds");
         return;
     }
+    if (s->chip.legacy_refresh_mhz < 24000 || s->chip.legacy_refresh_mhz > 500000) {
+        error_setg(errp, "refresh-mhz must be between 24000 and 500000");
+        return;
+    }
 
     dev->config[PCI_CACHE_LINE_SIZE] = 0x08;
     dev->config[PCI_LATENCY_TIMER] = 0x40;
@@ -1889,6 +1980,10 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
                                  vmsvga_passthrough_opengl_get_release_bql,
                                  vmsvga_passthrough_opengl_set_release_bql);
         dev->config[PCI_INTERRUPT_PIN] = 1;
+        if (s->chip.legacy_adaptive_vblank) {
+            s->chip.legacy_vblank_timer = timer_new_ns(QEMU_CLOCK_REALTIME, vmsvga_vblank_tick, &s->chip);
+            vim_display_set_vsync_handler(vmsvga_host_vsync, &s->chip);
+        }
     }
 
     memory_region_init_io(&s->io_bar, OBJECT(dev), &vmsvga_io_ops, &s->chip,
@@ -1912,6 +2007,12 @@ static void pci_vmsvga_exit(PCIDevice *dev)
      * their QOM owner and reject this epoch when they reach the main loop.
      * Never cancel a GPU use and call that a completed backing release. */
     s->legacy_panel_irq_enabled = false;
+    if (s->legacy_vblank_timer) {
+        vim_display_set_vsync_handler(NULL, NULL);
+        vim_display_request_vsync(false);
+        timer_free(s->legacy_vblank_timer);
+        s->legacy_vblank_timer = NULL;
+    }
     vmsvga_release_old_mode(s);
     vmsvga_passthrough_opengl_reset(s);
     if (s->passthrough_opengl_bridge) {
@@ -1932,6 +2033,10 @@ static const Property vga_vmware_properties[] = {
                        chip.legacy_panel_scale, 1),
     DEFINE_PROP_UINT32("vgamem_mb", struct pci_vmsvga_state_s,
                        chip.vga.vram_size_mb, 16),
+    DEFINE_PROP_UINT32("refresh-mhz", struct pci_vmsvga_state_s,
+                       chip.legacy_refresh_mhz, 60000),
+    DEFINE_PROP_BOOL("adaptive-vblank", struct pci_vmsvga_state_s,
+                     chip.legacy_adaptive_vblank, false),
 };
 
 static void vmsvga_class_init(ObjectClass *klass, const void *data)

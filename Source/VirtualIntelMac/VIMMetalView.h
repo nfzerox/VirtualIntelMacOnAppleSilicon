@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// PVG display power is independent of the emulator's system run state.
 @property(nonatomic) BOOL guestDisplaySleeping;
 @property(nonatomic) BOOL softwareCursor;
+@property(nonatomic) NSInteger guestRefreshRate;
 /// Compositor sampling only; no guest mode, pixel copy or extra render pass.
 @property(nonatomic) BOOL nearestNeighborScaling;
 @property(nonatomic,readonly) BOOL inputCaptured;

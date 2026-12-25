@@ -2,7 +2,8 @@
 """Build universal QEMU/qemu-img and the native ARM64 PVG helper, without booting.
 
 Uses per-architecture static dependencies from build-universal-dependencies.py.
-Both QEMU slices come from the same clean checkout; no TSO-entitled variants.
+Both QEMU slices come from the same source, which may have uncommitted edits;
+no TSO-entitled variants.
 """
 import argparse
 from pathlib import Path
@@ -44,14 +45,15 @@ if not shutil.which(a.pkg_config):
 if not (a.qemu/'configure').is_file():
     p.error(f'QEMU source not found at {a.qemu}; pass --qemu with a QEMU source folder')
 # Identify QEMU by the committed tree of its source folder (Source/vendor/qemu
-# or a separate checkout), and require that folder to have no uncommitted edits.
+# or a separate checkout). Uncommitted edits are allowed and noted in the receipt;
+# the Freshness fingerprint covers the actual file contents.
 def qemu_state():
     revision = subprocess.check_output(['git', '-C', str(a.qemu), 'rev-parse', 'HEAD:./'], text=True).strip()
-    dirty = subprocess.check_output(['git', '-C', str(a.qemu), 'status', '--porcelain', '--untracked-files=no', '--', '.']).strip()
-    return revision, dirty
-revision, dirty = qemu_state()
-if dirty:
-    p.error('Commit QEMU source changes before a reproducible runtime build')
+    modified = subprocess.check_output(['git', '-C', str(a.qemu), 'status', '--porcelain', '--', '.']).strip()
+    return revision, bool(modified)
+revision, modified = qemu_state()
+if modified:
+    print('QEMU source has uncommitted changes; building them as they are.', flush=True)
 a.output.mkdir(parents=True, exist_ok=a.resume)
 build_root = (a.build_directory or a.output/'Build').resolve()
 # The dependency is source-vendored. Build the ARM library even on an Intel
@@ -100,7 +102,8 @@ for arch in ('x86_64', 'arm64'):
                 print(f'{arch}: {name} is newer than macOS 11.0; using the fallback', file=log, flush=True)
         subprocess.run(['ninja', '-j', str(a.jobs), 'qemu-system-x86_64', 'qemu-img'],
                        cwd=build, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-if qemu_state() != (revision, b''):
+if (qemu_state() != (revision, modified)
+        or freshness.snapshot(source, 'runtime', a.qemu) != runtime_inputs):
     p.error('QEMU source changed during the build; rerun with the same build directory before packaging')
 for name in ('qemu-system-x86_64', 'qemu-img'):
     subprocess.run(['lipo', '-create', str(build_root/'x86_64'/name), str(build_root/'arm64'/name),
@@ -117,7 +120,7 @@ for name in ('qemu-system-x86_64', 'qemu-img'):
     'Freshness': freshness.seal(runtime_inputs, freshness.snapshot(source, 'runtime', a.qemu),
                                 a.output, [a.output/name for name in
                                 ('qemu-system-x86_64', 'qemu-img')]),
-    'QEMURevision':revision, 'HostArchitectures':['x86_64','arm64'],
+    'QEMURevision':revision, 'QEMUModified':modified, 'HostArchitectures':['x86_64','arm64'],
     'MinimumHostVersion':'11.0', 'ConfigureArguments':configurations,
     'BuildDirectory':str(build_root), 'DependencyPrefixes':str(deps),
     'RuntimeValidated':False, 'HardwareTSO':False, 'HybridCPU':True, 'AppDisplayMaxDimension':8192,

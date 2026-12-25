@@ -38,7 +38,7 @@ void apple_gfx_arm64_register_ram(uint32_t count,
 uint8_t *apple_gfx_arm64_resolve_host(uint64_t phys, uint64_t length);
 
 /* Walk a PGLocalTask's 4 KiB page table for [virtualOffset, virtualOffset + length)
- * and append coalesced physical runs (split across 256 MiB Metal chunk boundaries).
+ * and append coalesced physical runs (split across Metal chunk boundaries).
  * Returns the number of runs on success, or 0 on failure. Caller frees *outRuns. */
 size_t apple_gfx_arm64_collect_task_runs(id localTask,
                                          uint64_t virtualOffset,

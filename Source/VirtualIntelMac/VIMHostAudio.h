@@ -86,6 +86,37 @@ static inline NSString *VIMDisplayColorSpace(NSDictionary *configuration) {
     if([@[@"auto",@"p3",@"hdr",@"srgb"] containsObject:mode])return mode;
     return @"auto";
 }
+static inline NSArray<NSNumber *> *VIMDisplayAllRefreshRates(void) {
+    return @[@60,@75,@90,@100,@120,@144,@165,@240,@360,@480,@600,@960];
+}
+static inline NSArray<NSNumber *> *VIMRefreshRatesUpTo(NSInteger limit) {
+    return [VIMDisplayAllRefreshRates() filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"integerValue<=%ld",(long)limit]];
+}
+static inline NSArray<NSNumber *> *VIMDisplayOfferedRefreshRates(NSInteger hostMaximum) {
+    return VIMRefreshRatesUpTo(MIN(MAX(hostMaximum,60),480));
+}
+static inline NSInteger VIMGuestMaximumRefreshRate(NSDictionary *configuration) {
+    return VIMGuestUsesOpenGLDesktop(configuration[@"Guest"])?480:1000;
+}
+static inline NSInteger VIMUnlimitedRefreshRate(NSDictionary *configuration,NSInteger hostMaximum) {
+    return MIN(MAX(hostMaximum,24),VIMGuestMaximumRefreshRate(configuration));
+}
+static inline NSInteger VIMDisplayRefreshRate(NSDictionary *configuration,NSInteger hostMaximum) {
+    id value=configuration[@"DisplayRefreshRate"]?:@"adaptive";
+    if([value isEqual:@"adaptive"])return 0;
+    return [VIMDisplayOfferedRefreshRates(hostMaximum) containsObject:value]?[value integerValue]:VIMUnlimitedRefreshRate(configuration,hostMaximum);
+}
+static inline NSInteger VIMAdaptiveRefreshRate(NSInteger hostMaximum) {
+    NSInteger rate=MAX(hostMaximum,24);
+    for(NSInteger parts=rate/120;parts>1;parts--)if(rate%parts==0)return rate/parts;
+    return rate*(119/rate+1);
+}
+static inline NSArray<NSNumber *> *VIMDisplayRefreshRates(NSDictionary *configuration,NSInteger hostMaximum) {
+    NSInteger preferred=VIMDisplayRefreshRate(configuration,hostMaximum)?:VIMAdaptiveRefreshRate(hostMaximum);
+    NSMutableArray *rates=[NSMutableArray arrayWithObject:@(preferred)];
+    for(NSNumber *rate in VIMRefreshRatesUpTo(VIMGuestMaximumRefreshRate(configuration)))if(rate.integerValue!=preferred)[rates addObject:rate];
+    return rates;
+}
 static inline BOOL VIMDisplayAutoResize(NSDictionary *configuration) {
     return configuration[@"DisplayAutoResize"]?[configuration[@"DisplayAutoResize"] boolValue]:YES;
 }

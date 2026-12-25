@@ -138,6 +138,13 @@ bool CLASS::NativeBackingInterruptPending()
         "d"(static_cast<uint16_t>(m_io_base+VIM_GL_NOTIFY_STATUS_PORT)) : "memory");
     return status==1;
 }
+bool CLASS::NativeVBlankPending()
+{
+    uint32_t status;
+    __asm__ volatile ("inl %1, %0" : "=a"(status) :
+        "d"(static_cast<uint16_t>(m_io_base+VIM_PANEL_VBLANK_STATUS_PORT)) : "memory");
+    return status==1;
+}
 void CLASS::EnableNativeBackingInterrupt(bool enabled)
 {
     uint32_t value=enabled?1:0;

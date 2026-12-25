@@ -21,7 +21,8 @@ static void vmsvga_legacy_irq_update(struct vmsvga_state_s *s)
                      s->legacy_panel_generation != s->legacy_panel_ack;
         bool backing = s->passthrough_opengl_notification_irq_enabled &&
                        s->passthrough_opengl_notifications_done;
-        pci_set_irq(s->legacy_panel_pci, s->passthrough_opengl_bridge && (panel || backing));
+        bool vblank = s->legacy_vblank_enabled && s->legacy_vblank_pending;
+        pci_set_irq(s->legacy_panel_pci, s->passthrough_opengl_bridge && (panel || backing || vblank));
     }
 }
 static void vmsvga_passthrough_opengl_notify_free(struct VIMPassthroughOpenGLNotify *job)

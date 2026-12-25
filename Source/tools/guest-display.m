@@ -31,6 +31,9 @@ int main(int argc,const char *argv[]) {@autoreleasepool {
     // hot-plug notification to arrive, without assuming a fixed delay works.
     NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:4];
     CGDirectDisplayID display=CGMainDisplayID();VIMGuestDisplayMode selected=NULL;
+    VIMGuestDisplayMode initial=VIMGuestCurrentMode(display);
+    double refresh=VIMGuestModeRefresh(initial);
+    if(initial)CFRelease(initial);
     do {
         CFArrayRef modes=VIMGuestDisplayModes(display);
 #if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 1050
@@ -41,9 +44,11 @@ int main(int argc,const char *argv[]) {@autoreleasepool {
         for(id item in (__bridge NSArray *)modes) {
             VIMGuestDisplayMode mode=(__bridge VIMGuestDisplayMode)item;
 #endif
-            if(VIMGuestModeMatches(mode,w,h,scale)) {
-                selected=(VIMGuestDisplayMode)CFRetain(mode);break;
-            }
+            if(!VIMGuestModeMatches(mode,w,h,scale))continue;
+            double rate=VIMGuestModeRefresh(mode),best=VIMGuestModeRefresh(selected);
+            if(selected&&(best==refresh||(rate!=refresh&&rate<=best)))continue;
+            if(selected)CFRelease(selected);
+            selected=(VIMGuestDisplayMode)CFRetain(mode);
         }
         if(modes)CFRelease(modes);
         if(selected)break;
