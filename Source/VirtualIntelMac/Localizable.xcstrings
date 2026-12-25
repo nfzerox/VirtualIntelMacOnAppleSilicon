@@ -1383,6 +1383,24 @@
         }
       }
     },
+    "category.refresh-rate": {
+      "comment": "Display label for the stable Refresh Rate identifier.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh Rate"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新率"
+          }
+        }
+      }
+    },
     "category.hard-disk": {
       "comment": "Display label for the stable Hard Disk identifier.",
       "extractionState": "manual",
@@ -25667,6 +25685,204 @@
           "stringUnit": {
             "state": "translated",
             "value": "缺少透传OpenGL命令执行器。"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate": {
+      "comment": "VIMMachineSettings.m: Graphics refresh rate label",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh Rate:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新率："
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.variable": {
+      "comment": "VIMMachineSettings.m: Variable refresh rate switch",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Variable Refresh Rate (VRR)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可变刷新率（VRR）"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.variable-detail": {
+      "comment": "VIMMachineSettings.m: Variable refresh rate explanation",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keeps the virtual Mac in step with this Mac’s display."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让虚拟Mac与这台Mac的显示器保持同步。"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.advice": {
+      "comment": "VIMMachineSettings.m: Fixed refresh rate advice",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pick the lowest rate that still makes a visible difference. Higher rates make this Mac work harder. This display shows up to %ld Hz."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择仍能看出差别的最低刷新率。刷新率越高，这台Mac的负担越重，而此显示器最高显示%ld Hz。"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.advice-variable": {
+      "comment": "VIMMachineSettings.m: Advice while variable refresh is on",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To choose a rate yourself, turn off VRR and pick the lowest one that still makes a visible difference. This display shows up to %ld Hz."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "若要自行选择刷新率，请关闭VRR，然后选择仍能看出差别的最低刷新率。此显示器最高显示%ld Hz。"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.unlimited": {
+      "comment": "VIMMachineSettings.m: Rate that follows the host display",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlimited"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无限制"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.advice-unlimited": {
+      "comment": "VIMMachineSettings.m: Advice while the rate is unlimited",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlimited uses the current rate of this Mac’s display, %ld Hz. Pick the lowest rate that still makes a visible difference. Higher rates make this Mac work harder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“无限制”会使用这台Mac显示器的当前刷新率（%ld Hz）。请选择仍能看出差别的最低刷新率。刷新率越高，这台Mac的负担越重。"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.adaptive": {
+      "comment": "VIMMachineSettings.m: Highest rate while variable refresh is on",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up to %ld Hz"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最高%ld Hz"
+          }
+        }
+      }
+    },
+    "settings.refresh-rate.fixed": {
+      "comment": "VIMMachineSettings.m: Fixed refresh rate",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%ld Hz"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%ld Hz"
+          }
+        }
+      }
+    },
+    "session.restart-to-change-the-refresh-rate": {
+      "comment": "VIMSession.m: Refresh rate restart prompt",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart to change the refresh rate?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要重新启动以更改刷新率吗？"
+          }
+        }
+      }
+    },
+    "session.the-refresh-rate-is-set-when-the-virtual-mac-starts": {
+      "comment": "VIMSession.m: Refresh rate restart explanation",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The virtual Mac picks up its display refresh rate when it starts. Save your work before restarting."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "虚拟Mac会在启动时采用显示器刷新率。重新启动前请存储你的工作。"
           }
         }
       }

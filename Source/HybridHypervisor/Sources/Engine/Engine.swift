@@ -119,8 +119,7 @@ public final class Engine {
     private var vtimerExits = 0
     private var irqLine = false
     private var lastIrqAckGen: UInt64 = 0
-    private let hltCond = NSCondition()
-    private var hltWoken = false
+    private let sleeper = UnsafeMutablePointer<EngineSleeper>.allocate(capacity: 1)
     private let apicLock = NSLock()
     private var apicActive = false
     private var vtimerOffset: UInt64 = 0
@@ -439,6 +438,7 @@ public final class Engine {
     private var bootTTBR: UInt64 = 0
 
     private func setUpVCPU() throws {
+        guard engine_sleeper_init(sleeper) else { throw EngineError.stop("vCPU sleep queue: \(errno)") }
         try hvCheck("hv_vcpu_create") { hv_vcpu_create(&vcpu, &vcpuExit, nil) }
         func sys(_ reg: hv_sys_reg_t, _ value: UInt64) throws {
             try hvCheck("set sys reg") { hv_vcpu_set_sys_reg(vcpu, reg, value) }
@@ -877,21 +877,15 @@ public final class Engine {
                 let deadlineCnt = c.pointee.req_a.1
                 let asleep = severalVCPUs
                 if asleep { gate.leave() }
-                hltCond.lock()
-                while !hltWoken && c.pointee.stop_requested == 0 {
+                engine_burst_halt()
+                engine_sleeper_begin(sleeper)
+                while true {
                     let now = mach_absolute_time() &- vtimerOffset
-                    if engine_ctx_irq_due(c, now) { break }
-                    if deadlineCnt != 0 {
-                        if now >= deadlineCnt { break }
-                        let deltaTicks = min(deadlineCnt &- now, 24_000_000 * 60)
-                        let waitSec = Double(deltaTicks * 125 / 3) / 1e9
-                        if !hltCond.wait(until: Date(timeIntervalSinceNow: waitSec)) { break }
-                    } else {
-                        hltCond.wait()
-                    }
+                    if engine_ctx_wake_due(c, now) || (deadlineCnt != 0 && now >= deadlineCnt) { break }
+                    engine_sleeper_wait(sleeper, deadlineCnt == 0 ? 0 : deadlineCnt &+ vtimerOffset)
                 }
-                hltWoken = false
-                hltCond.unlock()
+                engine_sleeper_end(sleeper)
+                engine_burst_resume()
                 if asleep { gate.enter() }
                 c.pointee.req_r.0 = ~0
                 c.pointee.req_r.1 = 0
@@ -1232,10 +1226,7 @@ public final class Engine {
     /// Any thread: wakes a halted vCPU and forces a VM exit if running.
     public func apicWake() {
         engine_ctx_set_host_kick(ctx)
-        hltCond.lock()
-        hltWoken = true
-        hltCond.signal()
-        hltCond.unlock()
+        engine_sleeper_wake(sleeper)
         var v = vcpu
         hv_vcpus_exit(&v, 1)
     }

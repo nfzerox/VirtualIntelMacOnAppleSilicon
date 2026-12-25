@@ -39,12 +39,16 @@
 
 #ifdef CONFIG_DARWIN
 #include <CoreFoundation/CoreFoundation.h>
+#include <pthread/qos.h>
 #endif
 
 static void *qemu_default_main(void *opaque)
 {
     int status;
 
+#ifdef CONFIG_DARWIN
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     replay_mutex_lock();
     bql_lock();
     status = qemu_main_loop();

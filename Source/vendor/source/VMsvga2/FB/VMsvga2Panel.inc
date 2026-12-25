@@ -25,6 +25,17 @@ void CLASS::configureNativePanel(uint32_t max_width,uint32_t max_height)
     setProperty("VIMNativePanelScale",static_cast<uint64_t>(scale),32U);
 }
 
+void CLASS::configureRefresh()
+{
+    if (svga.ReadReg(VIM_PANEL_REFRESH_CAPABILITIES_REGISTER)!=VIM_PANEL_REFRESH_MAGIC)return;
+    uint32_t mhz=svga.ReadReg(VIM_PANEL_REFRESH_REGISTER);
+    if (mhz<24000U || mhz>500000U)return;
+    m_refresh_mhz=mhz;
+    m_host_vbl=svga.ReadReg(VIM_PANEL_VBLANK_REGISTER)==1;
+    setProperty("VIMRefreshMilliHertz",static_cast<uint64_t>(mhz),32U);
+    setProperty("VIMHostVBL",m_host_vbl?kOSBooleanTrue:kOSBooleanFalse);
+}
+
 void CLASS::setupNativePanelInterrupt(IOService* provider)
 {
     if (!m_panel_mode || !m_iolock ||
@@ -125,15 +136,22 @@ bool CLASS::panelInterruptFilter(OSObject* owner,IOFilterInterruptEventSource*)
     // dedicated direct port is safe in a primary interrupt: unlike ReadReg,
     // it does not mutate the indexed register latch or require a sleep lock.
     CLASS* self=static_cast<CLASS*>(owner);
-    return self->svga.NativePanelInterruptPending() ||
+    bool vbl=self->m_host_vbl && self->svga.NativeVBlankPending();
+    if (vbl)self->m_host_vbl_pending=true;
+    return vbl || self->svga.NativePanelInterruptPending() ||
         (self->m_backing_interrupt_supported && self->svga.NativeBackingInterruptPending());
 }
 
 void CLASS::panelInterrupt(OSObject* owner,IOInterruptEventSource*,int)
 {
     CLASS* self=static_cast<CLASS*>(owner);
+    if (self->m_host_vbl_pending) {
+        self->m_host_vbl_pending=false;
+        if (self->m_host_vbl_event)self->m_host_vbl_event->interruptOccurred(0,0,0);
+    }
     if (self->m_backing_interrupt_owner && self->svga.NativeBackingInterruptPending())
         self->m_backing_interrupt_action(self->m_backing_interrupt_owner);
+    if (!self->svga.NativePanelInterruptPending())return;
     IOLockLock(self->m_iolock);
     uint32_t generation=self->svga.ReadReg(VIM_PANEL_GENERATION_REGISTER);
     if (generation==self->m_panel_generation) {

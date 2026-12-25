@@ -33,6 +33,7 @@ typedef struct VIMDisplay {
      * visibility so the app can show a cursor that actually matches where a
      * click will land, instead of estimating position from raw host input. */
     int cursor_x, cursor_y;
+    bool vsync_wanted, vsync_sent;
     uint8_t *output;
     size_t output_size, output_sent;
     /* Explicit numeric diagnosis only; no pixel capture or normal logging. */
@@ -43,12 +44,24 @@ typedef struct VIMDisplay {
     uint64_t acks, ack_ns, ack_max;
 } VIMDisplay;
 static void vim_read(void *opaque);
+static VIMDisplay *vim_display;
+static VIMDisplayVsyncHandler *vim_vsync_handler;
+static void *vim_vsync_opaque;
+static bool vim_vsync_wanted;
+
+void vim_display_set_vsync_handler(VIMDisplayVsyncHandler *handler, void *opaque)
+{
+    vim_vsync_handler = handler;
+    vim_vsync_opaque = opaque;
+}
+
 static void vim_kick(VIMDisplay *s)
 {
     /* Coalesce notifications; an owned shared frame is never overwritten.
      * ACK or completion of a partial metadata write wakes pending work. */
     if (s->event_driven && !s->refreshing && !s->output &&
-        (s->cursor_dirty || s->visibility_dirty || (s->dirty && !s->busy))) {
+        (s->cursor_dirty || s->visibility_dirty || s->vsync_wanted != s->vsync_sent ||
+         (s->dirty && !s->busy))) {
         qemu_bh_schedule(s->event_bh);
     }
 }
@@ -161,6 +174,16 @@ static void vim_read(void *opaque)
                                    .logical_scale = m->stride};
                 qemu_console_set_ui_info(s->dcl.con, &info, false);
             }
+        } else if (m->operation == APPLE_GFX_APP_VSYNC) {
+            if (!m->width || !m->height || m->stride) {
+                vim_fail("invalid vsync");
+            }
+            if (vim_vsync_handler && s->vsync_sent) {
+                int64_t offset = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
+                                 (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                vim_vsync_handler(vim_vsync_opaque, (int64_t)m->sequence + offset,
+                                  m->width, m->height);
+            }
         } else if (m->operation == APPLE_GFX_APP_GUEST_POWER ||
                    m->operation == APPLE_GFX_APP_DISPLAY_POWER) {
             /* The app can send display-power notifications on any boot's
@@ -222,6 +245,15 @@ static void vim_refresh_work_inner(DisplayChangeListener *dcl)
             .height = (uint32_t)s->cursor_x, .stride = (uint32_t)s->cursor_y};
         vim_send(s, &state, NULL, 0);
         s->visibility_dirty = false;
+        if (s->output) {
+            return;
+        }
+    }
+    if (s->vsync_wanted != s->vsync_sent) {
+        AppleGFXAppMessage request = {.magic = APPLE_GFX_APP_MAGIC,
+            .operation = APPLE_GFX_APP_VSYNC_REQUEST, .width = s->vsync_wanted};
+        s->vsync_sent = s->vsync_wanted;
+        vim_send(s, &request, NULL, 0);
         if (s->output) {
             return;
         }
@@ -329,6 +361,17 @@ static void vim_event_refresh(void *opaque)
     vim_refresh(&s->dcl);
 }
 
+void vim_display_request_vsync(bool wanted)
+{
+    vim_vsync_wanted = wanted;
+    if (vim_display) {
+        vim_display->vsync_wanted = wanted;
+        if (vim_display->event_driven) {
+            vim_kick(vim_display);
+        }
+    }
+}
+
 static const DisplayChangeListenerOps vim_ops = {
     .dpy_name = "virtual-intel-mac-installer",
     .dpy_gfx_update = vim_update,
@@ -395,13 +438,15 @@ void vim_display_init(void)
     const char *refresh = getenv("VIM_DISPLAY_REFRESH_MS");
     unsigned interval;
     if (refresh && !qemu_strtoui(refresh, NULL, 10, &interval) &&
-        interval >= 5 && interval <= 1000) {
+        interval >= 2 && interval <= 1000) {
         s->dcl.update_interval = interval;
     }
     s->dcl.con = qemu_console_lookup_default();
     if (!s->dcl.con) {
         vim_fail("no graphical console");
     }
+    s->vsync_wanted = vim_vsync_wanted;
+    vim_display = s;
     qemu_set_fd_handler(s->socket, vim_read, NULL, s);
     qemu_console_register_listener(s->dcl.con, &s->dcl, &vim_ops);
 }

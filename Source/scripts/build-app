@@ -97,11 +97,8 @@ def runtime_matches_checkout(receipt, checkout, directory):
                               capture_output=True, text=True)
     if revision.returncode or receipt.get('QEMURevision') != revision.stdout.strip():
         return False
-    clean = subprocess.run(['git', '-C', str(checkout), 'status', '--porcelain', '--untracked-files=no', '--', '.'],
-                           capture_output=True)
-    return (clean.returncode == 0 and not clean.stdout.strip()
-            and freshness.current(receipt, freshness.snapshot(source, 'runtime', checkout),
-                                  directory, ('qemu-system-x86_64','qemu-img')))
+    return freshness.current(receipt, freshness.snapshot(source, 'runtime', checkout),
+                             directory, ('qemu-system-x86_64','qemu-img'))
 
 def supports_sound_recovery(runtime):
     try:

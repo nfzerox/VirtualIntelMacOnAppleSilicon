@@ -42,6 +42,8 @@
 #include "ui/console.h"
 #include "ui/qemu-pixman.h"
 #include "engine_api.h"
+#include "halt.h"
+#include "hw/display/vim-refresh.h"
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
@@ -1103,6 +1105,7 @@ static bool hvdbt_create(CPUState *cs)
     HV(cs)->protect_all = true;
     HV(cs)->engine = engine;
     hv.engine = engine; /* hvdbt_mark_device reads it, and nothing else can until the release below */
+    engine_burst_configure(250000000ull / vim_refresh_preferred(60));
 
     /* shortcut: the memory map as it stands at hand-off. A BAR or PAM change after this isn't seen; a low-RAM remap would need a MemoryListener. */
     WITH_RCU_READ_LOCK_GUARD() {

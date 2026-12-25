@@ -292,8 +292,28 @@ static NSDictionary *Execute(NSDictionary *request,NSMutableDictionary *tasks,NS
     }
     return Failure(@"This Pre Metal guest-agent command is not implemented");
 }
+static BOOL WatchDescriptor(fd_set *set,int fd) {
+    if(fd<0||fd>=FD_SETSIZE)return NO;
+    unsigned bits=8*sizeof(set->fds_bits[0]);
+    FD_ZERO(set);set->fds_bits[(unsigned)fd/bits]|=(int)(1U<<((unsigned)fd%bits));return YES;
+}
 static BOOL WriteAll(int fd,const void *data,size_t size) {
-    while(size){ssize_t n=write(fd,data,size);if(n<0&&errno==EINTR)continue;if(n<=0)return NO;data=(const char *)data+n;size-=(size_t)n;}return YES;
+    while(size){
+        ssize_t n=write(fd,data,size);
+        if(n<0&&errno==EAGAIN){fd_set ready;if(!WatchDescriptor(&ready,fd)||(select(fd+1,NULL,&ready,NULL,NULL)<0&&errno!=EINTR))return NO;continue;}
+        if(n<0&&errno==EINTR)continue;if(n<=0)return NO;data=(const char *)data+n;size-=(size_t)n;
+    }return YES;
+}
+static ssize_t ReadSerial(int fd,void *bytes,size_t size) {
+    BOOL settled=NO;
+    for(;;){
+        ssize_t count=read(fd,bytes,size);
+        if(count>=0||(errno!=EAGAIN&&errno!=EINTR))return count;
+        struct timeval settle={0,250000};fd_set ready;if(!WatchDescriptor(&ready,fd))return -1;
+        int events=select(fd+1,&ready,NULL,NULL,settled?NULL:&settle);
+        if(events<0&&errno!=EINTR)return -1;
+        if(!events)settled=YES;
+    }
 }
 int main(int argc,char **argv) {@autoreleasepool {
     BOOL startService=NO;
@@ -336,13 +356,13 @@ int main(int argc,char **argv) {@autoreleasepool {
     if(fstat(fd,&info)||!S_ISCHR(info.st_mode)||fchown(fd,0,0)||fchmod(fd,0600)||tcgetattr(fd,&attributes))return StartupError("serial callout attributes",69);
     cfmakeraw(&attributes);cfsetspeed(&attributes,B115200);attributes.c_cflag|=CLOCAL|CREAD;
     attributes.c_cflag&=~(CCTS_OFLOW|CRTS_IFLOW);attributes.c_cc[VMIN]=1;attributes.c_cc[VTIME]=0;
-    if(tcsetattr(fd,TCSANOW,&attributes))return StartupError("serial callout configuration",69);
+    if(tcsetattr(fd,TCSANOW,&attributes)||fcntl(fd,F_SETFL,O_NONBLOCK))return StartupError("serial callout configuration",69);
     // The callout and dial-in paths alias the same UART. Protect both.
     if(chown("/dev/tty.serial2",0,0)||chmod("/dev/tty.serial2",0600))return StartupError("serial dial-in permissions",69);
     NSMutableData *pending=[NSMutableData data];NSMutableDictionary *tasks=[NSMutableDictionary dictionary],*files=[NSMutableDictionary dictionary];
     for(;;){@autoreleasepool {
-        unsigned char bytes[4096];ssize_t count=read(fd,bytes,sizeof(bytes));
-        if(count<0&&errno==EINTR)continue;if(count<=0){close(fd);return 74;}
+        unsigned char bytes[4096];ssize_t count=ReadSerial(fd,bytes,sizeof(bytes));
+        if(count<=0){close(fd);return 74;}
         if(!VIMOpenGLAgentAppend(pending,bytes,(NSUInteger)count))return 65;
         for(;;){
             const unsigned char *start=[pending bytes],*newline=memchr(start,'\n',[pending length]);if(!newline)break;

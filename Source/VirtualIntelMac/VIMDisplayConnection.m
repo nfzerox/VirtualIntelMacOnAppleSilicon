@@ -1,6 +1,7 @@
 #import "VIMLocalization.h"
 #import "VIMDisplayConnection.h"
 #import "VIMMetalView.h"
+#import "VIMRefreshPreview.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -8,6 +9,10 @@
 #include <unistd.h>
 #include <errno.h>
 #include <servers/bootstrap.h>
+#include <time.h>
+#include <mach/mach_time.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreVideo/CoreVideo.h>
 #include "../PassthroughOpenGL/display-surface-message.h"
 
 // Matches QEMU hw/display/apple-gfx-app-wire.h, private same-host ABI v1.
@@ -54,9 +59,98 @@ static NSError *VIMDisplayError(NSString *message) {
 @property(nonatomic) uint64_t surfaceTicket;
 @property(nonatomic) NSUInteger surfaceEndpointEpoch;
 @property(nonatomic) BOOL surfaceActive;
+@property(nonatomic) BOOL vsyncRequested;
+@property(nonatomic) id displayLink;
+@property(nonatomic) CVDisplayLinkRef fallbackLink;
+@property(nonatomic) CFTimeInterval lastGuestFrameAt;
+@property(nonatomic) double guestFrameInterval;
+@property(nonatomic) float requestedFrameRate;
+@property(nonatomic) NSUInteger vsyncTicks, vsyncSent, guestFrames;
+@property(nonatomic) double lastVsyncInterval;
+- (void)hostVsync:(uint64_t)target interval:(double)interval;
 @end
 
+static CVReturn VIMFallbackVsync(CVDisplayLinkRef link,const CVTimeStamp *now,const CVTimeStamp *output,
+                                 CVOptionFlags flags,CVOptionFlags *outFlags,void *context) {
+    VIMDisplayConnection *connection=(__bridge VIMDisplayConnection *)context;
+    double period=CVDisplayLinkGetActualOutputVideoRefreshPeriod(link);
+    mach_timebase_info_data_t base;mach_timebase_info(&base);
+    uint64_t target=output->hostTime*base.numer/base.denom;
+    dispatch_async(dispatch_get_main_queue(),^{[connection hostVsync:target interval:period];});
+    return kCVReturnSuccess;
+}
+
 @implementation VIMDisplayConnection
+- (void)updateDisplayLink {
+    NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
+    BOOL wanted=!self.stopped&&self.peer>=0&&(self.vsyncRequested||self.adaptiveRefresh||self.preferredRefreshRate>0);
+    if(!wanted) {
+        [self.displayLink invalidate];self.displayLink=nil;
+        if(self.fallbackLink){CVDisplayLinkStop(self.fallbackLink);CVDisplayLinkRelease(self.fallbackLink);self.fallbackLink=NULL;}
+        return;
+    }
+    if(@available(macOS 14.0,*)) {
+        if(!self.displayLink&&self.view) {
+            CADisplayLink *link=[self.view displayLinkWithTarget:self selector:@selector(displayLinkFired:)];
+            [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+            self.displayLink=link;
+        }
+        [self updateFrameRateRange];
+    } else if(!self.fallbackLink&&self.vsyncRequested) {
+        CVDisplayLinkRef link=NULL;
+        if(CVDisplayLinkCreateWithActiveCGDisplays(&link)==kCVReturnSuccess) {
+            CVDisplayLinkSetOutputCallback(link,VIMFallbackVsync,(__bridge void *)self);
+            CVDisplayLinkStart(link);self.fallbackLink=link;
+        }
+    }
+}
+- (void)updateFrameRateRange {
+    if(@available(macOS 14.0,*)) {
+        CADisplayLink *link=self.displayLink;if(!link)return;
+        float maximum=(float)VIMHostRefreshRate(self.view.window.screen);
+        float preferred=(float)MIN(self.preferredRefreshRate>0?self.preferredRefreshRate:maximum,maximum);
+        float minimum=preferred;
+        if(self.adaptiveRefresh) {
+            minimum=MIN(24.f,maximum);
+            preferred=self.guestFrameInterval>0?(float)MIN(MAX(1.0/self.guestFrameInterval,minimum),maximum):maximum;
+            if(self.vsyncRequested)preferred=maximum;
+        }
+        if(fabsf(preferred-self.requestedFrameRate)<MAX(2.f,preferred*0.08f)&&link.preferredFrameRateRange.maximum==maximum)return;
+        self.requestedFrameRate=preferred;
+        link.preferredFrameRateRange=CAFrameRateRangeMake(minimum,maximum,preferred);
+    }
+}
+- (void)displayLinkFired:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
+    [self hostVsync:(uint64_t)(link.targetTimestamp*1e9) interval:link.targetTimestamp-link.timestamp];
+}
+- (void)hostVsync:(uint64_t)target interval:(double)interval {
+    if(self.stopped)return;
+    self.vsyncTicks++;self.lastVsyncInterval=interval;
+    if(!self.vsyncRequested||interval<=0)return;
+    uint32_t shortest=(uint32_t)(1e9/VIMHostRefreshRate(self.view.window.screen));
+    uint32_t current=(uint32_t)MIN(MAX(interval*1e9,1e6),1e9);
+    self.vsyncSent++;
+    dispatch_async(self.writer,^{
+        VIMDisplayMessage message={.magic=VIMDisplayMagic,.operation=11,.sequence=target,.width=current,.height=shortest};
+        [self sendMessage:message];
+    });
+}
+- (void)noteGuestFrame {
+    CFTimeInterval now=CACurrentMediaTime();
+    double gap=now-self.lastGuestFrameAt;self.lastGuestFrameAt=now;self.guestFrames++;
+    if(gap<=0||gap>0.25)return;
+    self.guestFrameInterval=self.guestFrameInterval>0?self.guestFrameInterval*0.85+gap*0.15:gap;
+    if(self.adaptiveRefresh)[self updateFrameRateRange];
+}
+- (NSDictionary *)refreshDiagnostics {
+    NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
+    return @{@"PreferredRefreshRate":@(self.preferredRefreshRate),@"Adaptive":@(self.adaptiveRefresh),
+             @"HostMaximumRefreshRate":@(VIMHostRefreshRate(self.view.window.screen)),@"VsyncRequested":@(self.vsyncRequested),
+             @"HostVsyncTicks":@(self.vsyncTicks),@"HostVsyncSent":@(self.vsyncSent),
+             @"HostVsyncInterval":@(self.lastVsyncInterval),@"RequestedFrameRate":@(self.requestedFrameRate),
+             @"GuestFrames":@(self.guestFrames),
+             @"GuestFrameRate":@(self.guestFrameInterval>0?1.0/self.guestFrameInterval:0)};
+}
 - (NSString *)enableSurfaceTransportForRendererPID:(pid_t)pid error:(NSError **)error {
     NSAssert(NSThread.isMainThread,@"Main-thread lifecycle");
     if(self.stopped || pid<=0 || (self.surfaceListener && pid!=self.surfaceRendererPID))return nil;
@@ -108,6 +202,7 @@ static NSError *VIMDisplayError(NSString *message) {
         CFRelease(surface);VIMSurfaceFrameRelease(&frame,VIMSurfaceSkipped,0);return;
     }
     self.surfaceGeneration=frame.generation;self.surfaceTicket=frame.ticket;
+    [self noteGuestFrame];
     VIMMetalView *view=self.view;
     if(!view){CFRelease(surface);VIMSurfaceFrameRelease(&frame,VIMSurfaceSkipped,0);return;}
     NSUInteger endpointEpoch=self.surfaceEndpointEpoch;
@@ -247,6 +342,7 @@ static NSError *VIMDisplayError(NSString *message) {
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if(self.requestedWidth)[self requestWidth:self.requestedWidth height:self.requestedHeight density:self.requestedDensity];
+        [self updateDisplayLink];
     });
     uint64_t sequence = 0;
     VIMDisplayMessage frame;
@@ -258,6 +354,14 @@ static NSError *VIMDisplayError(NSString *message) {
                 if(self.stopped||power.sequence<=self.powerEpoch)return;
                 self.powerEpoch=(uint32_t)power.sequence;
                 self.view.guestDisplaySleeping=power.width!=0;
+            });continue;
+        }
+        if(frame.magic==VIMDisplayMagic&&frame.operation==12&&!frame.sequence&&
+           frame.width<=1&&!frame.height&&!frame.stride&&!frame.reserved) {
+            BOOL wanted=frame.width!=0;
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(self.stopped)return;
+                self.vsyncRequested=wanted;[self updateDisplayLink];
             });continue;
         }
         if(frame.magic==VIMDisplayMagic && frame.operation==4 && !frame.sequence &&
@@ -297,6 +401,7 @@ static NSError *VIMDisplayError(NSString *message) {
             VIMMetalView *view = self.view;
             BOOL current=frame.operation==2?self.powerEpoch==0:frame.reserved==self.powerEpoch;
             if (self.stopped || !view || !current || self.surfaceActive) { dispatch_semaphore_signal(completed); return; }
+            [self noteGuestFrame];
             [view presentWidth:frame.width height:frame.height stride:frame.stride completion:^(BOOL presented) {
                 dispatch_semaphore_signal(completed);
             }];
@@ -343,9 +448,11 @@ static NSError *VIMDisplayError(NSString *message) {
     [self.lock unlock];
     if (self.listener) { dispatch_source_cancel(self.listener); self.listener = nil; }
     if (self.surfaceListener) [self disableSurfaceTransport];
+    [self updateDisplayLink];
     unlink(self.socketPath.fileSystemRepresentation); rmdir(self.directory.fileSystemRepresentation);
 }
 - (void)dealloc {
+    if (_fallbackLink) { CVDisplayLinkStop(_fallbackLink); CVDisplayLinkRelease(_fallbackLink); }
     if (_surfaceProcessMonitor) dispatch_source_cancel(_surfaceProcessMonitor);
     if (_surfaceListener) dispatch_source_cancel(_surfaceListener);
     if (_listener) dispatch_source_cancel(_listener);

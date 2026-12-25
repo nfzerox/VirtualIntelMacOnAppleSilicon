@@ -17,13 +17,13 @@ static inline unsigned VIMOpenGLSupportRevision(NSString *guest)
     if([guest isEqualToString:@"tiger"])return 19;
     if([guest isEqualToString:@"leopard"])return 18;
     if([guest isEqualToString:@"snowleopard"])return 18;
-    if([guest isEqualToString:@"lion"])return 18;
-    if([guest isEqualToString:@"mountainlion"])return 18;
-    if([guest isEqualToString:@"mavericks"])return 18;
-    if([guest isEqualToString:@"yosemite"])return 18;
-    if([guest isEqualToString:@"elcapitan"])return 18;
-    if([guest isEqualToString:@"sierra"])return 18;
-    if([guest isEqualToString:@"highsierra"])return 18;
+    if([guest isEqualToString:@"lion"])return 19;
+    if([guest isEqualToString:@"mountainlion"])return 19;
+    if([guest isEqualToString:@"mavericks"])return 19;
+    if([guest isEqualToString:@"yosemite"])return 19;
+    if([guest isEqualToString:@"elcapitan"])return 19;
+    if([guest isEqualToString:@"sierra"])return 19;
+    if([guest isEqualToString:@"highsierra"])return 19;
     if([guest isEqualToString:@"mojave"])return 18;
     return 18;
 }

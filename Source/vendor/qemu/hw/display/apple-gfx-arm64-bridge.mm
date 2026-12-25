@@ -12,7 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -27,19 +30,35 @@ static constexpr uint64_t kHostPageMask = kHostPageSize - 1;
  * with 256 MiB chunks a single blit after the host paged or compressed idle
  * guest RAM made IOGPUCommandQueueSubmitCommandBuffers fault in hundreds of
  * MB: GPU round trips took 1-75 s and the guest's WindowServer, and its input,
- * stalled behind them. 4 MiB keeps that work proportional to what the
+ * stalled behind them. 64 KiB keeps that work proportional to what the
  * command buffer uses. */
-static constexpr uint64_t kMetalChunkSize = 4ULL * 1024ULL * 1024ULL; /* 4 MiB */
+static constexpr uint64_t kMetalChunkSize = 64ULL * 1024ULL;
 
-struct MetalChunk {
+struct MetalRAM {
     uint64_t guest_start;
     uint64_t length;
     uint8_t *host;
-    id<MTLBuffer> buffer; /* retained */
+    std::unique_ptr<std::atomic<id<MTLBuffer>>[]> chunks;
 };
 
 static std::vector<AppleGFXArm64RAMRegion> g_ram_regions;
-static std::vector<MetalChunk> g_metal_chunks;
+static std::vector<MetalRAM> g_metal_ram;
+static id<MTLDevice> g_metal_device;
+
+static id<MTLBuffer> metal_chunk(MetalRAM &ram, uint64_t index)
+{
+    std::atomic<id<MTLBuffer>> &slot = ram.chunks[index];
+    id<MTLBuffer> existing = slot.load();
+    if (existing) return existing;
+    uint64_t start = index * kMetalChunkSize;
+    id<MTLBuffer> made = [g_metal_device newBufferWithBytesNoCopy:ram.host + start
+                                                           length:(NSUInteger)std::min(kMetalChunkSize, ram.length - start)
+                                                          options:MTLResourceStorageModeShared
+                                                      deallocator:nil];
+    if (!made || slot.compare_exchange_strong(existing, made)) return made;
+    [made release];
+    return existing;
+}
 
 void apple_gfx_arm64_register_ram(uint32_t count,
                                   const AppleGFXArm64RAMRegion *regions,
@@ -49,32 +68,17 @@ void apple_gfx_arm64_register_ram(uint32_t count,
         return;
     }
     g_ram_regions.assign(regions, regions + count);
-    for (auto &c : g_metal_chunks) {
-        [c.buffer release];
-    }
-    g_metal_chunks.clear();
-    uint64_t maxChunk = kMetalChunkSize;
-    if (mtlDevice && mtlDevice.maxBufferLength < maxChunk) {
-        maxChunk = mtlDevice.maxBufferLength & ~kHostPageMask;
-    }
-    for (uint32_t i = 0; i < count; i++) {
-        uint64_t off = 0;
-        while (off < regions[i].length) {
-            uint64_t len = regions[i].length - off;
-            if (len > maxChunk) len = maxChunk;
-            len &= ~kHostPageMask;
-            if (!len) break;
-            id<MTLBuffer> buf = [mtlDevice newBufferWithBytesNoCopy:regions[i].host + off
-                                                             length:(NSUInteger)len
-                                                            options:MTLResourceStorageModeShared
-                                                        deallocator:nil];
-            if (!buf) {
-                fprintf(stderr, "PVG arm64 bridge: failed to create Metal RAM chunk guest=0x%llx len=0x%llx\n",
-                        (unsigned long long)(regions[i].guest + off), (unsigned long long)len);
-                _exit(61);
-            }
-            g_metal_chunks.push_back({regions[i].guest + off, len, regions[i].host + off, buf});
-            off += len;
+    g_metal_device = [mtlDevice retain];
+    for (const auto &r : g_ram_regions) {
+        uint64_t length = r.length & ~kHostPageMask;
+        if (!length) continue;
+        uint64_t chunks = (length + kMetalChunkSize - 1) / kMetalChunkSize;
+        g_metal_ram.push_back({r.guest, length, r.host,
+            std::unique_ptr<std::atomic<id<MTLBuffer>>[]>(new std::atomic<id<MTLBuffer>>[chunks]())});
+        if (!metal_chunk(g_metal_ram.back(), 0)) {
+            fprintf(stderr, "PVG arm64 bridge: failed to import guest RAM guest=0x%llx len=0x%llx\n",
+                    (unsigned long long)r.guest, (unsigned long long)length);
+            _exit(61);
         }
     }
 }
@@ -95,18 +99,14 @@ static bool resolve_metal_chunk(uint64_t phys, uint64_t length,
                                 id<MTLBuffer> *outBuf, NSUInteger *outOff,
                                 uint8_t **outHost, uint64_t *outTake)
 {
-    for (const auto &c : g_metal_chunks) {
-        if (phys < c.guest_start) continue;
-        uint64_t off = phys - c.guest_start;
-        if (off < c.length) {
-            uint64_t avail = c.length - off;
-            uint64_t take = length < avail ? length : avail;
-            *outBuf = c.buffer;
-            *outOff = (NSUInteger)off;
-            *outHost = c.host + off;
-            *outTake = take;
-            return true;
-        }
+    for (auto &ram : g_metal_ram) {
+        if (phys < ram.guest_start || phys - ram.guest_start >= ram.length) continue;
+        uint64_t off = phys - ram.guest_start;
+        *outBuf = metal_chunk(ram, off / kMetalChunkSize);
+        *outOff = (NSUInteger)(off % kMetalChunkSize);
+        *outHost = ram.host + off;
+        *outTake = std::min({length, kMetalChunkSize - *outOff, ram.length - off});
+        return *outBuf != nil;
     }
     return false;
 }

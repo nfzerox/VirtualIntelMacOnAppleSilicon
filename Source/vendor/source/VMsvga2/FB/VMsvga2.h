@@ -116,8 +116,12 @@ private:
 	} m_vbl_intr;
 	IOWorkLoop* m_vbl_loop;
 	IOTimerEventSource* m_vbl_timer;
+	IOInterruptEventSource* m_host_vbl_event;
 	bool m_vbl_enabled;
 	uint64_t m_vbl_period,m_vbl_deadline;
+	uint32_t m_refresh_mhz;
+	bool m_host_vbl;
+	volatile bool m_host_vbl_pending;
 	/*
 	 * End Added
 	 */
@@ -135,6 +139,9 @@ private:
 	IOReturn registerVirtualVBL(IOFBInterruptProc,OSObject*,void*,void**);
 	void cleanupVirtualVBL();
 	IOReturn scheduleVirtualVBL();
+	IOReturn armVirtualVBL(uint64_t);
+	void configureRefresh();
+	static void hostVBL(OSObject*,IOInterruptEventSource*,int);
 	static void virtualVBL(OSObject*,IOTimerEventSource*);
 	static IOReturn virtualVBLState(OSObject*,void*,void*,void*,void*);
 	static uint32_t FindDepthMode(IOIndex depth);

@@ -163,6 +163,12 @@ bool engine_ctx_take_host_kick(void *ctx) {
     return false;
 }
 
+bool engine_ctx_wake_due(void *ctx, uint64_t guest_cnt) {
+    EngineCtx *c = ctx;
+    return __atomic_load_n(&c->host_kick_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) ||
+        engine_ctx_irq_due(ctx, guest_cnt);
+}
+
 // RAM mapped as QEMU's memory-backend-shm does it, for the hybrid test. shm_open is variadic, so Swift can't call it.
 void *engine_test_shared_ram(uint64_t bytes) {
     char name[] = "/lc-engine-test-ram";

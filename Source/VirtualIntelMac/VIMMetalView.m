@@ -388,6 +388,10 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     self.presentationLayer.maximumDrawableCount=count;
     return self.presentationLayer.maximumDrawableCount==count;
 }
+- (void)setGuestRefreshRate:(NSInteger)rate {
+    _guestRefreshRate=rate;
+    [self setPresentationDrawableCount:rate>120?3:2];
+}
 - (instancetype)initWithFrame:(NSRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.releaseWithControlOption=YES;
@@ -1452,7 +1456,12 @@ static BOOL VIMTouchIsFromTrackpad(NSTouch *touch) {
             });
         }];
     }
-    [command presentDrawable:drawable]; self.frameInFlight = YES;
+    CFTimeInterval hold=0;
+    if(@available(macOS 12.0,*))
+        if(self.guestRefreshRate>0)hold=1.0/self.guestRefreshRate-self.window.screen.minimumRefreshInterval/2;
+    if(hold>0)[command presentDrawable:drawable afterMinimumDuration:hold];
+    else [command presentDrawable:drawable];
+    self.frameInFlight = YES;
     [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
         // SDK GPUStartTime/GPUEndTime are host seconds and valid only after
         // real execution completes. Separate queueing from GPU work rather

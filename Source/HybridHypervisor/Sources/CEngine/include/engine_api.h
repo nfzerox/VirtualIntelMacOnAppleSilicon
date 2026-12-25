@@ -185,6 +185,7 @@ bool engine_ctx_has_host_kick(void *ctx);
 // Edge-latched kick flag so apicWake()/requestBoundary() arriving while outside hv_vcpu_run is never dropped and never loops during step_on().
 void engine_ctx_set_host_kick(void *ctx);
 bool engine_ctx_take_host_kick(void *ctx);
+bool engine_ctx_wake_due(void *ctx, uint64_t guest_cnt);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

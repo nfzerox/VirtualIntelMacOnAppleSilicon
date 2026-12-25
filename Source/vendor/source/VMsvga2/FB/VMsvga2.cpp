@@ -218,7 +218,12 @@ void CLASS::ConvertAlphaCursor(uint32_t* cursor, uint32_t width, uint32_t height
 	/*
 	 * Pre-multiply alpha cursor
 	 */
-#ifdef VECTORIZE
+#if defined(__clang__)
+#if !__has_builtin(__builtin_ia32_punpcklbw)
+#define VIM_SCALAR_CURSOR 1
+#endif
+#endif
+#if defined(VECTORIZE) && !defined(VIM_SCALAR_CURSOR)
 	static __m64 const datum = { 0x808180818081ULL };
 	__m64 const mm_zero = { 0ULL };
 	__m64 mm0;
@@ -710,7 +715,7 @@ IOReturn CLASS::getInformationForDisplayMode(IODisplayModeID displayMode, IODisp
 	info->maxDepthIndex = 0;
 	info->nominalWidth = dme->width;
 	info->nominalHeight = dme->height;
-	info->refreshRate = 60U << 16;
+	info->refreshRate = static_cast<UInt32>((static_cast<uint64_t>(m_refresh_mhz)<<16)/1000U);
 	info->flags = dme->flags;
 	if (m_panel_mode) {
 #if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 1070
@@ -1134,8 +1139,9 @@ bool CLASS::start(IOService* provider)
 
 	if (!OSDynamicCast(IOPCIDevice, provider))
 		return false;
-	m_vbl_loop=0;m_vbl_timer=0;m_vbl_enabled=false;
+	m_vbl_loop=0;m_vbl_timer=0;m_host_vbl_event=0;m_vbl_enabled=false;
 	m_vbl_period=m_vbl_deadline=0;bzero(&m_vbl_intr,sizeof m_vbl_intr);
+	m_refresh_mhz=60000U;m_host_vbl=false;m_host_vbl_pending=false;
 	if (!super::start(provider)) {
 		LogPrintf(1, "%s: super::start failed.\n", __FUNCTION__);
 		return false;
@@ -1230,6 +1236,7 @@ bool CLASS::start(IOService* provider)
 		goto fail;
 	}
 	configureNativePanel(max_w,max_h);
+	configureRefresh();
 	m_restore_call = thread_call_allocate(&_RestoreAllModes, this);
 	if (!m_restore_call) {
 		LogPrintf(1, "%s: Failed to allocate timer.\n", __FUNCTION__);

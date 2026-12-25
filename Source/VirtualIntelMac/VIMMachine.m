@@ -10,6 +10,7 @@
 #import "VIMInstallerAssembly.h"
 #import "VIMAutomaticSetup.h"
 #import "VIMOSNaming.h"
+#import "VIMHostAudio.h"
 #import "VIMFeatureFlags.h"
 #import "VIMPackagePublication.h"
 #include <fcntl.h>
@@ -121,6 +122,7 @@ static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"DisplayMode"]&&![@[@"retina",@"scaled",@"space"] containsObject:c[@"DisplayMode"]])return NO;
     if(c[@"DisplayScalingFilter"]&&![@[@"linear",@"nearest"] containsObject:c[@"DisplayScalingFilter"]])return NO;
     if(c[@"DisplayColorSpace"]&&![@[@"auto",@"p3",@"hdr",@"srgb"] containsObject:c[@"DisplayColorSpace"]])return NO;
+    if(c[@"DisplayRefreshRate"]&&![[VIMDisplayAllRefreshRates() arrayByAddingObjectsFromArray:@[@"adaptive",@"unlimited"]] containsObject:c[@"DisplayRefreshRate"]])return NO;
     if(c[@"DisplayAutoResize"]&&(![c[@"DisplayAutoResize"] isKindOfClass:NSNumber.class]||([c[@"DisplayAutoResize"] doubleValue]!=0&&[c[@"DisplayAutoResize"] doubleValue]!=1)))return NO;
     if(c[@"TrackpadGesturesEnabled"]&&(![c[@"TrackpadGesturesEnabled"] isKindOfClass:NSNumber.class]||([c[@"TrackpadGesturesEnabled"] doubleValue]!=0&&[c[@"TrackpadGesturesEnabled"] doubleValue]!=1)))return NO;
     if(c[@"DisplayCount"]&&(![c[@"DisplayCount"] isKindOfClass:NSNumber.class]||[c[@"DisplayCount"] integerValue]<1||[c[@"DisplayCount"] integerValue]>2))return NO;
@@ -142,7 +144,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"CameraDevice",@"CameraMode",@"CameraChimesEnabled",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DisplayColorSpace",@"DisplayAutoResize",@"DisplayCount",@"TrackpadGesturesEnabled",@"SharedFolders",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"TLSFixEnabled",@"CPUBackend",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"CustomBootArguments"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"DisplayColorSpace",@"DisplayRefreshRate",@"DisplayAutoResize",@"DisplayCount",@"TrackpadGesturesEnabled",@"SharedFolders",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"TLSFixEnabled",@"CPUBackend",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"CustomBootArguments"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];

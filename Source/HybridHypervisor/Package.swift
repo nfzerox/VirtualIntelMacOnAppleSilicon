@@ -14,7 +14,7 @@ let package = Package(
         ])]),
         .target(
             name: "Engine", dependencies: ["CEngine"],
-            linkerSettings: [.linkedFramework("Hypervisor")]),
+            linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("AudioToolbox")]),
         .executableTarget(name: "engine-run", dependencies: ["Engine", "CEngine"]),
     ]
 )

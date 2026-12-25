@@ -33,6 +33,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)cameraAccessChanged;
 + (BOOL)cameraDriverLoadedForMachine:(VIMMachine *)machine;
 + (void)offerCameraRestartForMachine:(VIMMachine *)machine window:(NSWindow *)window;
++ (void)offerDisplayRefreshRestartForMachine:(VIMMachine *)machine window:(nullable NSWindow *)window;
 + (void)openGuestPreferences:(NSString *)pane machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)openHostConnection:(NSURL *)URL inMachine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (NSString *)statusForMachine:(VIMMachine *)machine;

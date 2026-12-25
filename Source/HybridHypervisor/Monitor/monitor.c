@@ -2746,6 +2746,23 @@ static void pt_retain_release(void) {
     mon_unlock();
 }
 
+static void root_untrack(u32 fr) {
+    for (u32 it = mirror_head[fr]; it; it = desc[it - 1].next_mirror)
+        if (desc[it - 1].level != 3)
+            return;
+    zap_why = KILL_PT_FLOOD;
+    for (u32 it = mirror_head[fr]; it; it = desc[it - 1].next_mirror) {
+        u64 *t = pool_page(it - 1);
+        for (u32 i = 0; i < 512; i++)
+            if (t[i] && i != ((PRIV_VA >> 39) & 0x1ff) && i != ((RAM_ALIAS_VA >> 39) & 0x1ff))
+                zap_entry(&t[i], &desc[it - 1]);
+        desc[it - 1].writes = 0;
+    }
+    zap_why = KILL_PT_LEAF;
+    c->stat_pt_unshadow++;
+    page_info[fr] &= ~PI_PT;
+}
+
 static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
     if (!same64)
         __atomic_fetch_add(&pt_write_seq, 1, __ATOMIC_RELEASE);
@@ -2801,6 +2818,11 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool exec_same64) {
                 if (!next)
                     page_info[fr] &= ~PI_PT;
                 continue;
+            }
+            if (++d->writes > PT_FLOOD_WRITES) {
+                root_untrack(fr);
+                if (!(page_info[fr] & PI_PT))
+                    break;
             }
             u64 *r = (i < 256) ? (u64 *)v->root0 : (u64 *)v->root1;
             if (i == ((PRIV_VA >> 39) & 0x1ff) || i == ((RAM_ALIAS_VA >> 39) & 0x1ff))
