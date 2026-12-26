@@ -2,7 +2,7 @@
 
 ![Screenshot of Virtual Intel Mac](Source/screenshots/Virtual_Intel_Mac.png)
 
-For the first time ever, run every Intel version of macOS between Mac OS X Tiger 10.4 and macOS Tahoe 26 on Apple silicon with graphics acceleration, so you can run older 32-bit and 64-bit Intel apps like iWork ’09, iLife ’11, Aperture, Final Cut Pro 7, and Front Row, or PowerPC apps like AppleWorks, and re-experience iconic Aqua desktop effects like the translucent menu bar, reflective blurred Dock, and water ripple animation in Dashboard. This marks an exciting new chapter in the preservation of the history of Mac.
+For the first time ever, run every Intel version of macOS between Mac OS X Tiger 10.4 and macOS Tahoe 26 on Apple silicon with graphics acceleration, so you can run older 32-bit and 64-bit Intel apps like iWork ’09, iLife ’11, Aperture, Final Cut Pro 7, and Front Row, or PowerPC apps like AppleWorks, and re-experience iconic Aqua desktop effects like the translucent menu bar, reflective blurred Dock, and water ripple animation in Dashboard. This marks an exciting new chapter in the preservation of the history of Mac. [Join our Discord server for discussions](https://discord.gg/sSZjc9rWem).
 <p align="center">
   <a href="https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon/releases/download/2.3.3/VirtualIntelMac.2.3.3.zip"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Intel Mac"></a>
 </p>
