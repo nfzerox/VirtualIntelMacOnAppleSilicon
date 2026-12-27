@@ -67,6 +67,7 @@
 #include "emulate/x86_emu.h"
 #include "x86_task.h"
 #include "x86hvf.h"
+#include "../host-cpu.h"
 #include "../tcg/system/vim-video-hc.h"
 
 #include <Hypervisor/hv.h>
@@ -851,6 +852,54 @@ bool hvf_simulate_wrmsr(CPUState *cs)
     return 0;
 }
 
+#define CR_ACCESS_TYPE(qual) (((qual) >> 4) & 3)
+#define CR_ACCESS_CLTS 2
+#define CR_ACCESS_LMSW 3
+#define CR_ACCESS_LMSW_SOURCE(qual) (((qual) >> 16) & 0xffff)
+
+static bool hvf_handle_cr0_write(CPUState *cs, uint64_t exit_qual)
+{
+    CPUX86State *env = cpu_env(cs);
+    hv_vcpuid_t vcpu = cs->accel->fd;
+    int reg = (exit_qual >> 8) & 15;
+    int type = CR_ACCESS_TYPE(exit_qual);
+    target_ulong source = CR_ACCESS_LMSW_SOURCE(exit_qual);
+
+    /*
+     * On AMD Hackintoshes with RyzenHV, Hypervisor.framework builds the qualification from SVM's EXITINFO1, which reports both CLTS and LMSW as "mov cr0, rax". Taken literally, that loads an unrelated RAX into CR0 and VM entry fails for good (0x80000021), so decode the instruction instead. 
+     */
+    if (type == 0 && reg == R_EAX && !is_host_cpu_intel()) {
+        struct x86_decode decode;
+
+        hvf_load_crs(cs);
+        decode_instruction(env, &decode);
+
+        if (decode.cmd == X86_DECODE_CMD_CLTS) {
+            type = CR_ACCESS_CLTS;
+        } else if (decode.cmd == X86_DECODE_CMD_LMSW) {
+            type = CR_ACCESS_LMSW;
+            calc_modrm_operand(env, &decode, &decode.op[0]);
+
+            if (read_val_ext(env, &decode.op[0], 2, &source)) { return false; }
+        }
+    }
+
+    if (type == CR_ACCESS_CLTS) {
+        wvmcs(vcpu, VMCS_GUEST_CR0, rvmcs(vcpu, VMCS_GUEST_CR0) & ~(uint64_t)CR0_TS_MASK);
+        wvmcs(vcpu, VMCS_CR0_SHADOW, rvmcs(vcpu, VMCS_CR0_SHADOW) & ~(uint64_t)CR0_TS_MASK);
+    } else if (type == CR_ACCESS_LMSW) {
+        uint64_t mask = rvmcs(vcpu, VMCS_CR0_MASK);
+        uint64_t cr0 = (rvmcs(vcpu, VMCS_GUEST_CR0) & ~mask) | (rvmcs(vcpu, VMCS_CR0_SHADOW) & mask);
+
+        cr0 &= ~(uint64_t)(CR0_MP_MASK | CR0_EM_MASK | CR0_TS_MASK);
+        cr0 |= source & (CR0_PE_MASK | CR0_MP_MASK | CR0_EM_MASK | CR0_TS_MASK);
+
+        macvm_set_cr0(vcpu, cr0);
+    } else { macvm_set_cr0(vcpu, RRX(env, reg)); }
+
+    return true;
+}
+
 static int hvf_handle_vmexit(CPUState *cpu)
 {
     X86CPU *x86_cpu = env_archcpu(cpu_env(cpu));
@@ -1060,7 +1109,7 @@ static int hvf_handle_vmexit(CPUState *cpu)
 
         switch (cr) {
         case 0x0: {
-            macvm_set_cr0(cpu->accel->fd, RRX(env, reg));
+            if (!hvf_handle_cr0_write(cpu, exit_qual)) { return 0; }
             break;
         }
         case 4: {
