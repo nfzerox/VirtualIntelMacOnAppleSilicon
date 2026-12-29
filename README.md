@@ -11,6 +11,24 @@ Virtual Intel Mac seamlessly integrates many technical breakthroughs into an int
 
 Virtual Intel Mac is a community project and is not affiliated with UTM, VirtualBuddy, Parallels Desktop, or Apple. Contributions are welcome!
 
+## Install with Homebrew
+
+You can also install Virtual Intel Mac using the Homebrew tap maintained in this repository:
+
+```sh
+brew tap nfzerox/virtual-intel-mac https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon
+brew install --cask nfzerox/virtual-intel-mac/virtual-intel-mac
+```
+
+To update:
+
+```sh
+brew update
+brew upgrade --cask nfzerox/virtual-intel-mac/virtual-intel-mac
+```
+
+The cask downloads the same release ZIP linked above and verifies its SHA-256 checksum. If macOS prevents the app from opening, see Apple's [instructions for opening an app safely](https://support.apple.com/102445#openanyway). The cask does not disable Gatekeeper. Uninstalling the cask removes the app, not your virtual machines.
+
 ## Frequently Asked Questions
 
 ### Which versions of macOS guests can I run?
